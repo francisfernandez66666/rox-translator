@@ -36,6 +36,7 @@ import (
 	"translator/internal/infra/distlock"
 	"translator/internal/infra/redis"
 	"translator/internal/kb"
+	"translator/internal/llm"
 	"translator/internal/mail"
 	"translator/internal/observability"
 	"translator/internal/orchestrator"
@@ -337,6 +338,7 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 	// （eng.LLM.OnUsage）靠 tenant.FromContext 取租户扣费，必须显式注入，
 	// 否则 tid=0 不计费（白嫖）。t.TenantID 同时覆盖 OpenAPI 任务归属租户。
 	ctx = tenant.WithTenant(ctx, t.TenantID)
+	ctx = llm.WithTicketID(ctx, t.ID)
 	// ★ 性能优化 B1：注入发起用户到 ctx，修正实时计量 user_id 恒为 0 的缺陷
 	//   （个人/组织用量看板此前失真）。OpenAPI 任务回退其归属用户 APIUserID。
 	if t.CreatedBy > 0 {
@@ -446,6 +448,7 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 
 	// ★ DEF-02：结构重发是正常调度动作，不是失败；当前 job 直接完成，新 job 会认领 queued 工单。
 	if errors.Is(runErr, errTicketRequeued) {
+		billing.Flush()
 		return nil
 	}
 	if runErr != nil {
@@ -453,9 +456,11 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 		//   保持之，不再覆盖为 rejected、不投失败通知。
 		if ctx.Err() != nil {
 			if cur, ge := s.Store.GetTicketGlobal(t.ID); ge == nil && cur != nil && cur.Status == "cancelled" {
+				billing.Flush()
 				return nil
 			}
 		}
+		billing.Flush()
 		t.Status = store.TicketRejected
 		// ★ F-42-a（2026-09-25 UAT 修复批）：翻译途中余额烧穿的中止原因要从 cause 链
 		//   里认出来。此前只写 runErr.Error()（旧值 'context canceled'，见 orchestrator/flow.go
@@ -507,6 +512,7 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 	}
 	// ★ Token 实费计费：聚合本工单全链路真实 token × 均摊系数（强制计费时扣余额；
 	// 扣减失败仅告警不回滚——翻译成果已产出，欠费由告警跟进）
+	billing.Flush()
 	billed := s.chargeTokens(ctx, t)
 	t.TokensBilled = billed
 	t.Status = store.TicketCompleted
@@ -737,6 +743,20 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 	// ★ 2026-11-21：翻译工单打上复核链路作用域（供 ops_policy.quality.ticket_review_enabled 分档）。
 	//   只此一处打标：引擎里所有复核腿都按 ctx 作用域取档，逐个调用点注标记必然漏一处。
 	ctx = engine.WithReviewScope(ctx, engine.ReviewScopeTicket)
+	markUsage := func(stage, status string) {
+		if err := s.Store.MarkTicketUsageStage(t.TenantID, t.ID, stage, status); err != nil {
+			observability.Warn(ctx, "工单文件阶段消耗登记失败", "ticket", t.ID, "stage", stage, "error", err.Error())
+		}
+	}
+	ctx = llm.WithUsageStage(ctx, llm.UsageStageFileExtract)
+	markUsage(llm.UsageStageFileExtract, "running")
+	markUsage(llm.UsageStageFileInitial, "running")
+	reviewOn := mode != "fast" && s.Engine.ReviewEnabled(ctx)
+	if reviewOn {
+		markUsage(llm.UsageStageFileReview, "running")
+	} else {
+		markUsage(llm.UsageStageFileReview, "skipped")
+	}
 	// ★ 归属登记用创建者 ID（评审整改 C1）：OpenAPI 任务回退其归属用户
 	ownerUID := t.CreatedBy
 	if ownerUID <= 0 && t.APIUserID > 0 {
@@ -818,10 +838,13 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 		switch {
 		case strings.Contains(step, "第1步"):
 			s.Store.SetTicketState(t.ID, "file_extract", "running", "")
+			markUsage(llm.UsageStageFileExtract, "running")
 		case strings.Contains(step, "第2步"):
 			s.Store.SetTicketState(t.ID, "file_translate", "running", "")
+			markUsage(llm.UsageStageFileInitial, "running")
 		case strings.Contains(step, "第3步"):
 			s.Store.SetTicketState(t.ID, "file_writeback", "running", "")
+			markUsage(llm.UsageStageFileWriteback, "running")
 		}
 	}
 	// 多文件模式：并行处理（信号量限制同时 3 个，避免打爆 LLM API）
@@ -848,7 +871,7 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 				//   接收器绑定该文件的 ticket_files 行，多文件并发时不会串行）。
 				//   引擎每落一件产物（md 先、原格式后）就登记一行 ticket_artifacts：
 				//   md 一落地，详情页 3 秒轮询就能看见，不必等整单完成。
-				fctx := engine.WithArtifactSink(ctx, s.fileArtifactSink(ctx, t, tf, ownerUID))
+				fctx := llm.WithUsageStage(engine.WithArtifactSink(ctx, s.fileArtifactSink(ctx, t, tf, ownerUID)), llm.UsageStageFileInitial)
 				res := s.Engine.HandleFile(fctx, tf.FilePath,
 					// ★B3：工单队列通道不接逐段事件（emit=nil，方案 A2 前端改动点 4：段落中间态
 					//   需落库+轮询暴露，放二期）；体验口径见 API 文档「SSE 通道有实时段落、任务通道完成后可得」。
@@ -928,8 +951,15 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 		}
 		wg.Wait()
 		finalizeFileTranslate()
+		markUsage(llm.UsageStageFileExtract, "success")
+		markUsage(llm.UsageStageFileInitial, "success")
+		if reviewOn {
+			markUsage(llm.UsageStageFileReview, "success")
+		}
 		s.Store.SetTicketState(t.ID, "file_extract", "success", "")
 		if okCount > 0 {
+			markUsage(llm.UsageStageQA, "success")
+			markUsage(llm.UsageStageFileWriteback, "success")
 			// 校对（pro 流水线内含 QA，此处为阶梯标记）与回写完成
 			s.Store.SetTicketState(t.ID, "file_qa", "success",
 				fmt.Sprintf("ok=%d fail=%d", okCount, failCount))
@@ -970,13 +1000,19 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 	s.Store.SetTicketState(t.ID, "file_translate", "running", "single")
 	// ★ 2026-10-30 组5：两段式交付——产物事件接收器（旧单文件工单没有 ticket_files 行，
 	//   所以 file_id 记 0；与「单文件旧单 file_id=0」的列口径一致）。
-	fctx := engine.WithArtifactSink(ctx, s.fileArtifactSink(ctx, t, nil, ownerUID))
+	fctx := llm.WithUsageStage(engine.WithArtifactSink(ctx, s.fileArtifactSink(ctx, t, nil, ownerUID)), llm.UsageStageFileInitial)
 	res := s.Engine.HandleFile(fctx, t.FilePath, map[string]interface{}{"target_langs": langs, "mode": mode, "delivery": delivery}, progFn, nil)
 	if res.Error != "" {
 		return fmt.Errorf("%s", res.Error)
 	}
 	finalizeFileTranslate()
+	markUsage(llm.UsageStageFileExtract, "success")
+	markUsage(llm.UsageStageFileInitial, "success")
+	if reviewOn {
+		markUsage(llm.UsageStageFileReview, "success")
+	}
 	// 翻译完成 → 校对标记 → 进入回写阶段
+	markUsage(llm.UsageStageQA, "success")
 	s.Store.SetTicketState(t.ID, "file_qa", "success", "")
 	s.Store.SetTicketState(t.ID, "file_writeback", "running", "")
 	// ★ 漏翻可见性（2026-08-26）：硬闸结束后仍有缺失 → warning 轨迹 + 站内通知
@@ -1001,6 +1037,7 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 	for _, fp := range res.Files { // ★ 逐产物归属登记（C1）
 		s.Store.RegisterArtifact(fp, t.TenantID, ownerUID, t.ID)
 	}
+	markUsage(llm.UsageStageFileWriteback, "success")
 	s.Store.SetTicketState(t.ID, "file_writeback", "success", "")
 	// ★ 双模式（2026-09-13）：纯文案旁路产物登记；降级语言另发通知并回置 warning 轨迹
 	if p := s.persistTextOutputs(t, ownerUID, res.TextFiles); p != "" {

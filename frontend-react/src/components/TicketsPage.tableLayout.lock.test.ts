@@ -25,4 +25,19 @@ describe('工单表格操作列与名称列布局锁', () => {
     expect(code).toContain('className={`tk-ticket-name${expanded ? \' is-expanded\' : \'\'}`}')
     expect(code).toContain('title={text}')
   })
+
+  it('工单号整串可见：本列解除通用 td 的省略号，长号换行不截尾', () => {
+    expect(code).toContain('title={row.ticket_no || String(row.id)}')
+    expect(code).toContain('.tk-table .lc-table td:nth-child(1){overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere;word-break:break-word}')
+  })
+
+  it('积分消耗列读取工单账本汇总 points_consumed，移动端卡片映射随列数顺延，操作列仍居末格', () => {
+    expect(code).toContain("key: 'points_consumed', title: t('tk.colPoints')")
+    expect(code).toContain("typeof row.points_consumed === 'number' ? row.points_consumed : '—'")
+    expect(code).toContain('testid="tk-usage-dialog"')
+    const mobile = code.slice(code.indexOf('@media (max-width: 640px)'))
+    expect(mobile).toContain('.tk-table td:nth-child(6){grid-column:1 / -1;grid-row:5')
+    expect(mobile).toContain('.tk-table td:nth-child(7){grid-column:1 / -1;grid-row:6')
+    expect(mobile).toContain('.tk-table td:nth-child(8){grid-column:1 / -1;grid-row:7')
+  })
 })

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"translator/internal/llm"
 	"translator/internal/observability"
 	"translator/internal/store"
 	"translator/internal/tenant"
@@ -133,6 +134,7 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 		if !step.Enabled {
 			// 步骤被关闭：标记 skipped 并继续
 			_ = e.Store.SetTicketState(ticket.ID, step.Key, "skipped", "")
+			_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "skipped")
 			if onStep != nil {
 				onStep(step.Key, true, "步骤未启用，跳过")
 			}
@@ -141,6 +143,7 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 		// 跳过判断：注册了 SkipFunc 且判定为真
 		if fn, ok := e.skipper(step.Key); ok && fn(ctx, ticket) {
 			_ = e.Store.SetTicketState(ticket.ID, step.Key, "skipped", "")
+			_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "skipped")
 			if onStep != nil {
 				onStep(step.Key, true, "条件跳过")
 			}
@@ -150,6 +153,7 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 		if !ok {
 			// 无执行函数 → 标记跳过（容错）
 			_ = e.Store.SetTicketState(ticket.ID, step.Key, "skipped", "")
+			_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "skipped")
 			if onStep != nil {
 				onStep(step.Key, true, "无执行器，跳过")
 			}
@@ -158,9 +162,12 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 
 		// 标记运行中并执行步骤
 		_ = e.Store.SetTicketState(ticket.ID, step.Key, "running", "")
-		err := runGuarded(step.Key, runFn, ctx, ticket)
+		_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "running")
+		stepCtx := llm.WithUsageStage(ctx, step.Key)
+		err := runGuarded(step.Key, runFn, stepCtx, ticket)
 		if err == nil {
 			_ = e.Store.SetTicketState(ticket.ID, step.Key, "success", "")
+			_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "success")
 			if onStep != nil {
 				onStep(step.Key, true, "")
 			}
@@ -179,9 +186,10 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 				if ctx.Err() != nil {
 					break
 				}
-				err2 := runGuarded(step.Key, runFn, ctx, ticket)
+				err2 := runGuarded(step.Key, runFn, stepCtx, ticket)
 				if err2 == nil {
 					_ = e.Store.SetTicketState(ticket.ID, step.Key, "success", "")
+					_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "success")
 					if onStep != nil {
 						onStep(step.Key, true, "重试成功")
 					}
@@ -196,6 +204,7 @@ func (e *Executor) Execute(ctx context.Context, ticket *store.Ticket, onStep fun
 		}
 		// 仍失败：标记 failed、更新工单为 rejected 并返回错误
 		_ = e.Store.SetTicketState(ticket.ID, step.Key, "failed", err.Error())
+		_ = e.Store.MarkTicketUsageStage(ticket.TenantID, ticket.ID, step.Key, "failed")
 		if onStep != nil {
 			onStep(step.Key, false, err.Error())
 		}

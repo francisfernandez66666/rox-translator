@@ -1,9 +1,10 @@
 // ============ dispatch_tmpdir_gate_test.go · TMPDIR 会话隔离门禁 ============
 // 2026-11-26 工单动态派发批（§3.8 双项目隔离）：广州机与量化服务共用 /tmp，
 // 任何客户内容落到系统 /tmp 都可能被 sweep 或别的进程看到。链路必须把临时目录钉到会话目录：
-//   fpd-bridge → export TMPDIR 指向 w/.session_tmp（最外层兜底）
-//   chunk_translate.py → os.environ["TMPDIR"] 指向 w/<sid>/tmp（会话级细化）
-//   chunkworker/main.go 与 chunk_translate.py 的**代码**里零 /tmp 字面量（注释允许出现说明文字）。
+//
+//	fpd-bridge → export TMPDIR 指向 w/.session_tmp（最外层兜底）
+//	chunk_translate.py → os.environ["TMPDIR"] 指向 w/<sid>/tmp（会话级细化）
+//	chunkworker/main.go 与 chunk_translate.py 的**代码**里零 /tmp 字面量（注释允许出现说明文字）。
 //
 // 反证腿：假源码写 TMPDIR=/tmp 必须判红。
 // ============================================

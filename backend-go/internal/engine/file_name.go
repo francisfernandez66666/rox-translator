@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"translator/internal/config"
+	"translator/internal/llm"
 	"translator/internal/observability"
 )
 
@@ -187,14 +188,18 @@ func (e *Engine) translateFileNameBase(ctx context.Context, base, lc string) str
 	}
 	// 已是目标语书写系统的名字不必浪费一次调用（如英文原件翻成英文）
 	if !fileNameNeedsTranslation(base, lc) {
+		e.markUsageStage(ctx, llm.UsageStageWritebackName, "success")
 		return base
 	}
-	r, err := e.TranslateOne(ctx, base, []string{lc}, false, config.StageAIInitial)
+	e.markUsageStage(ctx, llm.UsageStageWritebackName, "running")
+	r, err := e.TranslateOne(llm.WithUsageStage(ctx, llm.UsageStageWritebackName), base, []string{lc}, false, config.StageAIInitial)
 	if err != nil || r == nil {
+		e.markUsageStage(ctx, llm.UsageStageWritebackName, "warning")
 		// 文件名翻译失败不影响交付：只记一笔，工单继续用原名出产物
 		observability.Warn(ctx, "文件名翻译调用失败（产物回落原文件名）", "err", err, "lang", lc, "base", base)
 		return base
 	}
+	e.markUsageStage(ctx, llm.UsageStageWritebackName, "success")
 	return resolveTranslatedBaseName(base, r.Translations[lc], nil, lc)
 }
 

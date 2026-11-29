@@ -729,7 +729,7 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", "", err
+		return failChat(ctx, endpoint, model, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -745,14 +745,14 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	// ★ chat 并发限流：后台任务共用 chatSem，交互请求另可抢占保留槽（评审整改 R1/R6）
 	rel, err := c.acquireChat(ctx)
 	if err != nil {
-		return "", "", err
+		return failChat(ctx, endpoint, model, err)
 	}
 	defer c.inflight.Add(-1)
 	defer rel()
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", "", err
+		return failChat(ctx, endpoint, model, err)
 	}
 	defer resp.Body.Close()
 
@@ -760,7 +760,7 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	// ★ D15（2026-09-12）：改抛类型化 StatusError——限流/鉴权判定不再依赖
 	// 文案子串（供应商改措辞即失灵），errors.As 直达状态码。
 	if resp.StatusCode == 429 {
-		return "", "", &StatusError{Code: 429}
+		return failChat(ctx, endpoint, model, &StatusError{Code: 429})
 	}
 	// ★ 修法 E（2026-10-04 〇-AR 第 2 波 · 缺陷 ⑭/#13）：401/403 也改抛**类型化** StatusError。
 	//   旧形态这里退裸 fmt.Errorf("api key 无效 (401)")，于是两条判定同时失灵：
@@ -772,20 +772,20 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	//   见 deploy/check_upstream_401.sh 与其保鲜锁），响应体摘要非空时追加在后面。
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return "", "", &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true}
+		return failChat(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true})
 	}
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return "", "", &StatusError{Code: resp.StatusCode, Body: string(b)}
+		return failChat(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b)})
 	}
 
 	// 解析 OpenAI 兼容响应（限制读取 4MB 防异常大响应）
 	var cr ChatResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&cr); err != nil {
-		return "", "", fmt.Errorf("解析响应: %w", err)
+		return failChat(ctx, endpoint, model, fmt.Errorf("解析响应: %w", err))
 	}
 	if len(cr.Choices) == 0 {
-		return "", "", fmt.Errorf("LLM 无 choices")
+		return failChat(ctx, endpoint, model, fmt.Errorf("LLM 无 choices"))
 	}
 	// ★ 真实 token 用量归集：ctx 注入收集器时累加（供按实际费用计费）
 	if uc := CollectorFrom(ctx); uc != nil {
@@ -829,7 +829,7 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", "", err
+		return failStream(ctx, endpoint, model, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -842,7 +842,7 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	}
 	rel, err := c.acquireChat(ctx)
 	if err != nil {
-		return "", "", err
+		return failStream(ctx, endpoint, model, err)
 	}
 	defer c.inflight.Add(-1)
 	defer rel()
@@ -852,24 +852,24 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	ttftStart := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", "", err
+		return failStream(ctx, endpoint, model, err)
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == 429:
-		return "", "", &StatusError{Code: 429}
+		return failStream(ctx, endpoint, model, &StatusError{Code: 429})
 	// ★ 修法 E：流式腿与同步腿同一口径（401/403 类型化，判定不靠文案子串），
 	//   否则「非流式已经短路重试了、流式还在三试」——对话面正是走这条腿。
 	case resp.StatusCode == 401, resp.StatusCode == 403:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return "", "", &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true}
+		return failStream(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true})
 	case resp.StatusCode != 200:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return "", "", &StatusError{Code: resp.StatusCode, Body: string(b)}
+		return failStream(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b)})
 	}
 	// 非 SSE 响应（mock/不兼容端点返回 application/json）：不消费，判为不支持流式
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
-		return "", "", errors.New("端点不支持流式（Content-Type=" + ct + "）")
+		return failStream(ctx, endpoint, model, errors.New("端点不支持流式（Content-Type="+ct+"）"))
 	}
 
 	var (
@@ -934,10 +934,10 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return "", "", err
+		return failStream(ctx, endpoint, model, err)
 	}
 	if prompt == 0 && completion == 0 {
-		return "", "", errNoStreamUsage
+		return failStream(ctx, endpoint, model, errNoStreamUsage)
 	}
 	// ★ B1 观测面：流式调用完成后归集（走到这里即 usage 可信）
 	recordChatUsageObs(ctx, model, prompt, cached)
@@ -1045,6 +1045,7 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 //	反向风险（把该收费的用量一起免掉）不成立：embed 在本产品里只服务知识库匹配/索引，
 //	没有任何「按嵌入向客户收费」的通路。
 func (c *Client) EmbedBatch(ctx context.Context, texts []string, batchSize ...int) ([][]float32, error) {
+	ctx = WithUsageStage(ctx, UsageStageKBEmbed)
 	ctx = WithPlatformCost(ctx, PlatformKBEmbed)
 	bs := 32
 	if len(batchSize) > 0 && batchSize[0] > 0 {
@@ -1086,7 +1087,7 @@ func (c *Client) embedChunk(ctx context.Context, texts []string) ([][]float32, e
 	endpoint := strings.TrimRight(base, "/") + "/embeddings"
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return failEmbed(ctx, endpoint, model, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
@@ -1102,24 +1103,24 @@ func (c *Client) embedChunk(ctx context.Context, texts []string) ([][]float32, e
 	defer cancel()
 	rel, err := c.embSem.Acquire(acqCtx)
 	if err != nil {
-		return nil, err
+		return failEmbed(ctx, endpoint, model, err)
 	}
 	defer c.inflight.Add(-1)
 	defer rel()
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return failEmbed(ctx, endpoint, model, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return nil, fmt.Errorf("embedding HTTP %d: %s", resp.StatusCode, string(b))
+		return failEmbed(ctx, endpoint, model, fmt.Errorf("embedding HTTP %d: %s", resp.StatusCode, string(b)))
 	}
 	// 解析嵌入响应（限制读取 8MB）
 	var er EmbedResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&er); err != nil {
-		return nil, err
+		return failEmbed(ctx, endpoint, model, err)
 	}
 	// ★ embedding token 用量归集（KB 匹配成本计入租户账单）
 	if uc := CollectorFrom(ctx2); uc != nil {

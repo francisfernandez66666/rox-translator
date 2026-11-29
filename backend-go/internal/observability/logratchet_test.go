@@ -30,7 +30,7 @@ import (
 //	cmd/dbtimecheck(6)、cmd/migrate-sqlite-to-pg(5)、cmd/rebuild-kb-index(5) 属工具型，可随改动顺带清。
 var logPrintfBaselines = map[string]int{
 	"internal": 170, // 2026-11-25 全量竞态实测；低于旧基线时必须同步下调，禁止留过期基线。
-	"cmd":      69,  // 2026-09-22 纳入盲区时实测值：server 40 / auto-approve 10 / dbtimecheck 6 / migrate-sqlite-to-pg 5 / rebuild-kb-index 5 / backfill-embeddings 3
+	"cmd":      68,  // 2026-11-29 实测下调：server 区少一处启动期 log.Printf（69→68）；仍按只减不增棘轮，禁止回调
 }
 
 // TestLogPrintfRatchet 扫描 internal/ 与 cmd/ 全部非测试源码统计 log.Printf 出现次数，超过基线即失败。

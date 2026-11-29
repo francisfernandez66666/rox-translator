@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"translator/internal/gate"
 )
 
 // untranslatedSegmentsCap 未译段清单的透出上限（条）。
@@ -52,6 +55,10 @@ type structureFingerprint struct {
 	brTags        int // '<br' 计数（含 <br>/<br/>/<br />）：表格内换行标记有没有丢（P1/G5）
 	htmlTags      int // 行内 HTML 标签总数（<b>/<i>/<span>/<br>…）：写回有没有吞标签（P1/G5）
 	cjkLines      int // 含汉字行数：非 CJK 目标语下即「残留源语」
+	// ★ 2026-11-29 S3 三档（交付结构观测）：只统计「译侧是否少于源侧」，不参与任何判死。
+	headings  int // `#` 起首的标题行数（1–6 个 #）：标题被合并/降级成正文的信号
+	enums     int // 枚举标记总数（①–⑳ / ⑴–⒇ / ⒈–⒛ 三族合计）：条目被合并的信号
+	numTokens int // 数字 token 个数：编号/量级被整段吃掉的信号（如标题编号 5.1 消失）
 }
 
 // computeStructureFingerprint 统计一份文本的结构指纹（纯函数，测试可直接喂字符串）。
@@ -78,8 +85,35 @@ func computeStructureFingerprint(text string) structureFingerprint {
 		if HasCJK(line) {
 			f.cjkLines++
 		}
+		// ★ S3 三档（2026-11-29）：标题／枚举标记／数字 token。
+		//   枚举标记直接走 gate.EnumerationMarkers —— 三族 rune 区间的唯一事实源在 gate 包，
+		//   这里再抄一份区间就是第二把尺子（AGENTS §一·11）。
+		t := strings.TrimSpace(line)
+		if isMDHeadingLine(t) {
+			f.headings++
+		}
+		for _, c := range gate.EnumerationMarkers(t) {
+			f.enums += c
+		}
+		f.numTokens += len(fidelityNumRe.FindAllString(t, -1))
 	}
 	return f
+}
+
+// fidelityNumRe 数字 token 计数用（**只用于计数**，不参与任何通过/不通过判定——
+// 数字守恒的唯一判据出口仍是 gate.NumbersPreserved 与 verifyDeliveredNumbers）。
+var fidelityNumRe = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)*`)
+
+// isMDHeadingLine 判断一行是否为 markdown 标题（`#` 起首、1–6 个 #、后接空白或行尾）。
+func isMDHeadingLine(t string) bool {
+	n := 0
+	for n < len(t) && t[n] == '#' {
+		n++
+	}
+	if n == 0 || n > 6 {
+		return false
+	}
+	return n == len(t) || t[n] == ' ' || t[n] == '\t'
 }
 
 // countHTMLTags 统计行内 HTML 标签个数（<b>/<i>/<span>/<br>/</span>…）。
@@ -113,6 +147,25 @@ func countHTMLTags(text string) int {
 // 因为「结构变了」既可能是真丢失（RC-5）也可能是合法重排（如 PDF 版式重建），
 // 交由审批/QA 判断，比静默交付安全得多。
 func structureFidelityWarnings(lang, src, out string) []string {
+	return structureFidelityWarningsOpts(lang, src, out, true)
+}
+
+// structureObserveEnabled 交付结构观测（S3 三档）的 kill-switch。
+// 档位＝env `FILE_STRUCTURE_OBSERVE`（`off`/`0`/`false` 关，其余一律保持开）。
+// 只给 env 不给管理台档位：三档只产出 warning、零成本、零阻断，运营没有关它的动机；
+// 留一个后台开关反而会变成「关掉之后屏幕上看不出少了什么」。
+func structureObserveEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FILE_STRUCTURE_OBSERVE"))) {
+	case "off", "0", "false":
+		return false
+	}
+	return true
+}
+
+// structureFidelityWarningsOpts structureFidelityWarnings 的**带档位**形态（纯函数）。
+// observe=false 时只跳过 S3 三档（标题／枚举／数字），既有七档照跑——
+// kill-switch 的射程只覆盖本批新增的那三档，不许顺手把存量保真信号一起关掉。
+func structureFidelityWarningsOpts(lang, src, out string, observe bool) []string {
 	label := langLabel(lang)
 	sf, of := computeStructureFingerprint(src), computeStructureFingerprint(out)
 	var w []string
@@ -136,6 +189,30 @@ func structureFidelityWarnings(lang, src, out string) []string {
 		if c.src != c.out {
 			w = append(w, fmt.Sprintf("%s 产物%s与原文不一致：原文 %d / 产物 %d（差 %+d），"+
 				"该格式标记在写回链上丢失", label, c.name, c.src, c.out, c.out-c.src))
+		}
+	}
+	// ★ 2026-11-29 S3 交付结构观测（三档，**只报「译侧少于源侧」、永不判死**）。
+	//   为什么只报「少于」：这三档多出来从不构成缺陷（补充说明、把散文改写成列表都是合法译法），
+	//   而少掉才是「条目被合并/编号被吃掉」的形态——现网实证 tv13 希伯来语交付件标题编号
+	//   `5.1` 整段消失、源 ①–⑥ 交付成 ①–⑤，行数与 `|` 数都没变，既有七档一条都看不见。
+	//   判死权不在这里：缺号/重号由 gate 的「枚举标记守恒」检查硬拦、缺数字由
+	//   verifyDeliveredNumbers 逐格兜底；本条只负责把「结构变少」从静默变成一条可读读数。
+	if observe {
+		for _, c := range []struct {
+			name     string
+			src, out int
+		}{
+			{"标题数", sf.headings, of.headings},
+			{"枚举标记数", sf.enums, of.enums},
+			{"数字个数", sf.numTokens, of.numTokens},
+		} {
+			if c.src == 0 {
+				continue // 源侧本来没有这一维 ⇒ 无量可失（不产出噪音）
+			}
+			if c.out < c.src {
+				w = append(w, fmt.Sprintf("%s 产物%s少于原文：原文 %d / 产物 %d（少 %d），"+
+					"疑似条目被合并或编号被吃掉，请对照原文件核对", label, c.name, c.src, c.out, c.src-c.out))
+			}
 		}
 	}
 	// 残留源语（漏译）信号：仅对非 CJK 目标语判定——简/繁/日/韩的译文本就是汉字，无从区分。
@@ -182,6 +259,8 @@ func segmentTextView(texts []string, tr map[string]string) (srcView, outView str
 func collectFidelityWarnings(srcPath, srcExt string, texts []string,
 	langTranslations map[string]map[string]string, langArtifact map[string]string, langs []string) []string {
 	srcReal, srcOK := readPlainTextView(srcPath, srcExt)
+	// ★ S3 kill-switch 只在这里读一次（env），纯函数保持无环境依赖，测试可直接喂两种档位。
+	observe := structureObserveEnabled()
 	var warnings []string
 	for _, lc := range langs {
 		tr := langTranslations[lc]
@@ -190,12 +269,12 @@ func collectFidelityWarnings(srcPath, srcExt string, texts []string,
 		}
 		art := langArtifact[lc]
 		if outReal, ok := readPlainTextView(art, ""); ok && srcOK {
-			warnings = append(warnings, structureFidelityWarnings(lc, srcReal, outReal)...)
+			warnings = append(warnings, structureFidelityWarningsOpts(lc, srcReal, outReal, observe)...)
 			continue
 		}
 		// 二进制产物或读取失败：回落段级视图（只能暴露漏译/残留中文，见本文件头口径说明）
 		sv, ov := segmentTextView(texts, tr)
-		warnings = append(warnings, structureFidelityWarnings(lc, sv, ov)...)
+		warnings = append(warnings, structureFidelityWarningsOpts(lc, sv, ov, observe)...)
 	}
 	return capWarnings(warnings)
 }

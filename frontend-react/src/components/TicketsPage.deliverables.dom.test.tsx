@@ -61,7 +61,7 @@ afterEach(cleanup)
 async function openDetail(no: string) {
   const cells = await screen.findAllByText(no)
   const row = cells[0].closest('tr') as HTMLElement
-  const btns = [...row.querySelectorAll('td')[6].querySelectorAll('button')]
+  const btns = [...row.querySelector('td:last-child')!.querySelectorAll('button')]
   fireEvent.click(btns[btns.length - 1])
   await waitFor(() => expect(document.querySelector('[data-testid="tk-progress-dialog"]')).toBeTruthy())
 }
@@ -130,7 +130,7 @@ describe('工单详情面 · 交付件清单与退化露出', () => {
     render(<TicketsPage />)
     const cells = await screen.findAllByText('T-1')
     const row = cells[0].closest('tr') as HTMLElement
-    fireEvent.click(row.querySelectorAll('td')[6].querySelectorAll('button')[0]) // 操作列第一个＝下载
+    fireEvent.click(row.querySelector('td:last-child')!.querySelectorAll('button')[0]) // 操作列第一个＝下载
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalled())
     // 文案走 i18n 键（key 由另一 agent 补译），此处只要求它**不是**空、且确实弹了一次
     expect(String(mocks.toastError.mock.calls[0][0])).not.toEqual('')
@@ -173,7 +173,7 @@ describe('工单详情面 · 交付件清单与退化露出', () => {
     render(<TicketsPage />)
     const cells = await screen.findAllByText('T-1')
     const row = cells[0].closest('tr') as HTMLElement
-    fireEvent.click(row.querySelectorAll('td')[6].querySelectorAll('button')[0])
+    fireEvent.click(row.querySelector('td:last-child')!.querySelectorAll('button')[0])
     await waitFor(() => expect(document.querySelector('[data-testid="tk-dl-progress"]')).toBeTruthy())
     resolve()
     await waitFor(() => expect(document.querySelector('[data-testid="tk-dl-progress"]')).toBeNull())

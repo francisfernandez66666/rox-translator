@@ -13,12 +13,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	"translator/internal/billing"
 	"translator/internal/config"
 	"translator/internal/fileproc"
-	"translator/internal/llmsource"
 	"translator/internal/llm"
+	"translator/internal/llmsource"
 	"translator/internal/observability"
 	"translator/internal/store"
+	"translator/internal/tenant"
 )
 
 // DispatchChunkOutcome 派发单的编排结果（供 HandleFile 决定是否继续拼回写回）。
@@ -31,9 +33,10 @@ type DispatchChunkOutcome struct {
 // TryDispatchChunks 工单开工时调用一次：动态决策 + 派发整单。
 //
 // 参数：
-//   localAvailPct 由调用方注入的主站可用内存比例
-//   rc 广州机动态读数（由调用方从 probe 现读现填）
-//   st/cfg 供 llmsource.Current 取当前生效 Key（唯一读点）
+//
+//	localAvailPct 由调用方注入的主站可用内存比例
+//	rc 广州机动态读数（由调用方从 probe 现读现填）
+//	st/cfg 供 llmsource.Current 取当前生效 Key（唯一读点）
 func (e *Engine) TryDispatchChunks(ctx context.Context, st *store.Store, cfg *config.Config,
 	localAvailPct float64, rc fileproc.RemoteCapacitySnapshot,
 	inputs []string, pages int, payloadLen int64, lang string,
@@ -85,6 +88,7 @@ func (e *Engine) TryDispatchChunks(ctx context.Context, st *store.Store, cfg *co
 	if err := os.MkdirAll(filepath.Dir(zipPath), 0755); err != nil {
 		return out, fmt.Errorf("建产物目录失败: %w", err)
 	}
+	ctx = llm.WithUsageStage(ctx, llm.UsageStageFileDispatch)
 	res, err := fileproc.DispatchChunkRun(ctx, fileproc.ChunkRunRequest{
 		SessionID: sessionID,
 		InputPDF:  inputPDF,
@@ -106,6 +110,10 @@ func (e *Engine) TryDispatchChunks(ctx context.Context, st *store.Store, cfg *co
 	if uc := llm.CollectorFrom(ctx); uc != nil && res.TokensUsed > 0 {
 		uc.AddBilled(res.TokensUsed)
 	}
+	if tid := tenant.FromContext(ctx); tid > 0 && res.TokensUsed > 0 {
+		billing.RecordUsageAttributed(tid, tenant.UserFromContext(ctx), llm.TicketIDFromCtx(ctx), llm.UsageStageFileDispatch,
+			"translate", "remote", snap.OnlineModel, lang, res.TokensUsed, "file", tenant.ModeFromContext(ctx), llm.AbortFromCtx(ctx))
+	}
 	observability.Info(ctx, "工单块级派发回执", "chunks", res.ChunkCount, "tokens", res.TokensUsed)
 	return out, nil
 }
@@ -113,9 +121,10 @@ func (e *Engine) TryDispatchChunks(ctx context.Context, st *store.Store, cfg *co
 // MaybeDispatchTicket 在 HandleFile 入口调用一次：按两侧资源决定是否整单派发。
 //
 // 返回 (result, handled)：
-//   handled=false → 调用方走原有主站链路（非派发单，逐字不变）
-//   handled=true  → 整单已在广州做完，result 可直接返回；派发失败也 handled=true，
-//                   但 result.Error 非空，调用方不得再回主站做一半（整单锁定）。
+//
+//	handled=false → 调用方走原有主站链路（非派发单，逐字不变）
+//	handled=true  → 整单已在广州做完，result 可直接返回；派发失败也 handled=true，
+//	                但 result.Error 非空，调用方不得再回主站做一半（整单锁定）。
 //
 // 只接 PDF 还原模式：其它格式与非 PDF 本就不在派发白名单内（DispatchEligible 判）。
 func (e *Engine) MaybeDispatchTicket(ctx context.Context, filePath string,
@@ -156,8 +165,8 @@ func (e *Engine) MaybeDispatchTicket(ctx context.Context, filePath string,
 		TokensUsed: out.Result.TokensUsed,
 		PointsUsed: e.PointsOfTokens(e.UsageDisplayTokens(ctx)),
 		Data: FileTranslateData{
-			TargetLangs:  []string{firstLang(options)},
-			Translations: map[string]map[string]string{firstLang(options): out.Result.Translations},
+			TargetLangs:    []string{firstLang(options)},
+			Translations:   map[string]map[string]string{firstLang(options): out.Result.Translations},
 			SourceSegments: out.Result.Texts,
 		},
 	}

@@ -795,6 +795,26 @@ func (s *Store) UpdateStagedPhraseContent(id int64, phrase, replacement string) 
 	return true, nil
 }
 
+// conflictingLayer1TermExists 判同 (源语言,源词,目标语) 是否已有不同译文的 L1 硬闸词。
+// 只做存在性查询，不改数据；调用方据此把新词降 L2。
+func (s *Store) conflictingLayer1TermExists(e *KBStagedEntry) bool {
+	if s == nil || s.db == nil || e == nil {
+		return false
+	}
+	var n int
+	err := db.QueryRow(s.db, db.CurrentDialect(),
+		`SELECT COUNT(*) FROM kb_entries WHERE layer=1 AND source_lang=? AND source_text=? AND target_lang=? AND target_text<>?`,
+		e.SrcLang, e.SrcText, e.TgtLang, e.TgtText).Scan(&n)
+	return err == nil && n > 0
+}
+
+// HasConflictingLayer1Term 供管理台新增入口复用 G8 冲突闸（与 AutoApproveEntry 同口径）。
+func (s *Store) HasConflictingLayer1Term(srcLang, srcText, tgtLang, target string) bool {
+	return s.conflictingLayer1TermExists(&KBStagedEntry{
+		SrcLang: srcLang, SrcText: srcText, TgtLang: tgtLang, TgtText: target,
+	})
+}
+
 // AutoApproveEntry 自动清洗+审批条目：直接落正式库（SaveEntry）+ 记录一条已通过待审留痕。
 // 流程改造（2026-09-02）：采集内容不再滞留待审池等人工审批，改为采集即自动清洗（源语言
 // 已在 crawler 层纠正）+ 直接嵌入正式库 + 在待审表留一条 approved 记录供人工事后查看/驳回/改正。
@@ -806,6 +826,11 @@ func (s *Store) UpdateStagedPhraseContent(id int64, phrase, replacement string) 
 func (s *Store) AutoApproveEntry(tid int64, e *KBStagedEntry) error {
 	if e.TargetPackID <= 0 || e.SrcText == "" || e.TgtText == "" || e.TgtLang == "" {
 		return nil
+	}
+	// ★ 2026-11-25 G8：同一 (source,lang) 已存在不同 layer=1 canonical 时，
+	//   新词不得再插一条 L1（termReqs 只取第一条，顺序不稳定）。降 L2 保留数据。
+	if e.Layer == 1 && s.conflictingLayer1TermExists(e) {
+		e.Layer = 2
 	}
 	e.SrcHash = scrapeEntryHash(e.SrcLang, e.SrcText, e.TgtLang, e.TgtText)
 	module := "imported"

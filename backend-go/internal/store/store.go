@@ -396,10 +396,21 @@ func (s *Store) migrate() error {
 			cost INTEGER NOT NULL DEFAULT 0,         -- 扣减 token
 			-- ★ P1-2（2026-09-14）：'charge'=实扣 / 'log'=留痕不扣费 / 'settle'=欠费结算调整
 			charge_kind TEXT NOT NULL DEFAULT 'charge',
+			ticket_id INTEGER NOT NULL DEFAULT 0,   -- 工单归因；0=非工单调用
+			stage TEXT NOT NULL DEFAULT '',         -- 初翻/评估/校对/回写等阶段
 			created_at TEXT
 		)`,
 		// 按租户+时间查询用量的索引
 		`CREATE INDEX IF NOT EXISTS idx_usage_tenant ON usage_ledger(tenant_id, created_at)`,
+		// 工单阶段生命周期：记录零模型成本阶段，金额仍只认 usage_ledger
+		`CREATE TABLE IF NOT EXISTS ticket_usage_stages (
+			tenant_id INTEGER NOT NULL DEFAULT 1,
+			ticket_id INTEGER NOT NULL,
+			stage TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT '',
+			updated_at TEXT,
+			PRIMARY KEY(ticket_id,stage)
+		)`,
 		// ★ 性能优化 B6：日用量计数器表——替代每次翻译请求都对 usage_ledger 做
 		//   created_at LIKE 全表扫描（gateUsage→CheckDailyQuota→DailyUsage）。
 		//   落账时增量更新，查询 O(1) 命中主键。
@@ -857,6 +868,8 @@ var columnAdditions = []colDef{
 	// ★ P1-2（2026-09-14）：计费语义标记——'charge'=实扣 / 'log'=留痕不扣费 / 'settle'=欠费结算调整。
 	//   老库存量行默认 'charge'（历史留痕行无法回溯区分，按实扣保守处理并已在代码注释声明）。
 	{"usage_ledger", "charge_kind", "ALTER TABLE usage_ledger ADD COLUMN charge_kind TEXT NOT NULL DEFAULT 'charge'"},
+	{"usage_ledger", "ticket_id", "ALTER TABLE usage_ledger ADD COLUMN ticket_id INTEGER NOT NULL DEFAULT 0"},
+	{"usage_ledger", "stage", "ALTER TABLE usage_ledger ADD COLUMN stage TEXT NOT NULL DEFAULT ''"},
 	{"rate_card", "provider", "ALTER TABLE rate_card ADD COLUMN provider TEXT NOT NULL DEFAULT ''"},
 	{"audit_logs", "before_val", "ALTER TABLE audit_logs ADD COLUMN before_val TEXT NOT NULL DEFAULT ''"},
 	{"audit_logs", "after_val", "ALTER TABLE audit_logs ADD COLUMN after_val TEXT NOT NULL DEFAULT ''"},
@@ -995,6 +1008,7 @@ func (s *Store) migrateColumnsSQLite() error {
 	// ★ 性能优化 B7：补列迁移完成后再建联合索引（引用 org_id 等后加列，否则建表期报错）
 	db.Exec(s.db, db.CurrentDialect(), `CREATE INDEX IF NOT EXISTS idx_users_tenant_org ON users(tenant_id, org_id)`)
 	db.Exec(s.db, db.CurrentDialect(), `CREATE INDEX IF NOT EXISTS idx_usage_tenant_user ON usage_ledger(tenant_id, user_id, created_at)`)
+	db.Exec(s.db, db.CurrentDialect(), `CREATE INDEX IF NOT EXISTS idx_usage_ticket_stage ON usage_ledger(ticket_id, stage)`)
 	return nil
 }
 
@@ -1019,6 +1033,9 @@ func (s *Store) migrateColumnsPG() error {
 		return err
 	}
 	if err := db.ExecDDL(s.db, d, `CREATE INDEX IF NOT EXISTS idx_usage_tenant_user ON usage_ledger(tenant_id, user_id, created_at)`); err != nil {
+		return err
+	}
+	if err := db.ExecDDL(s.db, d, `CREATE INDEX IF NOT EXISTS idx_usage_ticket_stage ON usage_ledger(ticket_id, stage)`); err != nil {
 		return err
 	}
 	return nil

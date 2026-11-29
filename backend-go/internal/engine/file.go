@@ -125,6 +125,10 @@ type FileTranslateData struct {
 	// ★ 工单双模式（2026-09-13）：原格式写回失败（重试后仍败）已降级纯文案交付的语言代码。
 	//   翻译内容已交付（.md 在 Files 中），工单仍为成功，但轨迹/通知据此提示"版式未还原"。
 	DegradedLangs []string `json:"degraded_langs,omitempty"`
+	// SemanticFlagged ★ 2026-11-29 S4：语义回译抽检判"意思不一致"的语言代码（去重、按最终语言顺序）。
+	// 与 DegradedLangs 刻意分开：那是"版式没还原"，这是"译得不对"，处置动作不同
+	// （前者可接受纯文案，后者必须人工看译文）。零值不序列化：老客户端与"本次没抽检"逐字相同。
+	SemanticFlagged []string `json:"semantic_flagged,omitempty"`
 	// Translations 原文→译文映射（语言维度），供工单执行器回写 tm_segments 长期沉淀；
 	// 不序列化进 SSE/HTTP 响应（体量大且前端无需）。
 	Translations map[string]map[string]string `json:"-"`
@@ -643,6 +647,9 @@ const minimalInstrRescueMarker = "MINIMAL_INSTR_SEG_RESCUE_V1"
 //
 //	（与 file.go 其余写入点同形，写入点守护的机械闸门据此仍认得这一处）。
 func (e *Engine) translateSegmentMinimal(ctx context.Context, seg, lc string) (string, bool) {
+	if llm.TicketIDFromCtx(ctx) > 0 {
+		ctx = llm.WithUsageStage(ctx, llm.UsageStageFileRepair)
+	}
 	r, err := e.TranslateOne(WithMinimalInstruction(ctx), seg, []string{lc}, false, config.StageAIInitial)
 	if err != nil || r == nil {
 		return "", false
@@ -695,7 +702,7 @@ func (e *Engine) translateSegmentWithContext(ctx context.Context, seg, targetLan
 	if !e.ReviewEnabled(ctx) {
 		return "", false
 	}
-	cctx := WithMinimalInstruction(ctx)
+	cctx := llm.WithUsageStage(WithMinimalInstruction(ctx), llm.UsageStageFileContextRetry)
 	if strings.TrimSpace(ref) != "" {
 		cctx = WithSegmentContext(cctx, ref)
 	}
@@ -730,7 +737,7 @@ func (e *Engine) recordRescueReviewEval(ctx context.Context, src, tr, lc string)
 	if e == nil || e.Evals == nil || !e.ReviewEnabled(ctx) || !e.Evals.ShouldSample() {
 		return
 	}
-	total, _, err := e.Evals.Evaluate(ctx, src, tr, lc, "review")
+	total, _, err := e.Evals.Evaluate(llm.WithUsageStage(ctx, llm.UsageStageEvalsReview), src, tr, lc, "review")
 	if err != nil {
 		observability.Warn(ctx, "文件翻译：救援段复核评估失败（不影响采纳）", "lang", lc, "err", err.Error(), "mark", ctxRetryMarker)
 		return
@@ -1527,6 +1534,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		//   屏幕上表现为"触发条件加了但一次都没跑"（本批 ctx2 小件实测：3 条数字不过、
 		//   journal 里一条 [file-ctx-retry] 都没有，正是这个 continue 干的）。
 		if len(missing0) > 0 {
+			e.markUsageStage(ctx, llm.UsageStageFileRepair, "running")
 			budget := hardGateBudget()
 			loopStart := time.Now()
 			for attempt := 1; attempt <= fileHardgateMaxAttempts; attempt++ {
@@ -1647,6 +1655,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					}
 				}
 			}
+			e.markUsageStage(ctx, llm.UsageStageFileRepair, "success")
 		}
 		// ★ 2026-11-21 用户令：上下文重译——按原文回落之前的最后一条腿。
 		//   前面的腿（批量重译 3 轮 / 逐段极简 / 定向补译）都在"无语境"下重拨，
@@ -1687,6 +1696,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 							"dropped_missing", dm, "dropped_numbers", dn, "dropped_script", ds)
 					}
 					log.Printf("[file-ctx-retry] lang=%s 上下文重译：缺失 %d 段 / 形态不过 %d 段（上限 %d）", lc, missing, problem, limit)
+					e.markUsageStage(ctx, llm.UsageStageFileContextRetry, "running")
 					got := e.retranslateWithContextTargets(ctx, lc, texts, fileHeaderCtx, limit, targets)
 					for m, v := range got {
 						// 采纳判据与其余写入点**同一把尺子**（换腿不是换尺子）。retranslateMissingWithContext
@@ -1706,6 +1716,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						observability.Info(ctx, "文件翻译：上下文重译救回未译段", "lang", lc, "rescued", len(got),
 							"missing", missing, "problem", problem, "mark", ctxRetryMarker)
 					}
+					e.markUsageStage(ctx, llm.UsageStageFileContextRetry, "success")
 				}
 			}
 		}
@@ -1853,6 +1864,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	// 配音是增值产物，字幕与译文才是资产，**绝不**因为没出声把整单判死。
 	// 容器映射的唯一事实源是 fileproc.DubContainerFor，这里不另抄一份后缀判断。
 	dubTranslatedAudio := func(lc string, lines []string) ([]string, string) {
+		e.markUsageStage(ctx, llm.UsageStageTTS, "running")
 		paths := map[string]string{}
 		synth := func(container string) error {
 			suffix := e.artifactLangSuffix(lc) + container
@@ -1865,16 +1877,19 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		}
 		container, fellBack, serr := dubWithFallback(ext, synth)
 		if serr != nil {
+			e.markUsageStage(ctx, llm.UsageStageTTS, "warning")
 			observability.Warn(ctx, "译文配音跳过（不影响译文 .md 交付）",
 				"lang", lc, "error", serr.Error())
 			return nil, fmt.Sprintf("%s 未生成译文配音（%s）；译文 .md 已完整交付", config.LangNames[lc], serr.Error())
 		}
 		if fellBack {
+			e.markUsageStage(ctx, llm.UsageStageTTS, "warning")
 			observability.Warn(ctx, "译文配音回落 mp3（原容器转码不可用）", "lang", lc)
 			return []string{paths[container]}, fmt.Sprintf(
 				"%s 配音已回落 mp3（原容器 %s 转码不可用，服务器需安装 ffmpeg）；译文 .md 不受影响",
 				config.LangNames[lc], fileproc.DubContainerFor(ext))
 		}
+		e.markUsageStage(ctx, llm.UsageStageTTS, "success")
 		return []string{paths[container]}, ""
 	}
 
@@ -2428,6 +2443,18 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			"count", len(fidelityWarnings), "langs", strings.Join(finalLangs, ","), "file", filepath.Base(filePath))
 	}
 
+	// ★ 2026-11-29 S4（语义回译抽检闸）：结构/数字闸都只看形状，`成交`→חסד（恩惠）这类
+	//   "形状完好、意思反了"的译文能全绿交付。这里按语言确定性等距抽 N 段送语义判据
+	//   （复用 qualityjudge 的 initial_evals 档，成本平台承担），不通过 ⇒ 进 SemanticFlagged
+	//   ＋ gate_warnings。**不自动重译**：主观分重译易震荡烧钱（与 applyEvalDisposition 同取向）。
+	//   fail-open：抽检不可用只出声、不标记（把上游抖动写成"译文有问题"会让客户白重跑一整单）。
+	semanticFlagged, semanticWarnings := e.semanticSampleWarnings(ctx, texts, langTranslations, finalLangs)
+	if len(semanticWarnings) > 0 {
+		gateWarnings = append(gateWarnings, semanticWarnings...)
+		observability.Warn(ctx, "文件交付语义抽检发出警告（不自动重译，明细见工单 gate_warnings）",
+			"count", len(semanticWarnings), "flagged", strings.Join(semanticFlagged, ","), "file", filepath.Base(filePath))
+	}
+
 	// ★ 2026-10-25 修法 C（方案 §10.6-C）：**一个可用交付物都没有时不许报「✅ 完成」**。
 	//   两条调用路径的零产物处置此前不一致：多文件路径在 service 侧把 `len(res.Files)==0` 判失败，
 	//   而单文件路径只看 `res.Error`——于是「译文全缺/写回与纯文案兜底都失败」那一单会以
@@ -2454,6 +2481,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				SourceSegments:       texts,
 				GateWarnings:         gateWarnings,
 				DegradedLangs:        degraded,
+				SemanticFlagged:      semanticFlagged,
 			},
 			TokensUsed: tp + tc,
 			PointsUsed: e.PointsOfTokens(e.UsageDisplayTokens(ctx)),
@@ -2483,6 +2511,8 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			SourceSegments: texts,
 			GateWarnings:   gateWarnings, // 整改 R1：质量/文化闸门警告 + P1 结构保真警告
 			DegradedLangs:  degraded,     // ★ 双模式：版式还原失败已降级纯文案的语言
+			// ★ 2026-11-29 S4：语义抽检判"意思不一致"的语言（不自动重译，交人工判断）
+			SemanticFlagged: semanticFlagged,
 		},
 		Files:      filesOut,
 		TextFiles:  textOut, // ★ 还原模式纯文案旁路产物（工单执行器登记为附加交付物）
@@ -2649,7 +2679,7 @@ func (e *Engine) reviewBatchSafe(ctx context.Context, sources, translations []st
 	if onDone != nil {
 		onDone(0, len(translations))
 	}
-	rev := e.ReviewTranslationBatch(ctx, srcs, tgts, lang, config.StageReview)
+	rev := e.ReviewTranslationBatch(llm.WithUsageStage(ctx, llm.UsageStageFileReview), srcs, tgts, lang, config.StageReview)
 	out := make([]string, len(translations))
 	copy(out, translations)
 	for j, i := range idxs {

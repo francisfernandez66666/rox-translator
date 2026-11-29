@@ -212,6 +212,8 @@ func (s *Server) ChargeUsageRealtime(ctx context.Context, model string, prompt, 
 	// 不读模式因子，客户按报文算出来的账与实扣差一截且无从发现。
 	// 免费模式（charge=false）同样记录：台账按 billed 留痕（quantity 一致），出参口径才能对得上。
 	uid := tenant.UserFromContext(ctx)
+	ticketID := llm.TicketIDFromCtx(ctx)
+	stage := llm.UsageStageFromCtx(ctx)
 	// ★ 2026-09-29 〇-AD：平台承担用量（知识库 Embedding、行业包采集等后台任务）
 	//   一律**只留痕、不扣租户余额**，并且**不写收集器**——收集器是对外「本次消耗多少积分」
 	//   的唯一口径（F-49① 的等值承诺就是「出参 = 实扣」），把平台承担的量也记进去，
@@ -239,7 +241,7 @@ func (s *Server) ChargeUsageRealtime(ctx context.Context, model string, prompt, 
 		if uc := llm.CollectorFrom(ctx); uc != nil {
 			uc.AddFreeBilled(billed)
 		}
-		_ = s.Store.LogUsage(tid, uid, store.TaskTypeInstantFree, model, model, tenant.LangFromContext(ctx), billed, "text", mode)
+		_ = s.Store.LogUsageAttributed(tid, uid, ticketID, stage, store.TaskTypeInstantFree, model, model, tenant.LangFromContext(ctx), billed, "text", mode)
 		if uid > 0 {
 			if _, err := s.Store.RateDayAdd(store.RateScopeFreePointUser, strconv.FormatInt(uid, 10), pts); err != nil {
 				observability.Warn(ctx, "免费档账号额度累加失败（本次仍按免费放行）", "uid", uid, "error", err.Error())
@@ -262,7 +264,7 @@ func (s *Server) ChargeUsageRealtime(ctx context.Context, model string, prompt, 
 		// ★ 自备台账的 ctx（知识库索引重建按租户字符占比分摊后自己落 LogUsageBatch）不再补行，
 		//   否则同一笔 token 记两次、超管看板的「平台承担」翻倍。
 		if !llm.IsSelfLedgeredUsage(ctx) {
-			_ = s.Store.LogUsage(tid, uid, reason, model, model, tenant.LangFromContext(ctx), billed, "platform", mode)
+			_ = s.Store.LogUsageAttributed(tid, uid, ticketID, stage, reason, model, model, tenant.LangFromContext(ctx), billed, "platform", mode)
 		}
 		s.metrics.addUsage(0)
 		return nil
@@ -272,12 +274,12 @@ func (s *Server) ChargeUsageRealtime(ctx context.Context, model string, prompt, 
 	}
 	if hasRule && !rule.Charge {
 		// 免费模式：仅留痕计量（用量看板可见、cost=0），不扣双桶台账
-		_ = s.Store.LogUsage(tid, uid, "translate", model, model, tenant.LangFromContext(ctx), billed, "text", mode)
+		_ = s.Store.LogUsageAttributed(tid, uid, ticketID, stage, "translate", model, model, tenant.LangFromContext(ctx), billed, "text", mode)
 		s.metrics.addUsage(0)
 		return nil
 	}
 	// 收费模式：批量落库（sink）扣减，biz_mode 落真实模式（原硬编码 "pro" 口径修正）
-	billing.RecordUsage(tid, uid, "translate", model, model, tenant.LangFromContext(ctx), billed, "text", mode, llm.AbortFromCtx(ctx))
+	billing.RecordUsageAttributed(tid, uid, ticketID, stage, "translate", model, model, tenant.LangFromContext(ctx), billed, "text", mode, llm.AbortFromCtx(ctx))
 	s.metrics.addUsage(billed)
 	return nil
 }

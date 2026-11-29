@@ -388,6 +388,10 @@ func (s *Store) SettleExhausted(tid int64, owed int64) (int64, error) {
 // ★ 整改 B4：扣减与台账落账合并同一 IMMEDIATE 事务——此前 DeductWithGrants 独立提交后
 // ledger INSERT 失败即产生「扣了钱无流水」的对账单向缺口。单价预读仍在事务外完成。
 func (s *Store) RecordUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string) (int64, error) {
+	return s.recordUsage(tid, userID, taskType, provider, model, lang, quantity, bizKind, bizMode, 0, "")
+}
+
+func (s *Store) recordUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, ticketID int64, stage string) (int64, error) {
 	price, cost := s.pricingCost(taskType, provider, lang, quantity) // ★ C1：统一 cost=qty×price×mult
 	// D-9：可用池判定**必须在 Begin 之前**——它在另一条连接上读部门子树用量，
 	// 而本库（SQLite）只有一个写连接，IMMEDIATE 事务开着时再读会撞锁、失败、被 fail-open 吞成
@@ -407,8 +411,8 @@ func (s *Store) RecordUsage(tid, userID int64, taskType, provider, model, lang s
 	}
 	id, err := db.InsertID(tx, db.CurrentDialect(), "id",
 		// ★ P1-2（2026-09-14）：charge_kind 区分实扣('charge')/留痕('log')/结算('settle')，退款与对账只认实扣
-		"INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'charge',?)",
-		tid, userID, taskType, provider, model, quantity, price, cost, bizKind, bizMode, time.Now().UTC().Format(time.RFC3339))
+		"INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, ticket_id, stage, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'charge',?,?,?)",
+		tid, userID, taskType, provider, model, quantity, price, cost, bizKind, bizMode, ticketID, stage, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, err // 落账失败 → 扣减一并回滚（修复「扣钱无流水」）
 	}
@@ -435,6 +439,8 @@ type UsageBatchRow struct {
 	Quantity int64
 	BizKind  string
 	BizMode  string
+	TicketID int64
+	Stage    string
 	// OccurredAt ★ B2 口径修正（2026-09-12）：用量实际发生时间（RFC3339，入队时刻）。
 	//   旧实现批量落账写 flush 时刻，导致「退款窗口消耗核算」把迟flush的历史用量
 	//   误计入本单支付后消耗。空串=调用方未提供，退回当前时间。
@@ -486,7 +492,7 @@ func (s *Store) RecordUsageBatch(tid int64, rows []UsageBatchRow) (int64, error)
 	// 代价如实登记：同事务里 SELECT 台账的次数从 1 变成 len(rows)（都是同一批行锁，不新增事务、不新增提交）。
 	// 真正会退化的是"批内每行都要重扫一次台账"——台账行数是个位数（同租户同期最多几条包），
 	// 所以下游 UPDATE 才是主要成本；本函数仍在同一个 IMMEDIATE 事务里，B2 想消除的 SQLITE_BUSY 没有被带回来。
-	const insertSQL = "INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'charge',?)"
+	const insertSQL = "INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, ticket_id, stage, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'charge',?,?,?)"
 	var firstID int64
 	for i, pr := range pricedRows {
 		ts := pr.OccurredAt
@@ -498,7 +504,7 @@ func (s *Store) RecordUsageBatch(tid int64, rows []UsageBatchRow) (int64, error)
 			return 0, e // 余额不足整体回滚（W12：只有"这个人这一档合计不够"才报欠费）
 		}
 		id, e := db.InsertID(tx, db.CurrentDialect(), "id", insertSQL,
-			tid, pr.UserID, pr.TaskType, pr.Provider, pr.Model, pr.Quantity, pr.price, pr.cost, pr.BizKind, pr.BizMode, ts)
+			tid, pr.UserID, pr.TaskType, pr.Provider, pr.Model, pr.Quantity, pr.price, pr.cost, pr.BizKind, pr.BizMode, pr.TicketID, pr.Stage, ts)
 		if e != nil {
 			return 0, e
 		}
@@ -525,7 +531,7 @@ func (s *Store) LogUsageBatch(tid int64, rows []UsageBatchRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	const insertSQL = "INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'log',?)"
+	const insertSQL = "INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, ticket_id, stage, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'log',?,?,?)"
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -540,7 +546,7 @@ func (s *Store) LogUsageBatch(tid int64, rows []UsageBatchRow) error {
 		// ★ C1：与 RecordUsageBatch 同口径 cost=qty×price×mult
 		price, cost := s.pricingCost(r.TaskType, r.Provider, r.Lang, r.Quantity)
 		if _, e := db.Exec(tx, db.CurrentDialect(), insertSQL,
-			tid, r.UserID, r.TaskType, r.Provider, r.Model, r.Quantity, price, cost, r.BizKind, r.BizMode, ts); e != nil {
+			tid, r.UserID, r.TaskType, r.Provider, r.Model, r.Quantity, price, cost, r.BizKind, r.BizMode, r.TicketID, r.Stage, ts); e != nil {
 			return e
 		}
 		// ★ 〇-AD 补丁二：日计数器只累**客户自发**的量（同 LogUsage 一个名单）。
@@ -564,12 +570,16 @@ func (s *Store) LogUsageBatch(tid int64, rows []UsageBatchRow) error {
 // LogUsage 只记录用量、不扣余额（billing 未强制计费时用于留痕计量）。
 // 参数：同 RecordUsage；仅返回错误。
 func (s *Store) LogUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string) error {
+	return s.logUsage(tid, userID, taskType, provider, model, lang, quantity, bizKind, bizMode, 0, "")
+}
+
+func (s *Store) logUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, ticketID int64, stage string) error {
 	// ★ C1（2026-09-12）：与 RecordUsage/批量路径同一 cost 公式，SUM(cost) 可对账
 	price, cost := s.pricingCost(taskType, provider, lang, quantity)
 	_, err := db.Exec(s.db, db.CurrentDialect(),
 		// charge_kind='log'：留痕行不参与退款消耗核算（P1-2）
-		"INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'log',?)",
-		tid, userID, taskType, provider, model, quantity, price, cost, bizKind, bizMode, time.Now().UTC().Format(time.RFC3339))
+		"INSERT INTO usage_ledger (tenant_id, user_id, task_type, provider, model, quantity, unit_price, cost, biz_kind, biz_mode, charge_kind, ticket_id, stage, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'log',?,?,?)",
+		tid, userID, taskType, provider, model, quantity, price, cost, bizKind, bizMode, ticketID, stage, time.Now().UTC().Format(time.RFC3339))
 	if err == nil && countsTowardDailyUsage(taskType) {
 		// ★ 性能优化 B6：同步累加日计数器。〇-AD 补丁二：平台承担的那几类用途标签
 		//   （知识库 Embedding／后台任务／行业包采集／Judge 抽样／判域）**不累加**——

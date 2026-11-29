@@ -3,19 +3,31 @@
 // （大件走分块派发，旧档是为 1G 低配机设的）。
 //
 // 本文件钉住三件事：
-//   ① 现读 pdfPageHardLimit 恰为 400；
-//   ② 边界判据：400 页放行、401 页拒绝（n > limit 的语义）；
-//   ③ checkPdfLimits 的判据必须委托常量（n > pdfPageHardLimit），不许内联回 400/120 字面量。
+//
+//	① 现读 pdfPageHardLimit 恰为 400；
+//	② 边界判据：400 页放行、401 页拒绝（n > limit 的语义）；
+//	③ checkPdfLimits 的判据必须委托常量（n > pdfPageHardLimit），不许内联回 400/120 字面量。
 //
 // 反证腿：把假源码的常量改回 120，同一套判据必须判红。
 // ============================================
 package api
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+// pdfGateReadFile 读相对本包目录（backend-go/internal/api）的源码；读不到判红。
+func pdfGateReadFile(t *testing.T, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(rel)
+	if err != nil {
+		t.Fatalf("读 %s 失败（判据按相对本包目录的字面路径走）：%v", rel, err)
+	}
+	return string(b)
+}
 
 // pdfGateStripComments 丢掉整行 // 注释，只留会被编译的代码。
 // 必须先剥：upload.go 的说明注释里就写着「>120 页即拒」，拿裸文本判会把注释当实现。
@@ -71,7 +83,7 @@ func TestPDFPageLimitGate(t *testing.T) {
 	}
 
 	// ③ 源码形态：checkPdfLimits 必须委托常量，不能把 400/120 内联进判据。
-	src := boundaryReadFile(t, "upload.go")
+	src := pdfGateReadFile(t, "upload.go")
 	if !pdfPageGateOK(src) {
 		t.Error("upload.go 没通过「常量=400 且判据委托 pdfPageHardLimit」的门禁 ⇒ 判据漂移或内联了字面量")
 	}

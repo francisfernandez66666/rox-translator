@@ -293,3 +293,50 @@ func TestTier3PromptQualityRules(t *testing.T) {
 		t.Fatal("本期只加固 industry 提示词，persona 不应被误加")
 	}
 }
+
+// G7（2026-11-25）：tier1/2 的 L1 候选也必须过语义闸；判错不丢词条，只降 L2。
+func TestTier1Layer1DemotesInsteadOfDropping(t *testing.T) {
+	old := config.C
+	cfg := config.Default()
+	cfg.DatabaseDriver = "sqlite"
+	config.C = cfg
+	t.Cleanup(func() { config.C = old })
+	raw, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "tier1-l1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	st, err := store.New(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := st.CreateKBPackage(store.SharedHostTenant, 0, "auto", "汽车行业", store.PackIndustry, store.PackRoleSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Crawler{St: st, Quality: &fakeJudge{pass: false, reason: "low"}}
+	e := &store.KBStagedEntry{
+		SourceID: 1, TargetPackID: pkg.ID, PackType: store.PackIndustry, Tier: 1, Layer: 1,
+		SrcLang: "zh", SrcText: "经销商", TgtLang: "en", TgtText: "Retail shop",
+	}
+	n, err := c.flushEntries([]*store.KBStagedEntry{e}, true)
+	if err != nil || n != 1 {
+		t.Fatalf("tier1 L1 判错应降 L2 后仍落库：n=%d err=%v", n, err)
+	}
+	var layer int
+	if err := raw.QueryRow("SELECT layer FROM kb_entries WHERE source_text=? AND target_lang=?", "经销商", "en").Scan(&layer); err != nil {
+		t.Fatal(err)
+	}
+	if layer != 2 {
+		t.Fatalf("应降 L2，实际 layer=%d", layer)
+	}
+	// 负对照：tier3 判错仍按老口径丢弃，不能被 G7 顺手改成落库。
+	c3 := &Crawler{St: st, Quality: &fakeJudge{pass: false, reason: "low"}}
+	e3 := &store.KBStagedEntry{
+		SourceID: 314, TargetPackID: pkg.ID, PackType: store.PackIndustry, Tier: 3, Layer: 1,
+		SrcLang: "zh", SrcText: "测试词", TgtLang: "he", TgtText: "מילה",
+	}
+	if n3, err := c3.flushEntries([]*store.KBStagedEntry{e3}, true); err != nil || n3 != 0 {
+		t.Fatalf("tier3 判错仍应丢弃：n=%d err=%v", n3, err)
+	}
+}

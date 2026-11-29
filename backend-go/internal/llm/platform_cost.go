@@ -44,6 +44,11 @@ const (
 	// 与 store.PlatformTaskTypeExclPred 的名单逐字同步（跨包等值锁＝api/platform_cost_charge_test.go
 	// 的 TestPlatformCost08AD2_LabelListsAgree）：漏一侧＝这笔成本既进客户日额又出现在客户账单里。
 	PlatformOnboardDraft = "onboard_draft"
+	// PlatformSemanticSample 文件交付前的语义回译抽检（★ 2026-11-29 S4）：
+	// 客户没有下单"再判一遍译文对不对"，它是平台为交付质量付的固定成本；
+	// 抽检结论只出信号、不自动重译（重译才扣客户钱）。
+	// 与 store.PlatformTaskTypeExclPred 的名单逐字同步（等值锁见 api/platform_cost_charge_test.go）。
+	PlatformSemanticSample = "semantic_sample"
 )
 
 // WithPlatformCost 标注「本 ctx 上的模型用量由平台承担」。

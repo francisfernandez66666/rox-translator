@@ -11,9 +11,10 @@ import (
 )
 
 // TestDispatchTicketIntegration 钉住 E-2 接线：
-//  ① HandleFile 入口必须调用 MaybeDispatchTicket（否则整条链是死代码）
-//  ② MaybeDispatchTicket 判 local 时返回 handled=false，主站原路径逐字保留
-//  ③ 整单锁定：派发后不得再回主站做一半（源码里不许在同一单里再调一次决策器）
+//
+//	① HandleFile 入口必须调用 MaybeDispatchTicket（否则整条链是死代码）
+//	② MaybeDispatchTicket 判 local 时返回 handled=false，主站原路径逐字保留
+//	③ 整单锁定：派发后不得再回主站做一半（源码里不许在同一单里再调一次决策器）
 func TestDispatchTicketIntegration(t *testing.T) {
 	src := readRepoFile(t, "file.go")
 	if !strings.Contains(src, "MaybeDispatchTicket") {

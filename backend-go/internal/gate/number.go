@@ -268,24 +268,29 @@ func extractNumValues(s string) []float64 {
 	return vals
 }
 
-// numValueIn 判断 vals 中是否存在与 v 数值相等的元素。
+// numValuesEqual 两个归一值是否相等（数字保持与双向审计共用的一把尺子）。
 // 容差取相对 1e-12（数量词乘法的浮点舍入误差量级 ≈1e-16，留 4 个数量级余量），
 // 既放行 "1.5 million" vs 1500000 的乘法抖动，又不会把 2000000001 误认成 2e9。
+func numValuesEqual(a, b float64) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	scale := b
+	if a > scale {
+		scale = a
+	}
+	tol := scale * 1e-12
+	if tol < 1e-9 {
+		tol = 1e-9 // 极小值下的绝对下限，防 0.3*1e4 一类抖动漏放
+	}
+	return d <= tol
+}
+
+// numValueIn 判断 vals 中是否存在与 v 数值相等的元素（薄委托 numValuesEqual）。
 func numValueIn(vals []float64, v float64) bool {
 	for _, x := range vals {
-		d := x - v
-		if d < 0 {
-			d = -d
-		}
-		scale := v
-		if x > scale {
-			scale = x
-		}
-		tol := scale * 1e-12
-		if tol < 1e-9 {
-			tol = 1e-9 // 极小值下的绝对下限，防 0.3*1e4 一类抖动漏放
-		}
-		if d <= tol {
+		if numValuesEqual(x, v) {
 			return true
 		}
 	}
@@ -520,4 +525,62 @@ func NumberExpectations(source string) []NumberExpectation {
 		out = append(out, NumberExpectation{Source: src, Value: v * mult})
 	}
 	return out
+}
+
+// NumberAudit 双向数字审计（★ 2026-11-29 批 S2「数字单尺」）。
+//
+// 这是全仓「数字是否一致」的**唯一判据出口**：`missingNumbers` 只回答「源有译无」，
+// 而 qa 的文本工单质检还需要「译有源无」这一侧。旧形态是 qa 自己拿 `numRe` 排序后做
+// **字符串精确比对**，于是同一个数换个写法（`65–120 万` vs `650,000–1,200,000`）就被判成
+// 「数字不一致」→ 写进 `quality_flagged` 并让 `ScreenPair` 扣 40 分（连带污染 TM 写入预筛）。
+// 现在两侧都走这里：归一值多重集比对，量级词/千分位/Markdown 转义/区间共用词全部同一套。
+//
+// 返回：
+//   - missing：源文有而译文（归一后）找不到的字面量（去重、按源文出现序，直接复用 missingNumbers）；
+//   - extra：译文有而源文对不上的字面量（去重、按译文出现序）。
+//
+// 判定方向（与 qa 的历史语义一致，调用方据此分档）：
+//   - missing 非空 ⇒ 一律 error；
+//   - extra 非空 ⇒ 由调用方判是否「从 1 开始的连续枚举序号」（那类降级 warning），其余 error。
+//
+// fail-soft：解析失败的畸形字面量跳过、不参与比对（既不判缺失也不判多出）。
+func NumberAudit(source, translation string) (missing, extra []string) {
+	missing = missingNumbers(source, translation)
+
+	// extra 侧：译文数字按归一值**多重集**匹配源文（同一个值出现几次就只能认领几次）。
+	// 必须走与 missingNumbers 完全相同的归一管线（剥转义 → 剥千分位 → 量级词 → 区间共用词），
+	// 否则「1,200,000 有源 120 万」会被判成多出一个数（AGENTS §一·11 两把尺子）。
+	srcVals := extractNumValues(stripNumSeparators(stripMarkdownNumberEscapes(source)))
+	trNorm := stripNumSeparators(stripMarkdownNumberEscapes(translation))
+	used := make([]bool, len(srcVals))
+	seen := map[string]bool{}
+	for _, loc := range reNumbers.FindAllStringIndex(trNorm, -1) {
+		lit := trNorm[loc[0]:loc[1]]
+		v, err := strconv.ParseFloat(lit, 64)
+		if err != nil {
+			continue // 畸形字面量不参与判定
+		}
+		mult := suffixMultiplier(trNorm[loc[1]:])
+		if mult == 1 {
+			if rm, right, _ := rangeSuffixInfo(trNorm, loc[1]); plausibleRangeLeft(v, rm, right) {
+				mult = rm
+			}
+		}
+		val := v * mult
+		matched := false
+		for i, sv := range srcVals {
+			if used[i] || !numValuesEqual(sv, val) {
+				continue
+			}
+			used[i] = true
+			matched = true
+			break
+		}
+		if matched || seen[lit] {
+			continue
+		}
+		seen[lit] = true
+		extra = append(extra, lit)
+	}
+	return missing, extra
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"translator/internal/config"
 	"translator/internal/db"
@@ -35,7 +36,7 @@ func md5Hex(s string) string {
 func loadCleanEntries(raw *sql.DB, lang string, limit int, doneIDs map[int64]bool) ([]cleanEntry, error) {
 	var args []interface{}
 	// module 形如 scrape:314，数字从第 8 位起；substr 在 PG/SQLite 都可用（保留方言可移植）。
-	q := `SELECT e.id, e.tenant_id, e.package_id, e.layer, e.source_lang, e.source_text, e.target_lang, e.target_text, e.module
+	q := `SELECT e.id, e.tenant_id, e.package_id, e.layer, e.source_lang, e.source_text, e.target_lang, e.target_text, e.module, COALESCE(s.tier,0)
 		FROM kb_entries e
 		JOIN kb_pack_sources s ON CAST(substr(e.module, 8) AS INTEGER) = s.id
 		WHERE e.module LIKE 'scrape:%' AND s.tier=3 AND e.source_lang='zh'`
@@ -54,7 +55,7 @@ func loadCleanEntries(raw *sql.DB, lang string, limit int, doneIDs map[int64]boo
 	var out []cleanEntry
 	for rows.Next() {
 		var e cleanEntry
-		if err := rows.Scan(&e.ID, &e.TenantID, &e.PackageID, &e.Layer, &e.SrcLang, &e.SrcText, &e.TgtLang, &e.TgtText, &e.Module); err != nil {
+		if err := rows.Scan(&e.ID, &e.TenantID, &e.PackageID, &e.Layer, &e.SrcLang, &e.SrcText, &e.TgtLang, &e.TgtText, &e.Module, &e.Tier); err != nil {
 			return nil, fmt.Errorf("待清洗行扫描失败: %w", err)
 		}
 		if doneIDs[e.ID] {
@@ -69,6 +70,110 @@ func loadCleanEntries(raw *sql.DB, lang string, limit int, doneIDs map[int64]boo
 		}
 	}
 	return out, rows.Err()
+}
+
+// loadHardGateEntries 拉 layer=1 硬闸词条（全量口径）：tier1/2/3 全进，tier 只作字段带出不过滤。
+// 与 loadCleanEntries 严格分开：老 tier3 清洗语义（含 Repair/Delete）不得渗入硬闸路径。
+func loadHardGateEntries(raw *sql.DB, lang string, limit int, doneIDs map[int64]bool) ([]cleanEntry, error) {
+	var args []interface{}
+	q := `SELECT e.id, e.tenant_id, e.package_id, e.layer, e.source_lang, e.source_text,
+		e.target_lang, e.target_text, e.module, COALESCE(s.tier,0)
+		FROM kb_entries e
+		LEFT JOIN kb_pack_sources s ON CAST(substr(e.module,8) AS INTEGER)=s.id
+		WHERE e.layer=1 AND e.source_lang='zh' AND e.module LIKE 'scrape:%'
+		AND length(trim(e.target_text))>0`
+	if lang != "" {
+		q += " AND e.target_lang=?"
+		args = append(args, lang)
+	}
+	q += " ORDER BY e.id"
+	rows, err := db.Query(raw, db.CurrentDialect(), q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []cleanEntry
+	for rows.Next() {
+		var e cleanEntry
+		if err := rows.Scan(&e.ID, &e.TenantID, &e.PackageID, &e.Layer, &e.SrcLang, &e.SrcText,
+			&e.TgtLang, &e.TgtText, &e.Module, &e.Tier); err != nil {
+			return nil, fmt.Errorf("硬闸待清洗行扫描失败: %w", err)
+		}
+		if doneIDs[e.ID] || strings.TrimSpace(e.TgtText) == "" || !containsHanText(e.SrcText) {
+			continue
+		}
+		out = append(out, e)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, rows.Err()
+}
+
+// containsHanText 与 qualityjudge 的同名口径对齐：回译判据只接受中文源，
+// 源语言列标 zh 但文本非中文的脏行必须在加载期排除（11-24 清洗事故形态）。
+func containsHanText(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// demoteLayerTx 只降 layer 到 2（不动译文），并校验 TM 对应语种列与 KB 文本一致；
+// 命中行数必须恰好 1，否则回滚。用于把可疑硬闸词移出强制层而不丢数据。
+func demoteLayerTx(ctx context.Context, raw *sql.DB, e cleanEntry) error {
+	if !isValidLangColumn(e.TgtLang) {
+		return fmt.Errorf("非法目标语列名: %q", e.TgtLang)
+	}
+	tx, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := db.Exec(tx, db.CurrentDialect(),
+		`UPDATE kb_entries SET layer=2, updated_at=? WHERE id=? AND tenant_id=? AND package_id=? AND layer=1 AND source_lang=? AND source_text=? AND target_lang=? AND target_text=? AND module=?`,
+		time.Now().UTC().Format(time.RFC3339), e.ID, e.TenantID, e.PackageID, e.SrcLang, e.SrcText, e.TgtLang, e.TgtText, e.Module)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("KB 降层命中 %d 行，期望 1", n)
+	}
+	// 降层只改 kb_entries.layer，不动 tm_segments 的文本：TM 与 KB 大小写/措辞
+	// 本就允许不同（回读 L2 语义匹配用），不能拿它当降层前置条件。
+	// 现网 231 条失败全是这类假闸：TM 缺行 / 大小写差异 / NULL。
+	return tx.Commit()
+}
+
+// tmKey 是备份回执里记录 TM 定位键的稳定文本口径。
+func tmKey(e cleanEntry) string {
+	return fmt.Sprintf("%s|%d|%d", e.TgtLang, e.TMHostTenant, e.PackageID)
+}
+
+// loadTMBefore 在写回前读 TM 对应语种列原值，供 backup.jsonl 精确回滚。
+// TM 行不存在/NULL 返回空串（降层不改 TM，备份只需记录"当时没有原值"）；
+// REPLACE 路径仍由 syncTMSegment 的 RowsAffected=1 严格兜底。
+func loadTMBefore(raw *sql.DB, e cleanEntry) (string, error) {
+	if !isValidLangColumn(e.TgtLang) {
+		return "", fmt.Errorf("非法目标语列名: %q", e.TgtLang)
+	}
+	var val sql.NullString
+	err := db.QueryRow(raw, db.CurrentDialect(),
+		fmt.Sprintf("SELECT %s FROM tm_segments WHERE zh_hash=? AND tenant_id=? AND pack_id=?", e.TgtLang),
+		md5Hex(e.SrcText), e.TMHostTenant, e.PackageID).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("TM 原值读取失败: %w", err)
+	}
+	return val.String, nil
 }
 
 // syncTMSegment 回写后同步翻译检索层对应语种列。

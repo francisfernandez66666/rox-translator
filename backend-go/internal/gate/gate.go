@@ -219,6 +219,30 @@ func RunWithTerms(source, target, translation string, terms []TermRequirement) *
 		res.Checks = append(res.Checks, Check{"标点体系", true, ""})
 	}
 
+	// 14. 枚举标记守恒（★ 2026-11-29 批 S1）：
+	//   源段含 ≥2 个同族枚举标记（①–⑳ / ⑴–⒇ / ⒈–⒛）时，译文必须逐号覆盖源侧多重集；
+	//   缺失任一号、或某号在译侧出现次数多于源侧 ⇒ 不通过（现网实证：希伯来语第 66 行
+	//   源 ①–⑥ 被交付成 ①–⑤ 且 ⑤ 重复，⑥ 整条丢失）。译侧多出源侧没有的号只记读数、不判死。
+	//   不适用（源侧无标记/某族不足 2 个）时**不产生 Check 项**，普通文本零影响。
+	if ec := checkEnumerationKeep(source, tr); ec != nil {
+		res.Checks = append(res.Checks, *ec)
+		if !ec.Pass {
+			res.Pass = false
+		}
+	}
+
+	// 15. 希伯来语术语纠错（★ 2026-11-29 批 S6）：
+	//   源文含某中文概念、译文却出现该概念的历史错译（线索→סימפטומים「症状」、
+	//   成交→חסד「恩惠」、欧美→המזרח התיכון「中东」…）⇒ 不通过。判据**带语境**：
+	//   源文没提这个概念时整条跳过，正常希伯来语用词（תמונות 图片、חסד 恩惠）不受影响。
+	//   表只此一份（hebrew_terms.go），KB 投放数据由跨包等值锁与它逐条比对。
+	if hc := checkHebrewTermsKeep(source, target, tr); hc != nil {
+		res.Checks = append(res.Checks, *hc)
+		if !hc.Pass {
+			res.Pass = false
+		}
+	}
+
 	return res
 }
 

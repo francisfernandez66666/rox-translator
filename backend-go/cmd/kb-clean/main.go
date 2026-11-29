@@ -59,6 +59,7 @@ type cleanEntry struct {
 	TgtLang   string
 	TgtText   string
 	Module    string
+	Tier      int
 	// TMHostTenant 由 store.TMHostTenantForPackage 现算：行业/语言文化包为 0，其余为本租户。
 	TMHostTenant int64
 }
@@ -74,6 +75,9 @@ type changeRec struct {
 	Action   string       `json:"action"` // repaired / deleted / skipped_err
 	Reason   string       `json:"reason"`
 	Snapshot *rowSnapshot `json:"snapshot,omitempty"`
+	// TM 原值与定位键：硬闸清洗写回前必须先记录，否则 11-24 那种 TM 半态无法精确回滚。
+	TMKey    string `json:"tm_key,omitempty"`
+	TMBefore string `json:"tm_before,omitempty"`
 }
 
 // main 运行历史知识库清洗；默认 dry-run，显式 -apply 才写库。
@@ -85,6 +89,8 @@ func main() {
 	outDir := flag.String("out", "/tmp/kb-clean", "备份/进度目录")
 	minScore := flag.Int("min-score", 0, "覆盖判据阈值（0=用配置/默认70）")
 	retries := flag.Int("retries", 3, "回译清洗判定重试次数（默认3；3次都失败才删除）")
+	scope := flag.String("scope", "tier3", "清洗范围：tier3（老路径）或 hardgate（layer=1 全量，无 Repair/Delete）")
+	report := flag.Bool("report", false, "hardgate：只写 evidence/decision，不写库（apply 时自动忽略）")
 	flag.Parse()
 	if *retries < 1 {
 		*retries = 1
@@ -132,6 +138,30 @@ func main() {
 		fmt.Printf("[kb-clean] 阈值覆盖为 %d\n", *minScore)
 	}
 	ctx := context.Background()
+
+	// ★ layer=1 硬闸清洗：与 tier3 老路径彻底分开。
+	//   - 只 Evaluate 出证据 + 自动裁决，不 Repair、不 Delete；
+	//   - -report 只出 JSONL；-apply 才写，且写前备份 / 写后 TM 同事务。
+	if strings.EqualFold(*scope, "hardgate") {
+		if err := assertCanonicalDecision(); err != nil {
+			fmt.Fprintln(os.Stderr, "[kb-clean-hard] canonical 自检失败:", err)
+			os.Exit(2)
+		}
+		score := float64(qualityjudge.DefaultMinScore)
+		if *minScore > 0 {
+			score = float64(*minScore)
+		}
+		hardApply := *apply && !*report
+		if err := runHardGate(ctx, raw, st, judge, *lang, *limit, *outDir, hardApply, score); err != nil {
+			fmt.Fprintln(os.Stderr, "[kb-clean-hard] 失败:", err)
+			os.Exit(3)
+		}
+		return
+	}
+	if !strings.EqualFold(*scope, "tier3") {
+		fmt.Fprintf(os.Stderr, "[kb-clean] 未知 scope=%q（只支持 tier3/hardgate）\n", *scope)
+		os.Exit(2)
+	}
 
 	// 断点：已处理 id 集合
 	doneIDs, err := loadCheckpoint(*outDir)

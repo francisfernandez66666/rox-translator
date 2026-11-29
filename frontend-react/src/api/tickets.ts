@@ -34,11 +34,23 @@ export interface TicketArtifactSummary {
   original: TicketArtifactRow | null
 }
 
+export interface TicketUsageStage {
+  stage: string
+  status: string
+  points: number
+}
+
 /** 翻译工单信息结构：含编号/标题/状态/原文/目标语言/审批人等 */
 export interface Ticket {
   id: number
   tenant_id: number
   ticket_no: string
+  /** ★ 本单实收积分：后端 api.ticketJSON 将 tokens_billed 折算后出栈（列表/详情同口） */
+  points_billed?: number
+  /** 工单累计消耗：按 ticket_id 汇总全部阶段，evals 也计入；历史单回退旧汇总。 */
+  points_consumed?: number
+  usage_source?: 'ledger' | 'legacy' | 'unavailable'
+  usage_stages?: TicketUsageStage[]
   title: string
   status: string
   source_text: string

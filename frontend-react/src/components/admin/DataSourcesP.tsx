@@ -9,7 +9,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { runGuarded } from '@/lib/runGuarded'
 import { Badge, Button, DataTable, Dialog, StatusPill, Switch, Tabs, type TableColumn } from '@/ui/langcross/src'
 import { useT, t, tpl } from '@/i18n'
-import { fmtPoints } from '@/utils/points' // ★ S1 审批奖励积分数展示
 import { industryName, INDUSTRY_META } from '@/lib/industries'
 import { industries as fetchIndustries } from '@/api/industry'
 import { personas as fetchPersonas } from '@/api/persona'
@@ -18,7 +17,7 @@ import { Panel, toastResp } from './parts'
 import { confirmDialog } from '@/components/uiDialogs'
 import {
   scrapeSources, scrapeSourceCreate, scrapeSourceStatus, scrapeSourceRun,
-  scrapeStaged, scrapeApprove, scrapeRestore, scrapeSummary,
+  scrapeStaged, scrapeRestore, scrapeSummary,
   kbRewardConfigGet, kbRewardConfigSet,
   type ScrapeSource, type StagedMergedRow, type ScrapeSummary,
 } from '@/api/scrape'
@@ -191,36 +190,7 @@ export default function DataSourcesP() {
     reload()
   }
 
-  /** 批量审批 */
-  const onApprove = async (action: 'approve' | 'reject') => {
-    if (!selectedKeys.length) { toastError(t('ds.s10')); return }
-    // 按 kind 拆分选中行（entries/phrases 独立提交，避免 ID 撞车混传）
-    const idsOf = (kind: 'entries' | 'phrases') =>
-      selectedKeys.filter((k) => k.startsWith(kind + ':')).map((k) => parseInt(k.split(':')[1], 10))
-    setApproving(true)
-    const label = action === 'approve' ? t('ds.s11') : t('ds.s12')
-    let ok = true
-    let rewardNote = ''
-    const eIds = idsOf('entries')
-    const pIds = idsOf('phrases')
-    if (eIds.length) {
-      const r = await runGuarded(() => scrapeApprove('entries', eIds, action))
-      if (!r) return //  E10：网络/超时异常已提示，中断后续
-      // 只有 approve 才发奖励：r.rewards 是后端逐贡献者的发放明细（reward_points 积分口径），
-      // 前端求和后直接回显。
-      if (action === 'approve' && r.rewards?.length) rewardNote = tpl('ds.s13', { a1: fmtPoints(r.rewards.reduce((x: number, y: any) => x + (Number(y.reward_points) || 0), 0)) })
-      if (!toastResp(r, ok ? tpl('ds.s14', { a1: label, a2: r.applied ?? 0, a3: rewardNote }) : undefined)) ok = false
-    }
-    if (pIds.length) {
-      const r = await runGuarded(() => scrapeApprove('phrases', pIds, action))
-      if (!r) return //  E10：网络/超时异常已提示，中断后续
-      if (!toastResp(r, ok ? tpl('ds.s15', { a1: label, a2: r.applied ?? 0 }) : undefined)) ok = false
-    }
-    setApproving(false)
-    setSelectedKeys([])
-    reloadStaged()
-    reload()
-  }
+  /** 待审池已改为自动处置（回译判据 + 确定性闸），前台不再提供人工 approve/reject。 */
 
   /** 打开还原编辑弹窗（仅单行触发；可改译文后还原为待审） */
   const openEditRestore = (row: StagedRow) => {
@@ -434,10 +404,7 @@ export default function DataSourcesP() {
               </div>
               <div style={{ flex: 1 }} />
               {stagedFilter.status === 'pending' ? (
-                <>
-                  <Button size="sm" variant="primary" disabled={approving} onClick={() => onApprove('approve')}>{t('ds.s84')}</Button>
-                  <Button size="sm" variant="danger" disabled={approving} onClick={() => onApprove('reject')}>{t('ds.s85')}</Button>
-                </>
+                <span style={{ fontSize: 12, opacity: 0.7 }}>{t('ds.s46')}</span>
               ) : (
                 <Button size="sm" variant="secondary" disabled={approving} onClick={onBatchRestore}>{t('ds.s86')}</Button>
               )}

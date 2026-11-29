@@ -44,6 +44,8 @@ type usageRecord struct {
 	Quantity int64  // 已含对外计费系数（markup）后的计费量
 	BizKind  string
 	BizMode  string
+	TicketID int64
+	Stage    string
 	When     time.Time // ★ B2 口径修正（2026-09-12）：入队时刻=用量实际发生时刻，落账用此时间
 	Abort    func()
 }
@@ -76,9 +78,15 @@ const shadowReseedTTL = 5 * time.Second
 // RecordUsage 进程级入口：把一条实时计量追加到批量缓冲（供 llm.OnUsage 钩子调用）。
 // abort 在余额不足时用于中止整次翻译；可为 nil。
 func RecordUsage(tid, uid int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, abort func()) {
+	RecordUsageAttributed(tid, uid, 0, "", taskType, provider, model, lang, quantity, bizKind, bizMode, abort)
+}
+
+// RecordUsageAttributed 把工单与阶段归因带进批量落账；金额算法与非工单路径完全相同。
+func RecordUsageAttributed(tid, uid, ticketID int64, stage, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, abort func()) {
 	DefaultSink.Record(usageRecord{
 		Tid: tid, UID: uid, TaskType: taskType, Provider: provider, Model: model, Lang: lang,
-		Quantity: quantity, BizKind: bizKind, BizMode: bizMode, When: time.Now(), Abort: abort,
+		Quantity: quantity, BizKind: bizKind, BizMode: bizMode, TicketID: ticketID, Stage: stage,
+		When: time.Now(), Abort: abort,
 	})
 }
 
@@ -293,6 +301,7 @@ func (s *UsageSink) flush() {
 			rows = append(rows, store.UsageBatchRow{
 				UserID: r.UID, TaskType: r.TaskType, Provider: r.Provider,
 				Model: r.Model, Lang: r.Lang, Quantity: r.Quantity, BizKind: r.BizKind, BizMode: r.BizMode,
+				TicketID: r.TicketID, Stage: r.Stage,
 				OccurredAt: r.When.UTC().Format(time.RFC3339), // ★ C22：台账域写点统一 UTC（比较口径同为 UTC）
 			})
 		}

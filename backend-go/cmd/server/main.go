@@ -332,6 +332,9 @@ func main() {
 	eng.NPZPath = npzPath // 向量索引文件路径（重建时写回）
 	if st != nil {
 		eng.St = st
+		// ★ 2026-11-29 S4：语义回译抽检判据（阈值 0/依赖缺失 ⇒ nil，这一档不启用）。
+		//   必须排在 eng.St 赋值之后：适配器要读 system_config 判阈值与阶段模型。
+		eng.SemEval = newQualitySemanticSampler(cfg, eng, st)
 	}
 	// ★ #41 S3 读数：引擎构造＋敏感词词包装载（本地文件，纯 CPU/IO）。
 	boot.stage("引擎与敏感词装载")
@@ -391,6 +394,14 @@ func main() {
 
 	// 创建 HTTP 服务
 	srv := api.NewServer(cfg, eng, db, distDir, st, ts)
+
+	// ★ S5（2026-11-29）：模型失败可观测。
+	//   llm 侧只在**上游失败**返回点经 reportLLMError 上报（internal/llm/error_hook.go），
+	//   这里把观察者接到 api 层那一个咽喉（RecordModelError：去重 → 平台告警 → 超管站内信）。
+	//   注册位置在 NewServer 之后：观察者要写库（CreateAlert / CreateNotificationsBatch），
+	//   必须等 Store 装好。重复注册以后一次为准（进程级单例）。
+	//   ⚠️ 不注册时 llm 侧一次副作用都不产生——单测/运维工具跑 llm 包不会往库里写站内信。
+	llm.SetErrorObserver(srv.RecordModelError)
 
 	// ★ 四期 W4 收口（2026-11-15）：把 outbox relay + consumer 装进组合根。
 	//   NewRelay/NewConsumer 此前只在测试里出现（审计 §3.4「买了引擎没装到车上」）。

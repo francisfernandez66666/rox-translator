@@ -63,6 +63,11 @@ func (s *Server) startPackScraper() {
 			if err := s.runPackScrapeOnce(); err != nil {
 				log.Printf("[crawler] 采集轮失败: %v", err)
 			}
+			// ★ 零人工：pending 自动处置放在调度层，采集本身报错也要跑；
+			//   否则 RunDaily 提前 return 会让人工 approve 入口成为唯一出口。
+			if err := s.autoDisposeStaged(context.Background()); err != nil {
+				observability.Warn(context.Background(), "[crawler] pending 自动处置失败", "err", err.Error())
+			}
 		}
 		// 首日铺底：scrape_seed_once=1（默认）且尚未有每日完成标记 → 启动立即跑一轮
 		if s.Store.ConfigInt("scrape_seed_once", 1) == 1 && s.Store.DailyMarker() == "" {

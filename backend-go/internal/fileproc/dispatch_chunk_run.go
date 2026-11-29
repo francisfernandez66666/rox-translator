@@ -3,9 +3,11 @@
 // "主站提取→分块→远端翻译→zip 回传→主站解压校验"。
 //
 // 复用 DispatchRun 的 put/stat/get 协议，不新增 fpdexec mode；三次 run 分别是：
-//   ① extract：texts 落 w/<sid>/texts.json，用 outputs 自动回拉主站
-//   ② translate：payload 带块边界/Key/术语快照，远端打 result.zip，outputs 自动回拉
-//   ③ assemble：仅超限接手时由远端本地写回（本文件不主动调用，由上层编排触发）
+//
+//	① extract：texts 落 w/<sid>/texts.json，用 outputs 自动回拉主站
+//	② translate：payload 带块边界/Key/术语快照，远端打 result.zip，outputs 自动回拉
+//	③ assemble：仅超限接手时由远端本地写回（本文件不主动调用，由上层编排触发）
+//
 // =============================================
 package fileproc
 
@@ -24,16 +26,16 @@ import (
 
 // ChunkRunRequest 块级派发的入参。Key/Base/Model 来自主站 llmsource.Current（唯一读点）。
 type ChunkRunRequest struct {
-	SessionID  string
-	InputPDF   string
-	Lang       string
-	Bounds     [][2]int
-	Key        string
-	Base       string
-	Model      string
-	Terms      map[string]string
-	OutputZip  string // 主站落点（result.zip）
-	TextsOut   string // 主站 texts.json 落点
+	SessionID string
+	InputPDF  string
+	Lang      string
+	Bounds    [][2]int
+	Key       string
+	Base      string
+	Model     string
+	Terms     map[string]string
+	OutputZip string // 主站落点（result.zip）
+	TextsOut  string // 主站 texts.json 落点
 }
 
 // ChunkRunResult 回执（tokens_used 回传主站计费；Chunks 供主站构造真值表）。

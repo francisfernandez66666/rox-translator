@@ -366,11 +366,42 @@ func (s *Server) handleTickets(w http.ResponseWriter, r *http.Request) {
 		// 而**详情弹窗仍是全集**（那里逐单查，不受这一支影响）。
 		artMap = map[int64][]*store.TicketArtifact{}
 	}
+	usageMap, usageErr := s.Store.TicketUsageForIDs(s.effTenant(r, u), allIDs)
 	// ★ 运行中工单附实时进度百分比（后端唯一真源；仅运行中才查状态）
 	// 出参折积分口径（tokens_billed → points_billed，2026-09-19）
 	out := make([]map[string]interface{}, 0, len(tickets))
 	for _, t := range tickets {
 		tv := s.ticketJSON(t)
+		stages := make([]map[string]interface{}, 0)
+		if usageErr != nil {
+			tv["usage_source"] = "unavailable"
+			tv["usage_stages"] = stages
+		} else if sum, ok := usageMap[t.ID]; ok && sum.Recorded {
+			keys := make([]string, 0, len(sum.Stages))
+			for stage := range sum.Stages {
+				keys = append(keys, stage)
+			}
+			sort.Strings(keys)
+			totalPoints := s.Store.PointsFromTokens(sum.TotalTokens)
+			allocated := int64(0)
+			cumulativeTokens := int64(0)
+			for _, stage := range keys {
+				st := sum.Stages[stage]
+				cumulativeTokens += st.Tokens
+				points := s.Store.PointsFromTokens(cumulativeTokens) - allocated // 累计取整，明细合计恒等于总计
+				allocated += points
+				stages = append(stages, map[string]interface{}{
+					"stage": stage, "status": st.Status, "points": points,
+				})
+			}
+			tv["points_consumed"] = totalPoints
+			tv["usage_source"] = "ledger"
+			tv["usage_stages"] = stages
+		} else {
+			tv["points_consumed"] = s.Store.PointsFromTokens(t.TokensBilled)
+			tv["usage_source"] = "legacy"
+			tv["usage_stages"] = stages
+		}
 		if t.Status != "queued" && t.Status != "in_progress" {
 			p := 0
 			if t.Status == "completed" || t.Status == "rejected" {

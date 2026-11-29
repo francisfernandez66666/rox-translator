@@ -42,16 +42,16 @@ type DispatchDecision struct {
 
 // 决策表九档的 Reason 词（对外排障契约，测试逐字钉住）。
 const (
-	policyOff             = "off"
-	policyRemoteUnready   = "remote_unready"
-	policyBelowTier       = "below_tier"
-	policyOverCapacity    = "over_capacity"
-	policyRemoteBusy      = "remote_busy"
-	policyRemoteDiskLow   = "remote_disk_low"
-	policyMainHasRoom     = "main_has_room"
-	policyMainPressured   = "main_pressured"
-	policyRemoteIdle      = "remote_idle"
-	policyBalancedLocal   = "balanced_local"
+	policyOff           = "off"
+	policyRemoteUnready = "remote_unready"
+	policyBelowTier     = "below_tier"
+	policyOverCapacity  = "over_capacity"
+	policyRemoteBusy    = "remote_busy"
+	policyRemoteDiskLow = "remote_disk_low"
+	policyMainHasRoom   = "main_has_room"
+	policyMainPressured = "main_pressured"
+	policyRemoteIdle    = "remote_idle"
+	policyBalancedLocal = "balanced_local"
 )
 
 // remoteCapacity 决策器内部读数（与 RemoteCapacitySnapshot 字段一一对应）。
@@ -154,10 +154,11 @@ func RemoteSlotsFree() int {
 // DecideTicketDispatch 由两侧实时读数决定这一单去哪边做完（整单锁定，调用一次）。
 //
 // 参数：
-//   localAvailPct 主站可用内存比例（0..100，由注入函数现算）
-//   inputs/pages/payloadLen 与 DispatchEligible 同口径
-//   remoteSlotsFree 远端并发闸余量（<=0 判忙）
-//   rc 广州机动态读数
+//
+//	localAvailPct 主站可用内存比例（0..100，由注入函数现算）
+//	inputs/pages/payloadLen 与 DispatchEligible 同口径
+//	remoteSlotsFree 远端并发闸余量（<=0 判忙）
+//	rc 广州机动态读数
 func DecideTicketDispatch(localAvailPct float64, inputs []string, pages int,
 	payloadLen int64, remoteSlotsFree int, rc remoteCapacity) DispatchDecision {
 	local := func(reason string) DispatchDecision { return DispatchDecision{false, reason} }

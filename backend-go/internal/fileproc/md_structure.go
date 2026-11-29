@@ -251,6 +251,21 @@ func mdParseProseLine(line string) []mdSpan {
 //  3. 块内至少有一个数字（编号才是骨架；`**加粗标题**` 这种没有编号，走既有标记守恒）；
 //  4. 块必须**以空白收尾**——`**5G 网络**` 这类 `**5` 紧跟字母的形态不算（否则会把 `5G` 劈成两半）。
 func mdHeadingNumberBlock(line string, bodyStart int) int {
+	// 既有四条件（一字不动，见 mdHeadingNumberBlockPlain 的头注）。
+	if n := mdHeadingNumberBlockPlain(line, bodyStart); n > 0 {
+		return n
+	}
+	// ★ S1b（2026-11-29 批）：带**转义点号**的标题编号（`**5****\.1 三条路线总览**`）。
+	//   源文在 Markdown 里把编号里的 `.` 转义成 `\.`（免得被当成有序列表），旧四条件的
+	//   `default: goto done` 会在 `\` 处整段放弃 ⇒ 编号留在翻译键里被模型吃掉
+	//   （现网实证第 145/164 行编号整段消失）。新分支只在「去掉转义后是 `数字.数字` 形态」
+	//   时产出编号块，其余形态一律返回 0、交回旧行为。
+	return mdHeadingNumberBlockEscapedDot(line, bodyStart)
+}
+
+// mdHeadingNumberBlockPlain 既有四条件实现（2026-11-22 真值验收 L143/L190 立）。
+// 判据与注释保持原样，S1b 只是把它抽成独立函数以便先试旧形态、再试转义点号形态。
+func mdHeadingNumberBlockPlain(line string, bodyStart int) int {
 	if bodyStart >= len(line) || (line[bodyStart] != '*' && line[bodyStart] != '_') {
 		return 0
 	}
@@ -277,6 +292,76 @@ done:
 		return 0
 	}
 	return j - bodyStart
+}
+
+// mdHeadingNumberBlockEscapedDot 识别「含转义点号」的标题编号骨架长度（0＝不是这种形态）。
+//
+// 形态：`**5****\.1 三条路线总览**`（Word/飞书导出的多级编号，点号被转义）。
+// 判定：起手强调标记 → 骨架只含强调标记/数字/`\.` → 去掉标记与转义后必须是
+// `数字.数字`（可多级，如 `2\.1\.3`）→ 骨架后必须紧跟空白（与旧四条件的收尾判据同口径）。
+// 其它任何形态返回 0，逐字节交回旧行为——宁可漏认，也不误吞正文。
+func mdHeadingNumberBlockEscapedDot(line string, bodyStart int) int {
+	if bodyStart >= len(line) || (line[bodyStart] != '*' && line[bodyStart] != '_') {
+		return 0
+	}
+	j := bodyStart
+	var content []byte
+	for j < len(line) {
+		c := line[j]
+		switch {
+		case c == '*' || c == '_':
+			j++
+		case c >= '0' && c <= '9':
+			content = append(content, c)
+			j++
+		case c == '\\' && j+1 < len(line) && line[j+1] == '.':
+			content = append(content, '.')
+			j += 2
+		default:
+			goto done
+		}
+	}
+done:
+	if j == bodyStart || j >= len(line) {
+		return 0
+	}
+	// 骨架后必须是空白（编号与正文的分隔）；否则 `**5\.1%**` 这类正文不碰。
+	if line[j] != ' ' && line[j] != '\t' {
+		return 0
+	}
+	// 去掉标记与转义后必须恰好是「数字.数字…」：至少一级点号，点两侧都是数字。
+	if !isDottedNumberShape(string(content)) {
+		return 0
+	}
+	// 把收尾空白整段并入骨架（与旧四条件一致：键从正文第一个非空白字符开始）。
+	k := j
+	for k < len(line) && (line[k] == ' ' || line[k] == '\t') {
+		k++
+	}
+	return k - bodyStart
+}
+
+// isDottedNumberShape 判断 s 是否形如 `5.1` / `2.1.3`（只含数字与点，点两侧都有数字）。
+func isDottedNumberShape(s string) bool {
+	if s == "" || !strings.Contains(s, ".") {
+		return false
+	}
+	prevDot := true // 起始视作「点后」，禁止空段
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if prevDot {
+				return false // 连续点或起始点
+			}
+			prevDot = true
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		prevDot = false
+	}
+	return !prevDot // 不能以点结尾
 }
 
 // mdHeadingTrailingMarkers 返回标题行尾强调标记串的起点（从 end 往前吃 `*`/`_`）。

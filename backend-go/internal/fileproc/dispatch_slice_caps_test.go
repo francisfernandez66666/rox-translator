@@ -1,7 +1,8 @@
 // ============ dispatch_slice_caps_test.go · fpd.slice 资源帽门禁 ============
 // 2026-11-26 工单动态派发批（D-1/D-8）：广州机与量化服务共盘，派发执行体必须戴死资源帽：
-//   systemd slice：CPUQuota=30% / MemoryHigh=512M / MemoryMax=768M（覆盖 bootstrap 的自适应大帽）
-//   w/ 目录：FPD_WORKDIR_MAX_MB 总配额，fpdexec.cmd_put 落盘前必须过 _check_workdir_quota
+//
+//	systemd slice：CPUQuota=30% / MemoryHigh=512M / MemoryMax=768M（覆盖 bootstrap 的自适应大帽）
+//	w/ 目录：FPD_WORKDIR_MAX_MB 总配额，fpdexec.cmd_put 落盘前必须过 _check_workdir_quota
 //
 // 本文件用源码形态钉住 gz-install.sh 的 sed 覆盖与 fpdexec.py 的落盘前检查。
 // 反证腿：假源码删掉 CPUQuota 行必须判红。

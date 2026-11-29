@@ -1,12 +1,14 @@
 // ============ dispatch_chunk_4mb_gate_test.go · 块链路绕开 4MiB stdout 门禁 ============
 // 2026-11-26 工单动态派发批：subprocess 的 stdout 被 limitedBuffer 截在 4MiB（见 subprocess.go），
 // 大件文本若走 stdout 回传会被静默吞尾。块链路必须改成"产物落文件 + outputs 回拉"：
-//   extract → texts.json，translate → result.zip；Go 侧 DispatchChunkRun 里不许再出现
-//   limitedBuffer，也不许从 stdout 读产物。
+//
+//	  extract → texts.json，translate → result.zip；Go 侧 DispatchChunkRun 里不许再出现
+//		limitedBuffer，也不许从 stdout 读产物。
 //
 // 本文件用源码形态断言（不真跑 Python worker）：
-//   ① chunk_translate.py 的 extract/translate 函数体写文件、不写 stdout 数据；
-//   ② dispatch_chunk_run.go 的 DispatchChunkRun 函数体不含 limitedBuffer、两腿用 outputs。
+//
+//	  ① chunk_translate.py 的 extract/translate 函数体写文件、不写 stdout 数据；
+//		② dispatch_chunk_run.go 的 DispatchChunkRun 函数体不含 limitedBuffer、两腿用 outputs。
 //
 // 反证腿：假源码里出现 `print(json.dumps(texts))` 形态必须判红。
 // ============================================

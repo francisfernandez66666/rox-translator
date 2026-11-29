@@ -84,6 +84,10 @@ func (s *Server) handlePricingMeta(w http.ResponseWriter, r *http.Request) {
 		//   出栈缺席会被读成「字段没实现」，出 0 才是在对外承诺「这一步不收钱」）。
 		//   这一档的模型 token 由平台承担（llm.PlatformOnboardDraft），卖家只确认、不付费。
 		"points_onboard_draft": 0,
+		// ★ 2026-11-29 S4 语义回译抽检：同样**明出 0、不带 omitempty**（AGENTS §28 口径）。
+		//   客户没有下单「再判一遍译文对不对」，抽检是平台为交付质量付的固定成本；
+		//   抽检只出信号、不自动重译（重译才扣客户钱），故对外恒 0。
+		"points_semantic_sample": 0,
 	})
 }
 

@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"translator/internal/config"
+	"translator/internal/llm"
 )
 
 // instructionCorpusCache 指令语料缓存（key=targetLang|uiLang），只生成一次。
@@ -463,7 +464,11 @@ func (e *Engine) translateSegmentByReviewModel(ctx context.Context, seg, targetL
 	if !e.ReviewEnabled(ctx) {
 		return "", false
 	}
-	v, err := e.SingleLangTranslate(WithMinimalInstruction(ctx), seg, targetLang, nil,
+	callCtx := WithMinimalInstruction(ctx)
+	if llm.TicketIDFromCtx(ctx) > 0 {
+		callCtx = llm.WithUsageStage(callCtx, llm.UsageStageFileRepair)
+	}
+	v, err := e.SingleLangTranslate(callCtx, seg, targetLang, nil,
 		DetectSourceLang(seg), config.StageReview)
 	if err != nil || strings.TrimSpace(v) == "" {
 		return "", false

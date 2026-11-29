@@ -6280,6 +6280,120 @@ T97H2=$(curl -s --max-time 120 $B/api/health)
 ck T97-health-onboard-draft-word 'onboard_draft.*(ok|degraded)' "$T97H2"
 ckn T97-health-onboard-draft-no-coordinates 'judge-model|sk-test' "$T97H2"
 
+# ============================================================================
+# T98–T102（★ 2026-11-29 希伯来语诊断收口批）
+# 五条判据只钉"产品真会走到的那一条腿"，修正理由逐条写在方案 §19.9；这里只保留
+# 可执行形态。⚠️ 两条临时配置（stage_models.initial_evals / ai_initial）段末**原样恢复**，
+# 不许把 UAT 的夹具配置留给运营——那是"测试改配置、线上背锅"的那一族。
+# ============================================================================
+T98T=$(tok uatuser_a uatpass123); T98H="Authorization: Bearer $T98T"
+T98MOCK="${MOCK_LLM_URL:-http://127.0.0.1:8901}/v1"
+
+# ---------- T98 编号守恒：即时链 gate_warnings（fast 模式唯一稳定出口） ----------
+# 为什么不是"工单 + gate 驳回 + 重译"：applyOutputGates 的重译腿只在 retry=true 时走，
+# fast 模式 retry=false；orchestrator 的 gate 失败会 TicketRejected（判死，不是驳回重译）。
+T98BODY='{"message":"UATENUM 请保留编号 ①demand ②leads ③deal ④account ⑤funnel ⑥attribution","options":{"target_langs":["en"],"mode":"fast"}}'
+T98R=$(post "$T98H" "$T98BODY" /api/chat)
+ckF T98-enum-gate-warning '译文未通过质量校验(枚举标记守恒' "$T98R"
+# 正向对照：没有锚点的普通请求不许出现同一条警告（否则上一条是恒绿锁）
+T98CTRL=$(post "$T98H" '{"message":"普通句子，没有编号标记。","options":{"target_langs":["en"],"mode":"fast"}}' /api/chat)
+ckn T98-enum-clean-no-warning '枚举标记守恒' "$T98CTRL"
+
+# ---------- T99 数字单尺：fast 文本工单的 qa_errors（成对正/反腿） ----------
+# 为什么单行：多行会逐行各回一份固定载荷，数字被重复成 extra，判据反而不成立。
+T99EQ=$(post "$T98H" '{"title":"UAT-T99-EQ","source_text":"UATNUMEQ 报价 65–120 万","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T99EQID=$(echo "$T99EQ" | pv '.get("ticket",{}).get("id") or 0')
+ck T99-eq-created '"success":true' "$T99EQ"
+D99EQ=$(waittk "$T98H" "$T99EQID")
+ck T99-eq-completed '"status":"completed"' "$D99EQ"
+T99EQE=$(mny_norm "$(dbq "SELECT COALESCE(qa_errors,0) FROM tickets WHERE id=$T99EQID" 2>/dev/null | tr -d '\r')")
+ckq T99-eq-qa-errors-zero 0 "${T99EQE:-x}"
+
+T99NE=$(post "$T98H" '{"title":"UAT-T99-NE","source_text":"UATNUMNE 报价 65–120 万","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T99NEID=$(echo "$T99NE" | pv '.get("ticket",{}).get("id") or 0')
+ck T99-ne-created '"success":true' "$T99NE"
+D99NE=$(waittk "$T98H" "$T99NEID")
+ck T99-ne-completed '"status":"completed"' "$D99NE"
+T99NEE=$(mny_norm "$(dbq "SELECT COALESCE(qa_errors,0) FROM tickets WHERE id=$T99NEID" 2>/dev/null | tr -d '\r')")
+ck T99-ne-qa-errors-positive '^[1-9][0-9]*$' "${T99NEE:-0}"
+
+# ---------- T100 结构观测：文件链「数字个数少于原文」，工单仍完成 ----------
+# 为什么不用标题维：.md 还原口逐字节保留 # 骨架，桩回什么都不会让标题数变少（恒绿）。
+T100D=$(mktemp -d)
+printf '%s\n' 'UATNUMDROP 12 order 34 amount total line one' 'UATNUMDROP 12 order 34 amount total line two' > "$T100D/uat_t100.txt"
+T100R=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t100.txt" -F "target_langs=en" -F "mode=fast")
+ck T100-file-created '"success":true' "$T100R"
+T100ID=$(echo "$T100R" | pv "['ticket']['id']")
+D100=$(waittk "$T98H" "$T100ID")
+ck T100-file-completed '"status":"completed"' "$D100"
+ckF T100-structure-num-drop '产物数字个数少于原文' "$D100"
+
+# ---------- T101 语义抽检：同一份 initial_evals 档跑通"过/不过"两腿 ----------
+# 桩按 JUDGE_MARK 锚点回两维 JSON：源段含 UATSEMLOW ⇒ 10/10 ⇒ 标记；否则 95/95 ⇒ 通过。
+T101_ORIG=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T101_HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T101_STAGE="{\"initial_evals\":{\"api_base\":\"$T98MOCK\",\"api_key\":\"\",\"model\":\"mock-llm\"}}"
+if [ "${T101_HAS:-0}" != "0" ] && [ -n "$T101_ORIG" ]; then
+  T101_NEW=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["initial_evals"]={"api_base":sys.argv[2],"api_key":"","model":"mock-llm"}; print(json.dumps(d,ensure_ascii=False))' "$T101_ORIG" "$T98MOCK" 2>/dev/null || printf '%s' "$T101_STAGE")
+else
+  T101_NEW="$T101_STAGE"
+fi
+dbcfg stage_models "$T101_NEW"
+
+printf '%s\n' 'UATSEMOK 线索成交欧美 第一段' 'UATSEMOK 订单归因客户数据 第二段' > "$T100D/uat_t101_pass.txt"
+printf '%s\n' 'UATSEMLOW 线索成交欧美 第一段' 'UATSEMLOW 订单归因客户数据 第二段' > "$T100D/uat_t101_fail.txt"
+T101P=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t101_pass.txt" -F "target_langs=en" -F "mode=fast")
+T101PID=$(echo "$T101P" | pv "['ticket']['id']")
+D101P=$(waittk "$T98H" "$T101PID")
+ck T101-pass-completed '"status":"completed"' "$D101P"
+ckn T101-pass-no-flag '语义抽检未通过' "$D101P"
+
+T101F=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t101_fail.txt" -F "target_langs=en" -F "mode=fast")
+T101FID=$(echo "$T101F" | pv "['ticket']['id']")
+D101F=$(waittk "$T98H" "$T101FID")
+ck T101-fail-completed '"status":"completed"' "$D101F"
+ckF T101-fail-semantic-flag '语义抽检未通过' "$D101F"
+# 判据确实跑到打分腿的反证：若档位缺配置，两腿都会是"抽检不可用"，本条必红
+ckn T101-fail-not-unavailable '语义抽检不可用' "$D101F"
+
+if [ "${T101_HAS:-0}" = "0" ]; then dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else dbcfg stage_models "$T101_ORIG"; fi
+
+# ---------- T102 模型报错可观测：401 ⇒ 超管站内信 + health 键（租户管理员不可见） ----------
+# 注入形态走请求模型名 uat-401：env ONLINE_MODEL 优先于库配置，改 online_model 根本不生效。
+T102_ORIG=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T102_HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T102_STAGE="{\"ai_initial\":{\"api_base\":\"$T98MOCK\",\"api_key\":\"\",\"model\":\"uat-401\"}}"
+if [ "${T102_HAS:-0}" != "0" ] && [ -n "$T102_ORIG" ]; then
+  T102_NEW=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["ai_initial"]={"api_base":sys.argv[2],"api_key":"","model":"uat-401"}; print(json.dumps(d,ensure_ascii=False))' "$T102_ORIG" "$T98MOCK" 2>/dev/null || printf '%s' "$T102_STAGE")
+else
+  T102_NEW="$T102_STAGE"
+fi
+dbcfg stage_models "$T102_NEW"
+T102N0=$(dbq "SELECT COUNT(*) FROM notifications WHERE ref_type='model_error' AND title LIKE '%uat-401%'" 2>/dev/null | tr -d '\r')
+post "$T98H" '{"message":"UAT401 触发模型报错观测","options":{"target_langs":["en"],"mode":"fast"}}' /api/chat >/dev/null 2>&1
+sleep 1
+T102N1=$(dbq "SELECT COUNT(*) FROM notifications WHERE ref_type='model_error' AND title LIKE '%uat-401%'" 2>/dev/null | tr -d '\r')
+T102DELTA=$(( ${T102N1:-0} - ${T102N0:-0} ))
+ck T102-superadmin-notification '^[1-9][0-9]*$' "$T102DELTA"
+T102HADM=$(curl -s $B/api/system/health -H "Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)")
+ckF T102-health-model-errors-superadmin '"model_errors"' "$T102HADM"
+T102HUSER=$(curl -s $B/api/system/health -H "$T98H")
+ckn T102-health-model-errors-hidden-from-tenant '"model_errors"' "$T102HUSER"
+if [ "${T102_HAS:-0}" = "0" ]; then dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else dbcfg stage_models "$T102_ORIG"; fi
+
+# ---------- T98–T102 清场（显式 id + 反验归 0） ----------
+T98TIDS="$T99EQID,$T99NEID,$T100ID,$T101PID,$T101FID"
+dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM tickets WHERE id IN ($T98TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM notifications WHERE ref_type='model_error' AND title LIKE '%uat-401%'" >/dev/null 2>&1 || true
+rm -rf "$T100D"
+T98LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T98TIDS)" 2>/dev/null | tr -d '\r')
+ckq T98-T102-cleanup-gone 0 "${T98LEFT:-x}"
+
 DUR=$(( $(date +%s) - START ))
 echo "==T-PASS=$PASS FAIL=$FAIL DUR=${DUR}s=="
 exit 0

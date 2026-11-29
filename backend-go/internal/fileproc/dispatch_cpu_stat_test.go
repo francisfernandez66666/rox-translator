@@ -64,8 +64,8 @@ func TestSampleFPDSliceCPUGate(t *testing.T) {
 	t.Setenv(envDispatchMaxMB, "")
 	in := bigPDF(t, 60)
 	rc := goodCapacity()
-	rc.CPULoad1 = 3.5            // 整机 load 高
-	rc.CPUQuotaUsed = low        // fpd.slice 配额占用低（真实采样值）
+	rc.CPULoad1 = 3.5     // 整机 load 高
+	rc.CPUQuotaUsed = low // fpd.slice 配额占用低（真实采样值）
 	d := DecideTicketDispatch(35, []string{in}, 40, 0, 1, rc)
 	if !d.Dispatch || d.Reason != policyRemoteIdle {
 		t.Errorf("整机 load 高但 fpd.slice cpu.stat 低仍应判余量足（remote_idle）：got %+v", d)

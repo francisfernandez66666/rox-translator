@@ -140,6 +140,32 @@ func TestAutoApproveEntryEmbedsAndTrails(t *testing.T) {
 	}
 }
 
+// G8（2026-11-25）：同 (source,lang) 已有不同 L1 canonical 时，新词必须降 L2，
+// 防止 termReqs 多条 L1 取第一条造成不稳定强制译法。
+func TestAutoApproveEntryDemotesOnLayer1Conflict(t *testing.T) {
+	s := newTestStore(t)
+	first := &KBStagedEntry{TargetPackID: 1, PackType: "locale", SrcLang: "zh", SrcText: "经销商", TgtLang: "en", TgtText: "dealer", Tier: 3, Layer: 1}
+	if err := s.AutoApproveEntry(1, first); err != nil {
+		t.Fatal(err)
+	}
+	second := &KBStagedEntry{TargetPackID: 1, PackType: "locale", SrcLang: "zh", SrcText: "经销商", TgtLang: "en", TgtText: "Distributor", Tier: 3, Layer: 1}
+	if err := s.AutoApproveEntry(1, second); err != nil {
+		t.Fatal(err)
+	}
+	if second.Layer != 2 {
+		t.Fatalf("同 source+lang 的第二个 L1 应降 L2，实际 layer=%d", second.Layer)
+	}
+	entries, err := s.ListEntries(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.SourceText == "经销商" && e.TargetLang == "en" && e.TargetText == "Distributor" && e.Layer != 2 {
+			t.Fatalf("落库层错误: %q layer=%d", e.TargetText, e.Layer)
+		}
+	}
+}
+
 // TestAutoApprovePhraseEmbedsAndTrails 验证自动审批安全句落库 + 痕迹。
 func TestAutoApprovePhraseEmbedsAndTrails(t *testing.T) {
 	s := newTestStore(t)

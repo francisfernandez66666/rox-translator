@@ -539,6 +539,11 @@ func (s *Server) handleKBEntryAdd(w http.ResponseWriter, r *http.Request) {
 	if req.TargetLang == "" {
 		req.TargetLang = "en"
 	}
+	// ★ 2026-11-25 G8：管理台新增也走同一把冲突闸，防止绕过采集自动审批
+	//   再插一条 layer=1 造成 termReqs 取第一条不稳定。
+	if req.Layer == 1 && s.Store != nil && s.Store.HasConflictingLayer1Term("zh", req.SourceText, req.TargetLang, req.TargetText) {
+		req.Layer = 2
+	}
 	// ★ 2026-10-26 P2-03：拒绝“目标语与目标文本书写系统明显不符”的脏术语
 	//   （如 target_lang=en 却把目标写成中文「英语」）。这类行会让任何含源词的正文
 	//   都触发「术语未体现」误报，且 pro 模式还会多一次无意义重译。
@@ -656,6 +661,13 @@ func (s *Server) handleKBEntryUpdate(w http.ResponseWriter, r *http.Request) {
 		cur = rows[0]
 	} else {
 		s.writeError(w, r, apierrors.New(apierrors.ErrForbidden, "条目不存在或无权操作"))
+		return
+	}
+	// ★ 2026-11-25 G6：本端点不同步 tm_segments。layer=1 硬闸词若从这里改，
+	//   KB 改了而 TM 仍召回旧错译，等于没改。硬闸词统一走 kb-clean/采集自动闸。
+	if cur.Layer == 1 || req.Layer == 1 {
+		s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+			"layer=1 硬闸词条禁止经管理台修改（TM 不同步）；请用清洗 job 或采集自动闸"))
 		return
 	}
 	pkg, gErr := s.Store.GetKBPackage(cur.PackageID, tid)

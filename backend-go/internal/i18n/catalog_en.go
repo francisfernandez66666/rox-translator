@@ -266,7 +266,7 @@ var exactEN = map[string]string{
 	"当前订阅套餐已下架，请先选择其他套餐":                                   "Current subscribed plan is delisted; choose another plan first",
 	"录音数据格式无法解析（或超出上限）":                                    "Could not decode the audio recording (or it exceeds the size limit)",
 	"录音暂存失败":                                               "Failed to stage the recording on the server",
-	"录音超出即时翻译上限，请交给翻译工单（上限 200 MB）":                         "Audio exceeds the instant-translation limit. Send it to a translation ticket (up to 200 MB).",
+	"录音超出即时翻译上限，请交给翻译工单（上限 200 MB）":                        "Audio exceeds the instant-translation limit. Send it to a translation ticket (up to 200 MB).",
 	"手册下载仅支持 GET":                                          "Manual download supports GET only",
 	"手册地址形如 /docs/manual/<语种码>.pdf（例：/docs/manual/zh.pdf）": "Manual URLs look like /docs/manual/<lang>.pdf (e.g. /docs/manual/zh.pdf)",
 	"手册文件格式异常（非 PDF），已停止下载":                                "The manual file is not a valid PDF; the download was stopped",

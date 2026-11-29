@@ -53,6 +53,12 @@ type Engine struct {
 	St         *store.Store     // 平台存储（读取 system_config：模型路由/阶段模型，可选）
 	Evals      *evals.Evaluator // 评估器（质量评估用，可选）
 
+	// ★ 2026-11-29 S4：语义回译抽检判据（生产注入 qualityjudge，见 cmd/server/main.go）。
+	//   为 nil 或 SEMANTIC_SAMPLE_PER_TICKET=0 ⇒ 这一档不启用（不产生任何调用与告警）。
+	//   判据的阈值/回译提示词/复核兜底全在 qualityjudge 一处，本包只消费它的结论
+	//   （接口定义见 semantic_sample.go，含「为什么不在这里定阈值」的理由）。
+	SemEval SemanticSampler
+
 	// ★ S8 敏感词兑底闸（2026-09-14）：词包扫描器（main 注入；nil 或空词包=关闭，
 	// 运营开关 system_config sensitive_gate_enabled=0 亦可临时停用）。
 	Sensitive *sensitive.Checker

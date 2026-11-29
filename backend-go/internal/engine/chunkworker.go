@@ -7,11 +7,13 @@
 // 不重写判据"——这是 B1 裁决的硬要求。
 //
 // 本入口只做**确定性的、可由 payload 自足的**环节：
-//   ① 调 LLM 翻译（base/key/model 由 payload 传入，Key 只内存驻留）
-//   ② 回显/骨架检测（IsSkeletonForLang）
-//   ③ 非目标语脚本剥离（StripForeignScriptsInNonTarget）
-//   ④ 术语一致性（snapshot.terms 由主站注入，译文必须逐条命中）
-//   ⑤ 截断重试（maxTokens 按剩余预算收敛，最多 3 轮）
+//
+//	① 调 LLM 翻译（base/key/model 由 payload 传入，Key 只内存驻留）
+//	② 回显/骨架检测（IsSkeletonForLang）
+//	③ 非目标语脚本剥离（StripForeignScriptsInNonTarget）
+//	④ 术语一致性（snapshot.terms 由主站注入，译文必须逐条命中）
+//	⑤ 截断重试（maxTokens 按剩余预算收敛，最多 3 轮）
+//
 // 需要 DB/KB/租户的环节（reviewBatchSafe 的校对模型、RescueProblemSegments 的 KB）
 // 由主站在拼回阶段补做；worker 不静默跳过，而是回执里带 `deferred` 清单，
 // 主站 F-1 门禁会逐条检查这些环节在拼回阶段确实执行了。
@@ -50,9 +52,9 @@ type ChunkTranslateRequest struct {
 // ChunkTranslateResult worker 的 stdout 回执。
 type ChunkTranslateResult struct {
 	OK          bool       `json:"ok"`
-	Chunks      [][]string `json:"chunks"`      // 与 Bounds 一一对应
-	TokensUsed  int64      `json:"tokens_used"` // 回传主站计费（口径 3）
-	Deferred    []string   `json:"deferred"`    // 主站拼回阶段须补做的环节
+	Chunks      [][]string `json:"chunks"`       // 与 Bounds 一一对应
+	TokensUsed  int64      `json:"tokens_used"`  // 回传主站计费（口径 3）
+	Deferred    []string   `json:"deferred"`     // 主站拼回阶段须补做的环节
 	QualityHits []string   `json:"quality_hits"` // 本 worker 真跑过的环节（F-1 断言用）
 }
 

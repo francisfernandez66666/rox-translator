@@ -29,6 +29,22 @@ NUM = re.compile(r'^(\s*)(\d+)([.、\)])\s*(.*)$')
 BATCH_MARK = re.compile(r'^(\s*)<s(\d+)>(.*)</s\2>\s*$')
 PRODUCT_FACT_MARK = '【产品事实】'
 
+# ★ 2026-11-29 S1/S2/S3/S4 的定点判腿锚点（方案 §19.9 T98–T101）。
+# 为什么按「提示词锚点 + 源文标记」分派而不是全局改写载荷：矩阵里几十条老锁认的是
+# 通用 `TranslatedEN item <md8>` 形态，任何全局变化都会把它们一起染红。
+# 四条载荷各自只制造一条判据要观测的现场：
+#   UATENUM   —— ①–⑥ 缺 ⑥、重复 ⑤（编号/枚举标记守恒）；
+#   UATNUMDROP—— 纯拉丁无数字（结构观测「数字个数少于原文」）；
+#   UATNUMEQ  —— 65–120 万 ≡ 650,000–1,200,000（数字单尺正腿）；
+#   UATNUMNE  —— 右端改成 1,300,000（数字单尺反腿）。
+JUDGE_MARK = '你是术语翻译审核员'
+UAT_TRIGGER_PAYLOADS = (
+    ('UATENUM', 'UATENUM-MISSING ①demand ②leads ③deal ④account ⑤funnel ⑤attribution'),
+    ('UATNUMDROP', 'UATNUMDROP-DROPPED order amount total'),
+    ('UATNUMEQ', 'Price 650,000–1,200,000'),
+    ('UATNUMNE', 'Price 650,000–1,300,000'),
+)
+
 # ---------------------------------------------------------------------------
 # ★ 0AR 第 8 波（㊶）· 译文脚本纯度触发器（UAT T70 段的耗材，别的段一个都不碰）
 #
@@ -147,6 +163,27 @@ def product_fact_response(prompt_all):
     return None
 
 
+def judge_response(prompt_all):
+    """S4 打分腿（qualityjudge.JudgeSystemPrompt 锚点）的两维 JSON 回包。
+
+    默认高分 95/95 ⇒ 抽检通过；提示词里出现 UATSEMLOW（源段带它）⇒ 10/10 ⇒ 标记不通过。
+    ⚠️ 必须先于 fake_translate 判：否则评分回包会被折成拉丁译文，ParseJudgeScores 无效
+    ⇒ 整条抽检降级成"不可用"，T101 两条腿都读不到自己要的读数。
+    """
+    if JUDGE_MARK not in prompt_all:
+        return None
+    score = 10 if 'UATSEMLOW' in prompt_all else 95
+    return json.dumps({'term': score, 'semantic': score}, ensure_ascii=False)
+
+
+def uat_pin(line):
+    """命中 T98–T100 验收标记时返回定点载荷；未命中返回 None（走通用载荷）。"""
+    for mark, payload in UAT_TRIGGER_PAYLOADS:
+        if mark in line:
+            return payload
+    return None
+
+
 def fake_translate(text, prompt_all=''):
     kind = prompt_kind(text)
     pinned = purity_response(kind, text)
@@ -160,12 +197,19 @@ def fake_translate(text, prompt_all=''):
         if b:
             # 批量腿：标记必须原样保留，只换标记体内的正文（契约见上方 BATCH_MARK 注释）
             body = b.group(3)
-            inner = ('<target>UAT-PSEUDO-CLEANSSED></target>' if 'UATPSEUDO' in body
-                     else payload(body))
+            pinned = uat_pin(body)
+            inner = (pinned if pinned is not None else
+                     ('<target>UAT-PSEUDO-CLEANSSED></target>' if 'UATPSEUDO' in body
+                      else payload(body)))
             out.append(f'{b.group(1)}<s{b.group(2)}>{inner}</s{b.group(2)}>')
             continue
         m = NUM.match(line)
         if m:
+            pinned = uat_pin(m.group(4))
+            if pinned is not None:
+                # 编号前缀属于源文件骨架，必须逐字保留（否则结构观测会先红在别的维上）
+                out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {pinned}")
+                continue
             if 'UATPSEUDO' in m.group(4):
                 # UAT T48 触发器：模拟模型在无上下文短串上回显指令词元的「走形伪标签」形态
                 # （实测交付 PDF 里的 `<target>#></target>`），必须被 stripPseudoTags 拆掉
@@ -174,7 +218,10 @@ def fake_translate(text, prompt_all=''):
             else:
                 out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {payload(m.group(4))}")
         elif line.strip():
-            if 'UATPSEUDO' in line:
+            pinned = uat_pin(line)
+            if pinned is not None:
+                out.append(pinned)
+            elif 'UATPSEUDO' in line:
                 out.append("<target>UAT-PSEUDO-CLEANSSED></target>")
             else:
                 out.append(payload(line))
@@ -233,6 +280,15 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return self._send({'error': 'bad json'}, 400)
 
+        # ★ 2026-11-29 S5/T102：模型名即故障注入开关。为什么改请求模型而不是改库里的
+        #   online_model：env `ONLINE_MODEL=mock-llm` 优先于库配置（llmsource 的 env>db 口径），
+        #   改库根本不生效。档位卡按 stage_models 指到 uat-401，这里按请求体定点回 401。
+        #   必须排在 /chat/completions 分支之前：故障要发生在 HTTP 出口，不能被假译文掩盖。
+        if req.get('model') == 'uat-401':
+            return self._send({'error': {'message': 'mock upstream unauthorized',
+                                          'type': 'invalid_request_error',
+                                          'code': 'invalid_api_key'}}, 401)
+
         if self.path.endswith('/chat/completions'):
             msgs = req.get('messages', [])
             last = next((m.get('content', '') for m in reversed(msgs) if isinstance(m, dict)), '')
@@ -241,8 +297,12 @@ class H(BaseHTTPRequestHandler):
             #   而 prompt_kind/purity_response 两条判腿逻辑**照旧只看 last**，
             #   免得把分腿锚点的射程悄悄扩进系统提示词、改变定点触发腿的判定结果。
             all_text = '\n'.join(str(m.get('content', '')) for m in msgs if isinstance(m, dict))
-            product_reply = product_fact_response(all_text)
-            content = product_reply if product_reply is not None else fake_translate(last, all_text)
+            judge_reply = judge_response(all_text)
+            if judge_reply is not None:
+                content = judge_reply
+            else:
+                product_reply = product_fact_response(all_text)
+                content = product_reply if product_reply is not None else fake_translate(last, all_text)
             pt = max(1, len(last) // 4 + 50)
             ct = max(1, len(content) // 4)
             # ★ 2026-11-01：`stream:true` 必须回 SSE（口径与为什么不回 JSON 那条见 _send_sse 的注释）。

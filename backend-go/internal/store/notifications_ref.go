@@ -22,6 +22,9 @@ const (
 	NotifyRefTenant    = "tenant"     // 租户管理员面（订阅/额度/品牌），ref_id=租户 ID
 	NotifyRefKbScrape  = "kb_scrape"  // 行业包采集轮次完成，ref_id 恒 0（没有单条对象可定位）
 	NotifyRefPayManual = "pay_manual" // 静态码支付待人工确认，ref_id=订单 ID
+	// ★ S5（2026-11-29）：上游模型调用失败（401/402/429/超时/解码），ref_id 恒 0
+	//   —— 故障是"这家供应商/这个模型此刻坏了"的全局事实，没有单条对象可定位。
+	NotifyRefModelError = "model_error"
 )
 
 // NotifyRefTypes 名单全集（派生值，闸门与前端锁都从这里派生，禁止再抄一份数组字面量）。
@@ -32,4 +35,5 @@ var NotifyRefTypes = []string{
 	NotifyRefTenant,
 	NotifyRefKbScrape,
 	NotifyRefPayManual,
+	NotifyRefModelError,
 }

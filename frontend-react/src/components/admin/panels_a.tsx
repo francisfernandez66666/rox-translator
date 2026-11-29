@@ -8,6 +8,8 @@ import { Button, DataTable, Dialog, EmptyState, Link, StatusPill, Switch, Tabs }
 import { promptText, confirmDialog } from '@/components/uiDialogs'
 import {
   systemHealth, systemAudit, systemAlerts, alertResolve, alertSilence, alertUnsilence,
+  systemModelErrors, // ★ S5（2026-11-29）：模型调用失败明细（仅平台超管）
+  type ModelErrorEvent, // ★ S5：事件形状与后端 llm.ErrorEvent 逐字段对齐
   adminUsers, adminUserCreate, adminUserUpdate, adminUserDelete, adminUserResetPassword,
   usageMe, usageOrg, usageCost, inviteCodes, inviteCodeCreate,
   orgList, adminPackageSettings, adminPackageSettingsSave,
@@ -113,6 +115,16 @@ function HealthCard({ value, label }: { value: React.ReactNode; label: string })
   )
 }
 
+/** 调用腿的中文名（chat/stream/embed → 词典键）；未知形态回退原始值，绝不吞掉信息。
+ *  与后端 modelErrorKindLabel 同一套状态词——后端正文里给运营看，这里给表格看。 */
+function modelKindLabel(kind: string): string {
+  const key = kind === 'chat' ? 'overview.kindChat'
+    : kind === 'stream' ? 'overview.kindStream'
+      : kind === 'embed' ? 'overview.kindEmbed' : ''
+  if (key) return tFn(key)
+  return kind || '—'
+}
+
 /** 总览面板组件：加载系统健康度与最近审计日志，仅超管可见审计部分 */
 export default function Overview() {
   const [, t, tpl] = useT()
@@ -128,6 +140,10 @@ export default function Overview() {
   const [auditOpen, setAuditOpen] = useState(false)
   // 总览内部分屏：系统看板（运行状态+审计日志）/ 用量看板（个人+系统用量）
   const [ovTab, setOvTab] = useState<'system' | 'usage'>('system')
+  // ★ S5（2026-11-29）：模型失败明细**默认收起、点开才取数**（与审计区同一条理由：
+  //   概览首屏要回答"系统活着吗"，明细是第二屏问题）。汇总读数随 health 一起来，零额外请求。
+  const [modelErrOpen, setModelErrOpen] = useState(false)
+  const [modelErrs, setModelErrs] = useState<ModelErrorEvent[]>([])
 
   /** 拉取 health（以及**已展开时**的 audit）；非超管清空 audit
    *  ★ #42（前端坏味道：数据加载的空 catch）：两处 catch 吞错后，概览页把「后端挂了」渲染成
@@ -162,6 +178,13 @@ export default function Overview() {
   //  的查询（病灶见 store/audit.go 与 indexperf 迁移），翻倍直接把首屏推过 30 秒超时线——
   //  用户报的"进后台老超时"的放大系数就在这一步。切租户仍需重发，语义由上面 deps 承担。
   useEffect(() => { void loadDash() }, [loadDash])
+
+  /** 拉取模型失败明细（仅超管；失败必须出声——静默的空表会被读成"没有失败"）。 */
+  const loadModelErrors = useCallback(async () => {
+    await runGuarded(() => systemModelErrors()).then((r) => {
+      if (r?.success) setModelErrs(((r as unknown as Any).errors as ModelErrorEvent[]) || [])
+    })
+  }, [])
 
   /** 导出审计 CSV：改走共用入口 exportCsvFile（鉴权/401 收口/超时兜底/失败出声都在那里） */
   function exportAuditCSV() {
@@ -211,6 +234,49 @@ export default function Overview() {
           <HealthCard value={String(health.llm_error_rate ?? '')} label={t('overview.llmErrorRate')} />
         </div>
       )}
+
+      {/* ★ S5（2026-11-29）模型调用失败：**只在超管且后端真给了 model_errors 时**整块出现。
+          后端对租户管理员让这条键整条缺席（不是出 0）——所以这里用 `health.model_errors` 的真假判，
+          不用 isSuper 单独判：两处都判会让"后端收严了、前端还画一张 0 的空卡"悄悄回归。 */}
+      {isSuper && (health?.model_errors as Any) && (() => {
+        const me = health.model_errors as Any
+        return (
+          <div data-testid="overview-model-errors" style={{ marginTop: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <b>{t('overview.modelErrors')}</b>
+              <span data-testid="overview-model-errors-total" style={{ fontSize: 18 }}>{fmtNum(Number(me.total ?? 0))}</span>
+              <span style={{ color: 'var(--adm-faint)', fontSize: 14 }}>
+                {t('overview.modelErrorsKeys')}：{fmtNum(Number(me.keys ?? 0))}
+              </span>
+              {me.last_at && <span style={{ color: 'var(--adm-faint)', fontSize: 14 }}>{fmtTime(me.last_at)}</span>}
+              <Button variant="secondary" onClick={() => {
+                const next = !modelErrOpen
+                setModelErrOpen(next)
+                if (next) void loadModelErrors()
+              }}>{t('overview.modelErrorsShow')}</Button>
+            </div>
+            {modelErrOpen && (
+              modelErrs.length > 0 ? (
+                <DataTable<ModelErrorEvent> rowKey={(row, i) => `${row.at}-${row.model}-${i}`} rows={modelErrs}
+                  columns={[
+                    { key: 'at', title: t('overview.colTime'), width: 165, render: (row) => fmtTime(row.at) },
+                    { key: 'provider', title: t('overview.colProvider'), width: 180, render: (row) => row.provider || '—' },
+                    { key: 'model', title: t('overview.colModel'), width: 200, render: (row) => row.model || '—' },
+                    { key: 'kind', title: t('overview.colKind'), width: 110, render: (row) => modelKindLabel(row.kind) },
+                    { key: 'status', title: t('overview.colStatus'), width: 90, render: (row) => row.status > 0 ? String(row.status) : '—' },
+                    { key: 'hits', title: t('overview.colHits'), width: 80, render: (row) => fmtNum(row.hits ?? 1) },
+                    { key: 'detail', title: t('overview.colDetail'), dim: true, render: (row) => String(row.detail ?? '—') },
+                  ]} />
+              ) : (
+                // 展开后零条：给一句空态而不是"什么都没有"（「没有失败」与「取数失败」必须不同形）
+                <div data-testid="overview-model-errors-empty" style={{ padding: 12, color: 'var(--adm-faint)', fontSize: 14 }}>
+                  {t('overview.modelErrorsNone')}
+                </div>
+              )
+            )}
+          </div>
+        )
+      })()}
 
       {/* 审计日志表格：超管看全平台，企业租户管理员看本租户（后端按 X-Tenant-ID 自动隔离） */}
       {/* ★ A2（2026-11-04）审计区改成「点开设」：收起时**一个请求都不发**（见 loadDash 的 auditOpen 分支）。

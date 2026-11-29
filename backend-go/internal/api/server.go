@@ -497,6 +497,8 @@ func (s *Server) routesAdminModels() {
 func (s *Server) routesAdminSystem() {
 	s.mux.HandleFunc("/api/evals/list", s.handleEvalsList)
 	s.mux.HandleFunc("/api/system/health", s.handleSystemHealth)
+	// ★ S5（2026-11-29）：模型调用失败明细（仅平台超管；租户管理员那一档整条路由 403）
+	s.mux.HandleFunc("/api/system/model-errors", s.handleModelErrors)
 	s.mux.HandleFunc("/api/system/audit", s.handleSystemAudit)
 	s.mux.HandleFunc("/api/system/alerts", s.handleAlerts)
 	s.mux.HandleFunc("/api/system/alerts/resolve", s.handleAlertResolve)

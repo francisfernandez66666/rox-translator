@@ -196,6 +196,7 @@ func (e *Engine) ReconcileOcrDoc(ctx context.Context, doc *fileproc.OcrDoc) OcrR
 				st.Unclear++
 			}
 		}
+		e.markUsageStage(ctx, llm.UsageStageOCRFix, "success")
 		observability.Info(ctx, "ocr_fix",
 			"candidates", st.Candidates, "calls", st.Calls, "fixed", st.Fixed, "doc_fixed", st.DocFixed,
 			"kept", st.Kept,
@@ -246,6 +247,7 @@ func (e *Engine) ReconcileOcrDoc(ctx context.Context, doc *fileproc.OcrDoc) OcrR
 	}
 	groups, skipped := ocrFixGroups(pending)
 	st.Skipped += skipped
+	e.markUsageStage(ctx, llm.UsageStageOCRFix, "running")
 	// 排队优先：quarantine 先于 uncertain（它们更可能是噪声/错字），组内按阅读顺序。
 	deadline := time.Now().Add(ocrFixTotalBudget())
 	for _, g := range groups {
@@ -293,7 +295,7 @@ func (e *Engine) ReconcileOcrDoc(ctx context.Context, doc *fileproc.OcrDoc) OcrR
 		//   15 秒预算**在队列里**就耗光，请求根本没到模型。日志上与"模型太慢"同形，所以
 		//   关思维链/换模型/抬超时都不动。⇒ 这一支走**交互通道**（不进文件池），
 		//   它是用户正在等的同步判定，不是后台批任务。
-		callCtx := llm.WithChatExtraParams(llm.WithInteractive(llm.WithoutFileMode(cctx)), ocrFixNoThinking())
+		callCtx := llm.WithChatExtraParams(llm.WithInteractive(llm.WithoutFileMode(llm.WithUsageStage(cctx, llm.UsageStageOCRFix))), ocrFixNoThinking())
 		callStart := time.Now()
 		before := ocrCollectorTotal(ctx)
 		content, finishReason, cerr := e.LLM.CallChat(callCtx, b, k, m,

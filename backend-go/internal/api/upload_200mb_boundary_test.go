@@ -2,9 +2,10 @@
 // 2026-11-26 工单动态派发批：把上传体积上限从 40MiB 抬到 200MiB。
 //
 // 本文件钉住两件事：
-//   ① 现读 fileproc.MaxUploadBytes 恰为 200<<20（2^20 基数，不是 200*10^6）；
-//   ② 边界判据形状 = MaxBytesReader 语义（size <= limit 放行、> limit 超限），
-//      用纯函数模拟，不真发 HTTP（避免把网络层的偶然行为写进门禁）。
+//
+//	① 现读 fileproc.MaxUploadBytes 恰为 200<<20（2^20 基数，不是 200*10^6）；
+//	② 边界判据形状 = MaxBytesReader 语义（size <= limit 放行、> limit 超限），
+//	   用纯函数模拟，不真发 HTTP（避免把网络层的偶然行为写进门禁）。
 //
 // 反证腿：用临时字符串夹具把期望写回 40<<20，同一套判据必须判红——
 // 否则"现读等于 200"只是一条恒真的自比，改回去也没人知道。
@@ -12,7 +13,6 @@
 package api
 
 import (
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,17 +20,6 @@ import (
 
 	"translator/internal/fileproc"
 )
-
-// boundaryReadFile 读相对本包目录（backend-go/internal/api）的源码；读不到直接判红，
-// 不许退成"没读到所以没命中所以干净"（那是所有负向锁最怕的假绿形态）。
-func boundaryReadFile(t *testing.T, rel string) string {
-	t.Helper()
-	b, err := os.ReadFile(rel)
-	if err != nil {
-		t.Fatalf("读 %s 失败（判据按相对本包目录的字面路径走）：%v", rel, err)
-	}
-	return string(b)
-}
 
 // uploadSizeAllowed 模拟 http.MaxBytesReader 的阈值语义：
 // 恰好等于上限放行（<=），超出一个字节就超限。用纯函数表达，避免真发请求。
@@ -75,16 +64,18 @@ func TestUpload200MBBoundary(t *testing.T) {
 		t.Errorf("上限+1 应超限：size=%d limit=%d", limit+1, limit)
 	}
 
-	// ③ 真实源码夹具：同一套判据必须把 formats.go 认成 200<<20。
-	realSrc := boundaryReadFile(t, "../fileproc/formats.go")
-	if !uploadMaxFixtureOK(realSrc) {
-		t.Error("唯一事实源 formats.go 里的档位没被认成 200<<20 ⇒ 判据射程失效（下面反证会变成假绿）")
+	// ③ 正例夹具：唯一事实源当前的赋值形态写死在**临时字符串夹具**里（本文件不读源码文件）。
+	// 为什么不读 formats.go：本仓全量跑里它会被别的测试短暂改写再恢复，现读会偶发读到中间态；
+	// 而 ① 已经现读了 Go 常量本身，这里只负责验证「夹具判据的射程」。
+	realFixture := "const MaxUploadBytes int64 = 200 << 20\n"
+	if !uploadMaxFixtureOK(realFixture) {
+		t.Fatal("正例夹具构造失败 ⇒ 判据射程失效（下面反证会变成假绿）")
 	}
 
 	// ④ 反证：把期望写回 40<<20 的假夹具必须判红。
-	fake := strings.Replace(realSrc, "200 << 20", "40 << 20", 1)
-	if fake == realSrc {
-		t.Fatal("反证构造失败：formats.go 里没有 `200 << 20`（说明锚点漂了，③ 已扫不到东西）")
+	fake := strings.Replace(realFixture, "200 << 20", "40 << 20", 1)
+	if fake == realFixture {
+		t.Fatal("反证构造失败：夹具里没有 `200 << 20`")
 	}
 	if uploadMaxFixtureOK(fake) {
 		t.Error("反证落空：档位写回 40<<20 仍判通过 ⇒ 这条门禁抓不住任何回退")

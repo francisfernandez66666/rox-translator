@@ -304,6 +304,22 @@ func (c *Crawler) flushEntries(batch []*store.KBStagedEntry, autoApprove bool) (
 						"src", e.SrcText, "old", e.TgtText, "fixed", fixed)
 					e.TgtText = fixed
 				}
+			} else if e.Layer == 1 {
+				// ★ 2026-11-25 G7：tier1/2 通往 L1 硬闸的候选也必须过闸。
+				//   与 tier3 不同：判错/无法判定不丢弃词条，只降 L2（TM 可用但不再强制覆写），
+				//   全程无人工节点。
+				bad := false
+				if reason := structuralReject(e.SrcLang, e.SrcText, e.TgtLang, e.TgtText); reason != "" {
+					observability.Warn(context.Background(), "L1 采集条目被结构化闸拒绝，降 L2",
+						"src", e.SrcText, "tgt", e.TgtText, "tier", e.Tier, "reason", reason)
+					bad = true
+				}
+				if !bad && !c.passLayer1Gate(context.Background(), e) {
+					bad = true
+				}
+				if bad {
+					e.Layer = 2
+				}
 			}
 			if err := c.St.AutoApproveEntry(store.SharedHostTenant, e); err != nil {
 				// 单条落库失败不阻断整批（如目标语言不在白名单列），计入失败并继续
@@ -359,6 +375,25 @@ func (c *Crawler) passSemanticGate(ctx context.Context, cfg qualityGateConfig, e
 		return "", false
 	}
 	return fixed, true
+}
+
+// passLayer1Gate 给 tier1/2 的 L1 候选用的语义闸：只判不改、不 Repair。
+// Judge 未注入 / 调用失败 / 判不达标 ⇒ false，调用方把 layer 降到 2，词条不丢。
+func (c *Crawler) passLayer1Gate(ctx context.Context, e *store.KBStagedEntry) bool {
+	if c.Quality == nil {
+		observability.Warn(ctx, "L1 语义质量门未注入，降 L2", "src", e.SrcText, "tgt", e.TgtText)
+		return false
+	}
+	pass, reason, err := c.Quality.JudgeTerm(ctx, e.SrcText, e.TgtText, e.TgtLang)
+	if err != nil {
+		observability.Warn(ctx, "L1 语义质量门 Judge 失败，降 L2", "src", e.SrcText, "tgt", e.TgtText, "err", err.Error())
+		return false
+	}
+	if !pass {
+		observability.Warn(ctx, "L1 语义质量门判错，降 L2", "src", e.SrcText, "tgt", e.TgtText, "reason", reason)
+		return false
+	}
+	return true
 }
 
 // sampleByHash 用内容 hash 做确定性抽样（同一词条跨轮同判定），避免引入全局 rand 状态。

@@ -24,6 +24,26 @@ export async function systemHealth(): Promise<AdminResp> {
   return request('/api/system/health', { headers: authHeaders() })
 }
 
+/** 模型调用失败事件（S5，2026-11-29；仅平台超管可读）
+ *  字段全部来自后端已脱敏的 llm.ErrorEvent——这里**不再拼接** endpoint / 请求体，
+ *  拼一次就等于把一条导出通道装回来（见 internal/api/model_errors.go 文件头）。 */
+export interface ModelErrorEvent {
+  provider: string
+  model: string
+  kind: string
+  status: number
+  stage?: string
+  detail: string
+  at: string
+  /** 去重窗口内累计命中次数（≥1）；>1 说明同一故障在 60s 内反复发生 */
+  hits: number
+}
+
+/** 最近模型调用失败事件（新到旧，最多 50 条）。仅平台超管：租户管理员那一档后端回 403。 */
+export async function systemModelErrors(): Promise<AdminResp> {
+  return bizResp(() => request('/api/system/model-errors', { headers: authHeaders() }))
+}
+
 /** 审计日志筛选条件（★ 2026-11-04 体验批 A3：由前端本地筛改为服务端筛）
  *  为什么必须发出去：后端列表腿现在带**缺省 30 天界**，而面板原先不带任何参数、
  *  拿回 100 条再在浏览器里按日期 filter——加界之后那种写法会把「30 天前的记录」

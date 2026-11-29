@@ -35,6 +35,7 @@ export type NoticeLanding =
  *  · tenant     订阅到期/续费/品牌宽限/体验额度 → 计费 Hub（租户管理员面）
  *  · kb_scrape  行业包采集轮次完成 → 数据源面板（正文点名的就是这一面；超管面）
  *  · pay_manual 静态码/USDT 收款待人工确认 → 套餐面板（人工核销入口在那里；超管面）
+ *  · model_error 上游模型调用失败（401/402/429/超时/解码）→ 总览面板（失败明细卡在那里；超管面）
  *
  * minLevel 取值与 AdminDashboard 的菜单档位同源（org/billing=3，tickets=2）；
  * 超管专面（dataSources/plans/反馈）取 4——后台侧边栏对这两面本就不向 L3 展示。
@@ -46,6 +47,11 @@ export const NOTICE_LANDINGS: Record<string, NoticeLanding> = {
   tenant: { kind: 'panel', panel: 'billing', minLevel: 3 },
   kb_scrape: { kind: 'panel', panel: 'dataSources', minLevel: 4 },
   pay_manual: { kind: 'panel', panel: 'plans', minLevel: 4 },
+  // ⚠️ minLevel 取 2＝**总览面板自身的菜单档位**（noticeRouting.lock.test.ts B2 要求两者逐字一致）。
+  //   它不承担"只有超管该看到"这件事——那一层由投递侧保证（后端只发给 superAdminRecipients），
+  //   而卡片的可见性另有判据（总览里那块只在 health.model_errors 真存在时渲染）。
+  //   写成 4 会让 B2 判红，且一旦等级门槛漂移，这条通知就会变成一个点不动的死路。
+  model_error: { kind: 'panel', panel: 'overview', minLevel: 2 },
 }
 
 /** 兜底落点：等级不够、类型不认识、老数据缺 ref_type 时都落到这里（工单面板对 L2+ 都有意义）。 */

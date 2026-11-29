@@ -360,7 +360,7 @@ func (e *Engine) domainLLMCall() domain.LLMCall {
 			return "", errors.New("no_model")
 		}
 		cctx := llm.WithChatExtraParams(
-			llm.WithPlatformCost(llm.WithInteractive(llm.WithoutFileMode(ctx)), llm.PlatformDomainDetect),
+			llm.WithPlatformCost(llm.WithInteractive(llm.WithoutFileMode(llm.WithUsageStage(ctx, llm.UsageStageDomainDetect))), llm.PlatformDomainDetect),
 			noThinkingExtra())
 		content, finish, err := e.LLM.CallChat(cctx, base, key, model,
 			[]map[string]string{

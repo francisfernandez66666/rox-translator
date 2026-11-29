@@ -76,7 +76,7 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 		totalPoints = s.Store.PointsFromTokens(grantsRemain + permanent)
 	}
 	balanceView["total_points"] = totalPoints
-	writeJSON(w, 200, map[string]interface{}{"success": true, "health": map[string]interface{}{
+	health := map[string]interface{}{
 		"version":            "2.0.0-go",
 		"kb_entries":         total,
 		"kb_lang_stats":      perLang,
@@ -86,7 +86,16 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 		"flow_steps_total":   len(steps),
 		"breaker_open":       s.Engine != nil && s.Engine.BreakerOpen(),
 		"llm_error_rate":     llmErrorRateStr(s.Engine),
-	}})
+	}
+	// ★ S5（2026-11-29）：模型失败汇总**只对平台超管出栈**。
+	//   为什么按 auth.IsSuperAdmin 而不是 requireTenantAdmin 那一档：供应商 host 与模型名是平台内部事实，
+	//   出现在企业租户管理员的健康看板上就等于把"我们在用哪一家、哪个模型"告诉了客户
+	//   （同 AGENTS §一·11「平台承担的成本只在超管面出栈」那条纪律）。
+	//   注意这是**整条键缺席**，不是出 0——出 0 会被读成"没有失败"，与"你看不到"完全两回事。
+	if auth.IsSuperAdmin(u) {
+		health["model_errors"] = modelErrorHealth()
+	}
+	writeJSON(w, 200, map[string]interface{}{"success": true, "health": health})
 }
 
 // llmErrorRateStr 生成 LLM 错误率展示字符串（无样本显示 0.0%）

@@ -45,15 +45,26 @@ import { fmtDateTime } from '../lib/format'
 // 步骤 key → 用户友好名称（与 Vue 对齐）——用于进度气泡中展示每个阶段中文名
 const STEP_KEYS: Record<string, string> = {
   kb_match: 'tk.stepKm', ai_initial: 'tk.stepAi', evals_initial: 'tk.stepEvalI',
-  review: 'tk.stepReview', evals_review: 'tk.stepEvalR', gate: 'tk.stepGate',
+  review: 'tk.stepReview', evals_review: 'tk.stepEvalR', semantic_gate: 'tk.stepEvalR', gate: 'tk.stepGate',
   culture_gate: 'tk.stepCulture', qa: 'tk.stepQa', file_extract: 'tk.stepExtract',
   file_translate: 'tk.stepTranslate', approval: 'tk.stepApproval', feedback: 'tk.stepFeedback',
   file_qa: 'tk.stepQa', file_writeback: 'tk.stepWriteback', writeback: 'tk.stepWriteback',
+  domain_detect: 'tk.usageDomain', kb_embed: 'tk.usageEmbed', file_initial: 'tk.stepTranslate',
+  file_review: 'tk.stepReview', file_repair: 'tk.usageRepair', file_context_retry: 'tk.usageContextRetry',
+  ocr_fix: 'tk.usageOcrFix', writeback_name: 'tk.usageWritebackName', tts: 'tk.usageTts',
+  file_dispatch: 'tk.usageDispatch',
   // ★ P0-5（2026-09-18）：工单模式旁路的审计留痕步骤，进度气泡需显示中文标签而非裸 key
   mode_override: 'tk.stepModeOverride',
 }
 // ★ F2：步骤名经 STEP_KEYS→词典取词（渲染期调用 t，随语言切换生效）
 const stepName = (step: string): string => { const k = STEP_KEYS[step]; return k ? t(k) : step }
+
+const USAGE_STAGE_ORDER = [
+  'kb_match', 'domain_detect', 'kb_embed', 'ai_initial', 'evals_initial', 'review', 'evals_review',
+  'gate', 'culture_gate', 'semantic_gate', 'qa', 'file_extract', 'file_initial', 'file_review', 'file_repair',
+  'file_context_retry', 'ocr_fix', 'file_dispatch', 'writeback_name', 'file_writeback', 'tts',
+  'approval', 'feedback', 'mode_override',
+]
 
 // 步骤锚点阶梯（百分比）——各阶段完成/执行时对应的整体进度基准值
 // 为什么需要这张表：detail.progress 不在 TicketResp 的类型里（取值处只能 as any），
@@ -472,6 +483,7 @@ export default function TicketsPage() {
   //   这里存一句「为什么空」的原因，配合 data-testid="tk-list-load-error" 出声。
   const [loadError, setLoadError] = useState<string | null>(null)
   const [detail, setDetail] = useState<TicketResp | null>(null)
+  const [usageTicket, setUsageTicket] = useState<Ticket | null>(null)
   const [downloadingId, setDownloadingId] = useState<number | null>(null)
   // ★ 2026-10-19 §五#2：下载字节进度（null＝不在下载）。total=0 表示服务端没给 Content-Length。
   const [dlProgress, setDlProgress] = useState<{ received: number; total: number } | null>(null)
@@ -973,7 +985,8 @@ export default function TicketsPage() {
           rows={tickets}
           columns={[
             { key: 'ticket_no', title: t('tk.colNo'), width: 170, mono: true,
-              render: (row) => <code>{row.ticket_no || row.id}</code> },
+              // ★ 工单号不隐藏：超长号在单元格内整串换行显示，悬停 title 也给全文
+              render: (row) => <code data-testid="tk-ticket-no" title={row.ticket_no || String(row.id)}>{row.ticket_no || row.id}</code> },
             { key: 'title', title: t('users.colName'), width: 220,
               // ★ ⑬ 显示兜底：库里空标题（改造后允许）在列表里回落到 i18n 缺省名，列表不留白
               render: (row) => <TicketNameCell text={row.title || t('tk.defaultTitle')} /> },
@@ -992,6 +1005,14 @@ export default function TicketsPage() {
                     .map((c: string) => langLabel(c, lang))
                     .join('、')}
                 </span>
+              ) },
+            { key: 'points_consumed', title: t('tk.colPoints'), width: 110,
+              render: (row) => (
+                <button type="button" className="tk-points-cell" data-testid="tk-row-points"
+                  aria-label={`${t('tk.colPoints')} ${typeof row.points_consumed === 'number' ? row.points_consumed : '—'}`}
+                  onClick={() => setUsageTicket(row)}>
+                  {typeof row.points_consumed === 'number' ? row.points_consumed : '—'}
+                </button>
               ) },
             { key: 'created_at', title: t('tk.colCreatedAt'), width: 160, // E16：本域键（旧借 users.colLastLogin）
               render: (row) => fmtTime(row.created_at) },
@@ -1215,6 +1236,31 @@ export default function TicketsPage() {
       </TkDialog>
       )}
 
+      {usageTicket && (
+        <TkDialog title={t('tk.colPoints')} width={420} testid="tk-usage-dialog" onClose={() => setUsageTicket(null)}>
+          <div className="tk-dialog__body tk-usage-dialog">
+            <div className="tk-usage-total">
+              <span>{t('tk.colPoints')}</span>
+              <strong data-testid="tk-usage-total">{typeof usageTicket.points_consumed === 'number' ? usageTicket.points_consumed : '—'}</strong>
+            </div>
+            {usageTicket.usage_source === 'legacy' && (
+              <p data-testid="tk-usage-legacy" className="tk-usage-note">{t('tk.usageLegacy')}</p>
+            )}
+            <div className="tk-usage-stages">
+              {(usageTicket.usage_stages || []).slice().sort((a, b) => {
+                const ai = USAGE_STAGE_ORDER.indexOf(a.stage)
+                const bi = USAGE_STAGE_ORDER.indexOf(b.stage)
+                return (ai < 0 ? USAGE_STAGE_ORDER.length : ai) - (bi < 0 ? USAGE_STAGE_ORDER.length : bi)
+              }).map((st) => (
+                <div key={st.stage} className="tk-usage-stage" data-testid="tk-usage-stage">
+                  <span>{stepName(st.stage)}</span><strong>{st.points}</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        </TkDialog>
+      )}
+
       {/* 用户反馈弹窗（已完成工单 → 平台） */}
       {feedbackTarget && (
         <TicketFeedbackModal
@@ -1346,12 +1392,22 @@ const CSS_TK = `
 .tk-table .lc-table th:last-child{background:var(--lc-raised);z-index:3}
 .tk-table .lc-table td:last-child{height:auto;min-height:var(--lc-table-row-h);white-space:normal}
 .tk-table .lc-table td:nth-child(2){overflow:visible;white-space:normal}
+/* ★ 工单号不隐藏：通用 .lc-table td 的 ellipsis 只用于其他列；本列整串换行、不截尾 */
+.tk-table .lc-table td:nth-child(1){overflow:visible;text-overflow:clip;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
+.tk-table .lc-table td:nth-child(1) code{overflow-wrap:anywhere;word-break:break-word}
 .tk-ticket-name{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;max-width:100%;padding:0;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;line-height:1.35;text-align:start;white-space:normal;word-break:break-word;cursor:pointer}
 .tk-ticket-name.is-expanded{display:block;overflow:visible;white-space:normal}
+.tk-points-cell{border:0;padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.tk-usage-total{display:flex;align-items:center;justify-content:space-between;font-size:16px;margin-bottom:10px}
+.tk-usage-total strong{font-size:22px}
+.tk-usage-note{font-size:13px;color:var(--lc-text-3);line-height:1.5}
+.tk-usage-stages{display:grid;gap:8px;margin-top:12px}
+.tk-usage-stage{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 10px;border:1.2px solid var(--lc-border-card);border-radius:8px;background:var(--lc-raised);font-size:14px}
+.tk-usage-stage strong{white-space:nowrap}
 
 /* ★ 批3 表格转卡片（§6.2d，S 档 ≤640）：工单表不再横向滚动，改纵向记录卡——
    首屏三行：标题(15/600/text-1，可两行展示并点击展开)+状态徽标同排右对齐 / 工单号 / 日期+操作；
-   质检、语种列随卡折叠展示；完整字段仍在「详情」弹窗（每卡恒有详情钮）。
+   质检、语种、积分消耗列随卡折叠展示；完整字段仍在「详情」弹窗（每卡恒有详情钮）。
    网格显式定 row/column：不依赖 DOM 顺序，空态行（td colSpan 内联 display:table-cell）
    落到 row2 也不破版。注入时机晚于 components.css，同特异度下覆盖其通用 .lc-table 卡片规则。 */
 @media (max-width: 640px){
@@ -1370,10 +1426,12 @@ const CSS_TK = `
   .tk-table td:nth-child(1){grid-column:1 / -1;grid-row:2;font-size:13px;color:var(--lc-text-3)}
   .tk-table td:nth-child(4){grid-column:1 / -1;grid-row:3}
   .tk-table td:nth-child(5){grid-column:1 / -1;grid-row:4;font-size:13px;color:var(--lc-text-3)}
+  /* 第6格=积分消耗、第7格=创建时间：均为 meta 档，各占一行 */
   .tk-table td:nth-child(6){grid-column:1 / -1;grid-row:5;font-size:13px;color:var(--lc-text-3)}
-  /* 第7格=操作列：行尾主行动作组，纵向铺开不换行挤压 */
-  .tk-table td:nth-child(7){grid-column:1 / -1;grid-row:6;padding-top:6px}
-  .tk-table td:nth-child(7) > div{flex-wrap:wrap;gap:6px 12px}
+  .tk-table td:nth-child(7){grid-column:1 / -1;grid-row:6;font-size:13px;color:var(--lc-text-3)}
+  /* 第8格=操作列：行尾主行动作组，纵向铺开不换行挤压 */
+  .tk-table td:nth-child(8){grid-column:1 / -1;grid-row:7;padding-top:6px}
+  .tk-table td:nth-child(8) > div{flex-wrap:wrap;gap:6px 12px}
 }
 `
 

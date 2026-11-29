@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"translator/internal/gate"
 )
 
 // Issue 单条质检问题
@@ -37,9 +39,6 @@ type Report struct {
 	Issues   []Issue `json:"issues,omitempty"` // 问题明细（上限 50 条截断）
 	Pass     bool    `json:"pass"`             // 无 error 视为通过
 }
-
-// 数字正则：整数/小数/千分位（如 2026、3.14、1,000）
-var numRe = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)*`)
 
 // 占位符正则：{name} / %s %d %f / HTML/XML 标签
 var phRe = regexp.MustCompile(`\{[^{}]*\}|%[sdf]|</?[a-zA-Z][a-zA-Z0-9]*[^<>]*/?>`)
@@ -94,17 +93,18 @@ func checkOne(source, target, lang string) []Issue {
 		out = append(out, Issue{Lang: lang, Rule: "same", Level: "warning", Detail: "译文与源文相同，疑似未翻译"})
 	}
 
-	// number：数字集合必须一致（排序后逐位比较）
-	// ★ 2026-09-09 枚举序号豁免：译文多出的数字若恰为从 1 开始的连续枚举序号（1,2,3…），
-	//   判定为「模型追加术语对照/编辑注释的序号残留」，降级为 warning 而非 error——这种情况
-	//   由后处理注释块截断兜底清理，不应因序号把整条合法译文标成 error。其余数字差异仍为 error。
-	sn, tn := numRe.FindAllString(src, -1), numRe.FindAllString(tgt, -1)
-	sort.Strings(sn)
-	sort.Strings(tn)
-	if fmt.Sprint(sn) != fmt.Sprint(tn) {
-		if missing, extra := splitNumberDiff(sn, tn); len(missing) > 0 || !isContiguousEnumer(extra) {
+	// number：数字集合必须一致（★ 2026-11-29 批 S2「数字单尺」）
+	// 判据**只有一处**：gate.NumberAudit（归一值多重集比对：量级词/千分位/Markdown 转义/区间共用词）。
+	// 旧形态在本包拿 numRe 排序后做**字符串精确比对**，于是 `65–120 万` vs `650,000–1,200,000`
+	// 被误判成「数字不一致」→ quality_flagged + ScreenPair −40（连带污染 TM 写入预筛）。
+	// 现在这里只做薄委托，并按历史语义分档：
+	//   missing 非空 ⇒ error；extra 非空且不是「从 1 开始的连续枚举序号」⇒ error，是 ⇒ warning
+	//   （★ 2026-09-09 枚举序号豁免：模型追加术语对照/编辑注释的序号残留，由后处理注释块截断兜底清理，
+	//    不应因序号把整条合法译文标成 error）。
+	if missing, extra := gate.NumberAudit(src, tgt); len(missing) > 0 || len(extra) > 0 {
+		if len(missing) > 0 || !isContiguousEnumer(extra) {
 			out = append(out, Issue{Lang: lang, Rule: "number", Level: "error",
-				Detail: fmt.Sprintf("数字不一致：源=%v 译=%v", sn, tn)})
+				Detail: fmt.Sprintf("数字不一致：缺失=%v 多出=%v", missing, extra)})
 		} else {
 			out = append(out, Issue{Lang: lang, Rule: "number", Level: "warning",
 				Detail: fmt.Sprintf("译文多出连续枚举序号：%v（疑似注释残留）", extra)})
@@ -178,29 +178,6 @@ func containsLetter(s string) bool {
 		}
 	}
 	return false
-}
-
-// splitNumberDiff 拆分双向数字差异：missing=源文有而译文缺的数字，extra=译文有而源文无的数字。
-// 参数：sn/tn=已排序的源/译数字切片（可能重复，当前按元素逐个处理）。
-func splitNumberDiff(sn, tn []string) (missing, extra []string) {
-	ms := map[string]int{} // 源数字 → 剩余可用次数
-	for _, n := range sn {
-		ms[n]++
-	}
-	for _, n := range tn {
-		if ms[n] > 0 {
-			ms[n]--
-		} else {
-			extra = append(extra, n)
-		}
-	}
-	for _, n := range sn {
-		if ms[n] > 0 {
-			missing = append(missing, n)
-			ms[n]--
-		}
-	}
-	return missing, extra
 }
 
 // isContiguousEnumer 判断 extra 是否为从 1 开始的连续枚举序号（1,2,3,…，可含序数点 1. 2. 3.）。
