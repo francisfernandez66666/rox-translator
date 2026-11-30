@@ -37,6 +37,7 @@ import (
 	"translator/internal/observability"
 	"translator/internal/store"
 	"translator/internal/tenant"
+	"translator/internal/translationqa"
 )
 
 // Engine 翻译引擎（复刻 lib.py translate_one 核心流程）
@@ -2158,6 +2159,9 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 			dynNotes.WriteString(glossaryNote(prof.DisplayLabel(), terms))
 		}
 	}
+	// ★ 2026-11-30：本单“只做通顺/格式补全、不猜意图补内容”的约束进 user 尾，
+	// 与领域词表同位置，不打碎稳定 system 前缀；没有命中源文异常时逐字不加。
+	dynNotes.WriteString(translationqa.PromptConstraintsFromCtx(ctx))
 	ref := buildExamplesPrompt(zhText, targetLang, examples)
 
 	// ★ H2 双轨约束解码：供应商声明支持时，把 KB 命中术语随请求以扩展字段注入

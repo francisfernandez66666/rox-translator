@@ -37,6 +37,7 @@ import (
 	"translator/internal/llm"
 	"translator/internal/observability"
 	"translator/internal/tenant"
+	"translator/internal/translationqa"
 )
 
 // fileHardgateMaxAttempts 硬闸补漏轮次上限（★ 2026-10-28 用户令：由 5 轮收敛为 3 轮，
@@ -1194,9 +1195,34 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	//   一次/单；文件链预算 5s（异步工单可以多等）。同时挂进 ctx，给末段补译（SingleLangTranslate）用。
 	var glossaryProf *domain.Profile
 	glossaryLim := e.glossaryLimits("file")
-	if prof := e.glossaryProfile(ctx, e.tenantID(ctx), "file", sampleTexts(texts, 2000), finalLangs, glossaryLim); prof != nil {
+	qaSample := sampleTexts(texts, 2000)
+	if prof := e.glossaryProfile(ctx, e.tenantID(ctx), "file", qaSample, finalLangs, glossaryLim); prof != nil {
 		glossaryProf = prof
-		ctx = WithGlossary(ctx, prof, glossaryLim.MaxTerms)
+	}
+	// ★ 2026-11-30 翻译系统改造：把翻译系统定稿的术语表与“不越界补全”约束注入本单。
+	// 只在 he 首批数据上生效；术语按源文实际命中挑选，不把整张表塞进提示词。
+	for _, lc := range finalLangs {
+		if lc != "he" {
+			continue
+		}
+		if glossaryProf == nil {
+			glossaryProf = &domain.Profile{Code: "translation-qa", Label: "翻译系统术语表"}
+		}
+		seen := map[string]bool{}
+		for _, t := range glossaryProf.Terms {
+			seen[t.Src] = true
+		}
+		for _, p := range translationqa.TermsFor(qaSample, lc) {
+			if seen[p.Source] {
+				continue
+			}
+			seen[p.Source] = true
+			glossaryProf.Terms = append(glossaryProf.Terms, domain.TermTargets{Src: p.Source, Targets: map[string]string{lc: p.Target}})
+		}
+		ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
+	}
+	if glossaryProf != nil {
+		ctx = WithGlossary(ctx, glossaryProf, glossaryLim.MaxTerms)
 	}
 	// 下面三个聚合量会被「每语言一个 goroutine、语言内再每段一个 goroutine」并发写入，
 	// 因此一律配锁访问（Go 并发写 map 是直接 fatal，不是可恢复 error）。
@@ -1778,6 +1804,11 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		log.Println(result)
 	}
 	gateWarnings = append(gateWarnings, e.applySegmentGates(ctx, langTranslations, true, texts, fileHeaderCtx)...)
+	// ★ 2026-11-30：文档级门禁 BLOCK 是硬阻断，不允许带病生成交付文件。
+	if block := docGateBlockMessage(gateWarnings); block != "" {
+		observability.Warn(ctx, "文件交付被文档级门禁阻断", "reason", block)
+		return &FileTranslateResult{Skill: "translation", Error: "文档门禁阻断：" + block}
+	}
 	gateWarnings = append(gateWarnings, leakWarnings...)
 	// ★ G4（2026-10-19 D5）：品牌名是不可译常量，工单/文件链此前没有挂件那道 guardReplyBrand。
 	//   译文里品牌名逐字缺失 ⇒ 出声 + 记账（客户与审批台可见）。名单取不到时 checkFileBrandPresence

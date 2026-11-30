@@ -1,0 +1,54 @@
+{
+  "version": "he3-baseline-v1",
+  "baseline": "he-3",
+  "adversarial_set": "he-6",
+  "other_versions": "not_supplied_not_counted",
+  "note": "he-3 是回归基线且并不完美，其缺陷用于验证系统能拦；he-6 降级为反例集，用于验证 P0 命中；两者都不产出修订稿。",
+  "baseline_positive_cases": [
+    {"line": 7, "assertion": "FID-01", "expected": "P0", "defect": "源文 +99.5% 的正号丢失"},
+    {"line": 44, "assertion": "TERM-05", "expected": "P1", "defect": "第三方译为三方向类词"},
+    {"line": 45, "assertion": "TERM-05", "expected": "P1", "defect": "孵化池译为普通后备池"},
+    {"line": 69, "assertion": "TERM-05", "expected": "P1", "defect": "第三方译为三方向类词"},
+    {"line": 77, "assertion": "TERM-02", "expected": "P0", "defect": "标题用运营类词，单元格用归因译法，同行不一致"},
+    {"line": 168, "assertion": "TERM-05", "expected": "P1", "defect": "POC 译为试验类拼写"},
+    {"line": 192, "assertion": "SRC-01", "expected": "P0", "defect": "源文 761 被改写成 6.1，源文异常未保真"}
+  ],
+  "baseline_manual_cases": [
+    {"line": 12, "assertion": "SRC-02b", "expected": "P1", "defect": "品牌方译为精品店公司，属语义硬伤，交人工抽检"}
+  ],
+  "baseline_negative_cases": [
+    {"line": 1, "assertion": "TERM-03", "expected": "PASS", "reason": "品牌原样保留"},
+    {"line": 47, "assertion": "STR-04", "expected": "PASS", "reason": "④ 保留"},
+    {"line": 48, "assertion": "STR-05", "expected": "PASS", "reason": "无翻译引入标签"},
+    {"line": 45, "assertion": "TERM-02", "expected": "PASS", "reason": "评分模型译法正确"},
+    {"line": 70, "assertion": "TERM-02", "expected": "PASS", "reason": "评分模型译法正确"},
+    {"line": 71, "assertion": "TERM-02", "expected": "PASS", "reason": "分层分组引擎译法正确"},
+    {"line": 155, "assertion": "TERM-05", "expected": "PASS", "reason": "科目译法正确"},
+    {"line": 29, "assertion": "FID-01", "expected": "PASS", "reason": "200 万元换绝对值带单位"},
+    {"line": 149, "assertion": "FID-01", "expected": "PASS", "reason": "500–750 万换算为百万单位，量级一致"},
+    {"line": 181, "assertion": "FID-01", "expected": "PASS", "reason": "300 万+ 换算为 3 百万+，量级一致"},
+    {"line": 24, "assertion": "FID-01", "expected": "PASS", "reason": "80%+ 语序等价"},
+    {"line": 134, "assertion": "FID-01", "expected": "PASS", "reason": "7×24h 与 24/7 等价"},
+    {"line": 83, "assertion": "DEL-02", "expected": "SOURCE", "reason": "源文待画，翻译侧不补内容"},
+    {"line": 95, "assertion": "SRC-01", "expected": "SOURCE", "reason": "源文空标题，翻译侧不补"},
+    {"line": 97, "assertion": "SRC-01", "expected": "SOURCE", "reason": "源文空标题，翻译侧不补"},
+    {"line": 56, "assertion": "FID-06", "expected": "PASS", "reason": "链接守恒"},
+    {"line": 89, "assertion": "FID-06", "expected": "PASS", "reason": "链接守恒"},
+    {"line": 194, "assertion": "FID-06", "expected": "PASS", "reason": "链接守恒"},
+    {"line": 169, "assertion": "STR-06", "expected": "PASS", "reason": "源译同行均空"}
+  ],
+  "adversarial_cases": [
+    {"line": 1, "assertion": "TERM-03", "expected": "P0", "defect": "he-6 品牌音译"},
+    {"line": 12, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 线索译为线路类词"},
+    {"line": 27, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 线索译为线路类词"},
+    {"line": 47, "assertion": "STR-04", "expected": "P0", "defect": "he-6 漏 ④"},
+    {"line": 47, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 线索译为提示类词"},
+    {"line": 48, "assertion": "STR-05", "expected": "P0", "defect": "he-6 翻译引入标签"},
+    {"line": 70, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 评分模型误译"},
+    {"line": 71, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 分层分组引擎误译"},
+    {"line": 76, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 线索译为线路类词"},
+    {"line": 77, "assertion": "TERM-02", "expected": "P0", "defect": "he-6 归因误译"},
+    {"line": 155, "assertion": "TERM-05", "expected": "P1", "defect": "he-6 科目误译"},
+    {"line": 192, "assertion": "SRC-01", "expected": "PASS", "reason": "he-6 虽差但保住了源文 761，反例守卫不得误报"}
+  ]
+}

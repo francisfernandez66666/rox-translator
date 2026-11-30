@@ -1,0 +1,276 @@
+// ============ translationqa/types.go · 职责说明 ============
+// 文档级翻译质量门禁的数据结构与内嵌配置加载器。
+//
+// 这个文件只做两件事：
+//  1. 定义 23 条断言的报告结构（谁命中、属于 TRANS 还是 SOURCE、级别、行号、动作）；
+//  2. 把 output/<request_id>/artifacts/ 下已经定稿的六份开工产物用 go:embed 编进二进制，
+//     避免运行时再依赖外部文件路径，也避免“代码一套口径、文档另一套口径”。
+//
+// 注意：本包是**文档级**门禁，和 internal/gate 的**段落级**硬闸并存。
+// internal/gate 管每一段的非空、乱码、数字保持等；本包管整篇的行对齐、章节编号、
+// 源文异常保真、品牌知识库核对等，两者不互相替代。
+// =============================================
+package translationqa
+
+import (
+	"embed"
+	"encoding/json"
+	"sync"
+)
+
+//go:embed data/*.json
+var dataFiles embed.FS
+
+// Glossary 是翻译系统最终定稿的术语表。
+type Glossary struct {
+	Version   string           `json:"version"`   // 术语表版本，随代码一起发布
+	Authority string           `json:"authority"` // 定稿权归属，固定为 translation_system
+	Final     bool             `json:"final"`     // 是否允许运行时改译法，false 表示只读
+	Note      string           `json:"note"`      // 口径说明，写进报告便于排障
+	Entries   []GlossaryEntry  `json:"entries"`   // 源词到唯一译法的映射
+}
+
+// GlossaryEntry 一条术语定稿。
+type GlossaryEntry struct {
+	Source             string `json:"source"`              // 中文源词
+	Target             string `json:"target"`              // 目标语唯一译法
+	AllowInflection    bool   `json:"allow_inflection"`    // 是否允许词形变化（只影响匹配，不影响定稿写法）
+	Scope              string `json:"scope"`              // global 或 section（section 即 h2 小节）
+	AllowedAbbreviation string `json:"allowed_abbreviation,omitempty"` // 允许的缩写形态
+}
+
+// BrandKnowledge 是品牌与产品专名的知识库快照；它替代了静态白名单。
+type BrandKnowledge struct {
+	Version           string          `json:"version"`            // 知识库版本
+	SourceOfTruth     string          `json:"source_of_truth"`    // 唯一真源名称
+	WhitelistRequired bool            `json:"whitelist_required"` // 固定 false：不设白名单
+	Note              string          `json:"note"`
+	Entries           []BrandEntry    `json:"entries"`
+}
+
+// BrandEntry 一个品牌或产品专名。
+type BrandEntry struct {
+	Name        string `json:"name"`         // 源文写法，如 ROX LEAD-AI
+	Canonical   string `json:"canonical"`    // 知识库规定写法
+	SourceLine  int    `json:"source_line"`  // 原文出现行号，便于回归定位
+	He3Observed string `json:"he3_observed,omitempty"` // he-3 基线中的实际写法
+	Note        string `json:"note,omitempty"`
+}
+
+// SourceRegistry 是源文异常登记表，SRC-01 的机器可读基线。
+type SourceRegistry struct {
+	Version    string          `json:"version"`
+	Policy     string          `json:"policy"`
+	Owner      string          `json:"owner"`
+	GateClass  string          `json:"gate_class"`
+	GateAction string          `json:"gate_action"`
+	Entries    []SourceAnomaly `json:"entries"`
+}
+
+// SourceAnomaly 一个已登记的源文/导出异常。
+type SourceAnomaly struct {
+	ID            string `json:"id"`              // 登记表编号，如 SA-04
+	Line          any    `json:"line"`            // 行号或 global/chapter-6
+	SourcePattern string `json:"source_pattern"`  // 源文形态
+	ExpectedTarget string `json:"expected_target"` // 译文必须保留的语义形态说明
+	He3Observed   string `json:"he3_observed,omitempty"`
+	Status        string `json:"status"`          // preserved 或 VIOLATION
+	Assertion     string `json:"assertion,omitempty"`
+	Severity      string `json:"severity,omitempty"`
+}
+
+// RegressionCases 是 he-3 基线与 he-6 反例的回归标注。
+type RegressionCases struct {
+	Version              string        `json:"version"`
+	Baseline             string        `json:"baseline"`
+	AdversarialSet       string        `json:"adversarial_set"`
+	BaselinePositive     []RegressionCase `json:"baseline_positive_cases"`
+	BaselineManual       []RegressionCase `json:"baseline_manual_cases"`
+	BaselineNegative     []RegressionCase `json:"baseline_negative_cases"`
+	Adversarial          []RegressionCase `json:"adversarial_cases"`
+}
+
+// RegressionCase 一条回归用例。
+type RegressionCase struct {
+	Line      int    `json:"line"`
+	Assertion string `json:"assertion"`
+	Expected  string `json:"expected"`
+	Defect    string `json:"defect,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// RepairDict 是译后自动修复字典：只做唯一正确解替换。
+type RepairDict struct {
+	Version   string        `json:"version"`
+	Authority string        `json:"authority"`
+	Note      string        `json:"note"`
+	Rules     []RepairRule  `json:"rules"`
+}
+
+// RepairRule 一条修复规则。mode=auto 才允许自动替换，context 只标记交人工。
+type RepairRule struct {
+	Source string   `json:"source"`
+	Wrong  []string `json:"wrong"`
+	Right  string   `json:"right"`
+	Mode   string   `json:"mode"`
+	Guard  string   `json:"guard"`
+}
+
+// GateConfig 是门禁阈值与运行口径的定稿件。
+type GateConfig struct {
+	Version        string         `json:"version"`
+	Baseline       string         `json:"baseline"`
+	AdversarialSet string         `json:"adversarial_set"`
+	AssertionCount int            `json:"assertion_count"`
+	Thresholds     Thresholds     `json:"thresholds"`
+	GateStates     map[string]GateState `json:"gate_states"`
+	Runtime        RuntimeConfig  `json:"runtime"`
+}
+
+// Thresholds 是七项判据口径中的机器可读部分。
+type Thresholds struct {
+	STR01LineDiff             string     `json:"STR-01_line_diff"`
+	Term02Scope               string     `json:"TERM-02_scope"`
+	Term05CoverageDenominator string     `json:"TERM-05_coverage_denominator"`
+	FID03RatioDenominator     string     `json:"FID-03_ratio_denominator"`
+	FID04LengthRatio          FID04Range `json:"FID-04_length_ratio"`
+}
+
+// FID04Range 是长度比抽检区间。
+type FID04Range struct {
+	Calibration string    `json:"calibration"`
+	Interval    []float64 `json:"interval"`
+	Severity    string    `json:"severity"`
+	Note        string    `json:"note"`
+}
+
+// GateState 一种门禁状态。
+type GateState struct {
+	ExitCode  int    `json:"exit_code"`
+	Condition string `json:"condition"`
+}
+
+// RuntimeConfig 是门禁运行细节。
+type RuntimeConfig struct {
+	SourceClassEffect  string `json:"source_class_effect"`
+	AlignmentFailure   string `json:"alignment_failure"`
+	ManualItemOwner    string `json:"manual_item_owner"`
+	ManualItemSLAHours int    `json:"manual_item_sla_hours"`
+	ManualItemTimeout  string `json:"manual_item_timeout"`
+	RetryLimitPerBlock int    `json:"retry_limit_per_block"`
+	RetryExceededAction string `json:"retry_exceeded_action"`
+	SourceIssuesPolicy string `json:"source_issues_policy"`
+}
+
+// Hit 是一条断言命中记录。
+type Hit struct {
+	ID       string `json:"id"`       // 断言编号，如 SRC-01
+	Class    string `json:"class"`    // TRANS 或 SOURCE
+	Line     int    `json:"line"`     // 行号；0 表示整篇
+	Severity string `json:"severity"` // P0 或 P1
+	Detail   string `json:"detail"`   // 人读说明
+	Action   string `json:"action"`   // 修复动作
+}
+
+// SourceIssue 是一条归档到 source_issues.json 的源文问题。
+type SourceIssue struct {
+	ID       string `json:"id"`    // 登记表编号
+	Line     string `json:"line"`  // 行号或范围描述
+	Pattern  string `json:"pattern"`
+	Owner    string `json:"owner"`
+	Severity string `json:"severity,omitempty"`
+}
+
+// JobManifest 是门禁与翻译流水线之间传递状态的任务清单。
+// 失败时必须能定位到具体源段落，而不是整篇重跑。
+type JobManifest struct {
+	SourceAnomalyRegistry string   `json:"source_anomaly_registry"` // 源文异常登记表版本
+	GlossaryVersion       string   `json:"glossary_version"`        // 术语表版本
+	NormalizationVersion  string   `json:"normalization_version"`   // 归一化规则版本
+	BlockID               string   `json:"block_id,omitempty"`      // 出错块编号，整篇门禁可为空
+	RetryCount            int      `json:"retry_count"`             // 当前块已重试次数
+	AssertionResults      []string `json:"assertion_results"`       // 命中断言编号列表
+}
+
+// Counts 是报告计数。
+type Counts struct {
+	P0Trans     int `json:"P0_TRANS"`     // 翻译侧阻断数
+	P1Trans     int `json:"P1_TRANS"`     // 翻译侧警告数
+	SourceNotes int `json:"SOURCE_NOTES"` // 源文备注数，不影响状态
+	Undetermined int `json:"UNDETERMINED"` // 无法判定数，终态 BLOCK
+}
+
+// Report 是文档级门禁的完整报告。
+type Report struct {
+	State        string        `json:"state"`         // PASS / WARN / BLOCK
+	ExitCode     int           `json:"exit_code"`     // 0 / 1 / 2
+	Baseline     string        `json:"baseline"`      // 本次基线版本
+	Version      string        `json:"version"`       // 门禁配置版本
+	AssertionTotal int         `json:"assertion_total"`
+	Counts       Counts        `json:"counts"`
+	Hits         []Hit         `json:"hits"`
+	SourceIssues []SourceIssue `json:"source_issues"`
+	Undetermined []string      `json:"undetermined"`
+	Manifest     *JobManifest  `json:"manifest,omitempty"`
+}
+
+// 六份产物的缓存：embed 数据只读，解析一次即可，避免每段翻译重复解析 JSON。
+var (
+	loadOnce sync.Once
+	glossaryData Glossary
+	brandData    BrandKnowledge
+	registryData SourceRegistry
+	casesData    RegressionCases
+	configData   GateConfig
+	repairData   RepairDict
+	loadErr      error
+)
+
+// loadAll 从 embed 文件系统解析全部开工产物。
+func loadAll() error {
+	loadOnce.Do(func() {
+		for name, dst := range map[string]any{
+			"data/glossary.json":             &glossaryData,
+			"data/brand_knowledge.json":      &brandData,
+			"data/source_anomaly_registry.json": &registryData,
+			"data/regression_cases.json":     &casesData,
+			"data/gate_config.json":          &configData,
+			"data/repair_dict.json":          &repairData,
+		} {
+			raw, err := dataFiles.ReadFile(name)
+			if err != nil {
+				loadErr = err
+				return
+			}
+			if err := json.Unmarshal(raw, dst); err != nil {
+				loadErr = err
+				return
+			}
+		}
+	})
+	return loadErr
+}
+
+// Config 返回门禁配置副本，供调用方读取阈值而不得修改内部状态。
+func Config() GateConfig {
+	_ = loadAll()
+	return configData
+}
+
+// GlossarySnapshot 返回术语表副本。
+func GlossarySnapshot() Glossary {
+	_ = loadAll()
+	return glossaryData
+}
+
+// BrandSnapshot 返回品牌知识库副本。
+func BrandSnapshot() BrandKnowledge {
+	_ = loadAll()
+	return brandData
+}
+
+// RegressionSnapshot 返回回归用例副本，供自动化测试读取。
+func RegressionSnapshot() RegressionCases {
+	_ = loadAll()
+	return casesData
+}

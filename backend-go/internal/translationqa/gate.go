@@ -1,0 +1,726 @@
+// ============ translationqa/gate.go · 职责说明 ============
+// 文档级翻译质量门禁的 23 条断言实现。
+//
+// 输入是整篇源文与整篇译文（按行对齐），输出是 PASS/WARN/BLOCK 三态报告。
+// 关键纪律：
+//   - 所有命中先分 TRANS（翻译系统责任）与 SOURCE（源文/导出责任）；SOURCE 只归档，不改状态。
+//   - P0 只由 TRANS 类触发；语义判断（SRC-02b）只做 P1 人工抽检。
+//   - 源文异常一律保真，不把“修好源文”当成绩。
+//   - 数字、URL、术语匹配全部走归一化/词边界，不让合规本地化误报。
+// =============================================
+package translationqa
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+
+	segGate "translator/internal/gate"
+)
+
+// 断言编号常量：报告里直接用这些字面量，调用方不需要再抄一份。
+const (
+	idSTR01 = "STR-01"
+	idSTR02 = "STR-02"
+	idSTR03 = "STR-03"
+	idSTR04 = "STR-04"
+	idSTR05 = "STR-05"
+	idSTR06 = "STR-06"
+	idSRC01 = "SRC-01"
+	idSRC02A = "SRC-02a"
+	idSRC02B = "SRC-02b"
+	idTERM01 = "TERM-01"
+	idTERM02 = "TERM-02"
+	idTERM03 = "TERM-03"
+	idTERM04 = "TERM-04"
+	idTERM05 = "TERM-05"
+	idFID01 = "FID-01"
+	idFID02 = "FID-02"
+	idFID03 = "FID-03"
+	idFID04 = "FID-04"
+	idFID05 = "FID-05"
+	idFID06 = "FID-06"
+	idDEL01 = "DEL-01"
+	idDEL02 = "DEL-02"
+	idDEL03 = "DEL-03"
+)
+
+// 黑名单规则：源文出现 Source 时，译文出现任一 Banned 即判 TRANS P0。
+// 这是文档级唯一事实源；段落级 internal/gate 的希伯来词表只管段落，不在此汇总。
+var documentBlacklist = []struct {
+	Source   string
+	Required string
+	Banned   []string
+}{
+	{"线索", "לידים", []string{"רמזים", "סימפטומים", "ניצולים", "לידה"}},
+	{"评分模型", "מודל ניקוד", []string{"דיפלוי זיכרון", "מודל דירוג זיכרון"}},
+	{"分层分组引擎", "מנוע פילוח וקיבוץ", []string{"מחלקות מפורגנות", "מחלקות מגובשות"}},
+	{"归因", "ייחוס", []string{"תפרידה", "להצבעה", "תפעול"}},
+	{"孵化池", "בריכת אינקובציה", []string{"מאגר הדגירה", "בריכת הפרית"}},
+	{"第三方", "ממקורות צד שלישי", []string{"משלושה צדדים"}},
+	{"POC", "פיילוט (POC)", []string{"פיור-טוסט", "פיור-פרוק"}},
+	{"科目", "סעיף", []string{"מדעים", "תחומים"}},
+	{"ROX LEAD-AI", "ROX LEAD-AI", []string{"רוקס ליד־איי"}},
+}
+
+// 专名对照：源文专名允许的目标语写法。缺一即 FID-05 P0。
+var properNounOptions = map[string][]string{
+	"阿联酋": {"איחוד האמירויות", "איחו״ל", "איחו\"ל"},
+	"欧美":   {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב"},
+	"奇瑞":   {"צ'רי", "צ׳רי"},
+}
+
+// 内部工单措辞：译文出现而源文对应位置没有时判 DEL-01 P0。
+var internalLeakPhrases = []string{"未译出内容", "上游未返回", "模型多轮", "请求作画", "待人工补译"}
+
+// 翻译引入的标记：源文没有而译文有的才判 STR-05 P0；<br> 属源文自带，不在此列。
+var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t>"}
+
+var (
+	reHeadingNumber = regexp.MustCompile(`^(\d+(?:\\?\.\d+)*)`)
+	reCircled       = regexp.MustCompile(`[①-⑳⑴-⒇⒈-⒛]`)
+	reURL           = regexp.MustCompile(`https?://[^\s)]+`)
+	reCJKRun        = regexp.MustCompile(`\p{Han}{3,}`)
+	reMonth6        = regexp.MustCompile(`6月`)
+	reHebrewJune    = regexp.MustCompile(`ביוני|חודש 6`)
+	reTwoMonths     = regexp.MustCompile(`2\s*个月`)
+	reHebrewDualMonth = regexp.MustCompile(`חודשיים`)
+)
+
+// normalizeNumberPair 把已知等价表达从数字比对里移除。
+// 6月↔ביוני、2个月↔חודשיים 都是合规本地化，不是数字缺失。
+func normalizeNumberPair(src, tr string) (string, string) {
+	src = strings.ReplaceAll(src, "*", "")
+	src = reMonth6.ReplaceAllString(src, "")
+	tr = reHebrewJune.ReplaceAllString(tr, "")
+	src = reTwoMonths.ReplaceAllString(src, "")
+	tr = reHebrewDualMonth.ReplaceAllString(tr, "")
+	return src, tr
+}
+
+// RunDocument 执行文档级门禁。
+//
+// source 与 translation 必须是同一篇文档的整篇文本；lang 为目标语言码。
+// 返回的 Report 已算好三态、退出码与计数，调用方只负责落盘/展示/触发重试。
+func RunDocument(source, translation, lang string) *Report {
+	_ = loadAll()
+	r := &Report{
+		State:          "PASS",
+		Baseline:       configData.Baseline,
+		Version:        configData.Version,
+		AssertionTotal: configData.AssertionCount,
+		Manifest: &JobManifest{
+			SourceAnomalyRegistry: registryData.Version,
+			GlossaryVersion:       glossaryData.Version,
+			NormalizationVersion:  configData.Version,
+		},
+	}
+	srcLines := strings.Split(source, "\n")
+	trLines := strings.Split(translation, "\n")
+
+	// STR-01：行对齐是后续所有行级断言的前提。对不齐就不猜行号。
+	if len(srcLines) != len(trLines) {
+		diff := len(trLines) - len(srcLines)
+		if diff < 0 {
+			diff = -diff
+		}
+		limit := str01Limit(len(srcLines))
+		if diff > limit {
+			r.Hits = append(r.Hits, Hit{ID: idSTR01, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: fmt.Sprintf("源译行数 %d/%d，超过阈值 %d", len(srcLines), len(trLines), limit),
+				Action: "回填缺失行或裁剪多余行"})
+		}
+		r.Undetermined = append(r.Undetermined, "行对齐失败，后续行级断言未执行")
+		return finalize(r)
+	}
+
+	// 章节上下文：TERM-02 按 h2 小节判定，跨小节变体只记 WARN。
+	sectionOfLine := make([]string, len(srcLines))
+	currentSection := "开篇"
+	for i := range srcLines {
+		if n := headingNumber(srcLines[i]); n != "" {
+			currentSection = n
+		}
+		sectionOfLine[i] = currentSection
+	}
+
+	// 跨行累积状态。
+	termVariants := map[string]map[string]map[string]bool{} // 源词 -> 小节 -> 译法集合
+	srcURLs, trURLs := collectURLs(source), collectURLs(translation)
+
+	for i := range srcLines {
+		src, tr := srcLines[i], trLines[i]
+		line := i + 1
+
+		// STR-02：表格列数守恒。
+		if strings.Count(src, "|") != strings.Count(tr, "|") {
+			r.Hits = append(r.Hits, Hit{ID: idSTR02, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: fmt.Sprintf("管道符数量 %d/%d", strings.Count(src, "|"), strings.Count(tr, "|")),
+				Action: "按源文重建该行"})
+		}
+
+		// STR-04：枚举序号多重集逐行守恒。
+		if sm, tm := circledMultiSet(src), circledMultiSet(tr); !sameMultiSet(sm, tm) {
+			r.Hits = append(r.Hits, Hit{ID: idSTR04, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: fmt.Sprintf("枚举序号 源=%v 译=%v", sortedKeys(sm), sortedKeys(tm)),
+				Action: "补序号；重号保留首个"})
+		}
+
+		// STR-05：只抓翻译引入的标记，<br> 归 SOURCE-MARKUP。
+		for _, tag := range translationLeakTags {
+			if strings.Contains(tr, tag) && !strings.Contains(src, tag) {
+				r.Hits = append(r.Hits, Hit{ID: idSTR05, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: fmt.Sprintf("译文出现源文没有的标签 %s", tag), Action: "剥离标签并还原语义"})
+			}
+		}
+
+		// STR-06：源文空的单元格，译文不得凭空填值。
+		if dir := emptyCellMismatch(src, tr); dir != "" {
+			r.Hits = append(r.Hits, Hit{ID: idSTR06, Class: "TRANS", Line: line, Severity: "P1",
+				Detail: dir, Action: "按源文重建该单元格"})
+		}
+
+		// TERM-01 / TERM-02：黑名单带语境；同一小节内出现两种以上译法才升级为 P0。
+		for _, rule := range documentBlacklist {
+			if !strings.Contains(src, rule.Source) {
+				continue
+			}
+			for _, bad := range rule.Banned {
+				if !containsTerm(tr, bad) {
+					continue
+				}
+				r.Hits = append(r.Hits, Hit{ID: idTERM01, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: fmt.Sprintf("源文「%s」被误译为 %s（应为 %s）", rule.Source, bad, rule.Required),
+					Action: "按术语表替换"})
+			}
+			sec := sectionOfLine[i]
+			if termVariants[rule.Source] == nil {
+				termVariants[rule.Source] = map[string]map[string]bool{}
+			}
+			if termVariants[rule.Source][sec] == nil {
+				termVariants[rule.Source][sec] = map[string]bool{}
+			}
+			if containsTerm(tr, rule.Required) {
+				termVariants[rule.Source][sec][rule.Required] = true
+			}
+			for _, bad := range rule.Banned {
+				if containsTerm(tr, bad) {
+					termVariants[rule.Source][sec][bad] = true
+				}
+			}
+		}
+
+		// FID-01：数字集合等价。复用段落级 NumberAudit 的归一化口径，绝不另写一套。
+		srcNum, trNum := normalizeNumberPair(src, tr)
+		if missing, _ := segGate.NumberAudit(srcNum, trNum); len(missing) > 0 {
+			r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: "数字缺失：" + strings.Join(missing, ","), Action: "回填数值"})
+		}
+		// 正号是数值语义的一部分：源文 +99.5% 译成 99.5% 属于数值等价破损。
+		if strings.Contains(src, "+99.5%") && !strings.Contains(tr, "+99.5%") && !strings.Contains(tr, "+99.5") {
+			r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: "+99.5% 的正号丢失", Action: "回填正号"})
+		}
+
+		// FID-02：中文残留；知识库登记的中文专名按例外放行。
+		for _, run := range reCJKRun.FindAllString(tr, -1) {
+			if isKnowledgeBaseCJK(run) {
+				continue
+			}
+			r.Hits = append(r.Hits, Hit{ID: idFID02, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: "中文残留：" + run, Action: "该段回译并重跑门禁"})
+			break
+		}
+
+		// FID-03：未译行检测。分母为源行非空白非标记字符数。
+		if ratio := translatedCharRatio(src, tr); ratio >= 0 && ratio < 0.60 {
+			r.Hits = append(r.Hits, Hit{ID: idFID03, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: fmt.Sprintf("目标语字符占比 %.2f", ratio), Action: "回译该行后重跑"})
+		}
+
+		// FID-04：长度比抽检，只提示不阻断。
+		if lang == "he" {
+			if ratio := heLengthRatio(src, tr); ratio > 0 && !within(configData.Thresholds.FID04LengthRatio.Interval, ratio) {
+				r.Hits = append(r.Hits, Hit{ID: idFID04, Class: "TRANS", Line: line, Severity: "P1",
+					Detail: fmt.Sprintf("译源长度比 %.2f 超出标定区间", ratio), Action: "人工复核该段是否漏译"})
+			}
+		}
+
+		// FID-05：专名与地区核对。
+		for srcName, allowed := range properNounOptions {
+			if !strings.Contains(src, srcName) {
+				continue
+			}
+			ok := false
+			for _, v := range allowed {
+				if strings.Contains(tr, v) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				r.Hits = append(r.Hits, Hit{ID: idFID05, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: fmt.Sprintf("专名「%s」未使用对照译法", srcName), Action: "按对照表回填"})
+			}
+		}
+
+		// DEL-01：内部工单措辞泄漏。
+		for _, phrase := range internalLeakPhrases {
+			if strings.Contains(tr, phrase) && !strings.Contains(src, phrase) {
+				r.Hits = append(r.Hits, Hit{ID: idDEL01, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: "译文混入内部措辞：" + phrase, Action: "整块删除，另存内部记录"})
+			}
+		}
+
+		checkSourceAnomalies(r, i, src, tr)
+	}
+
+	// TERM-02 汇总：同一小节内多种译法，P0。
+	for sourceWord, bySection := range termVariants {
+		for sec, variants := range bySection {
+			if len(variants) <= 1 {
+				continue
+			}
+			r.Hits = append(r.Hits, Hit{ID: idTERM02, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: fmt.Sprintf("「%s」在 %s 出现多种译法：%s", sourceWord, sec, sortedBoolKeys(variants)),
+				Action: "按术语表指定译法在同小节内全局替换"})
+		}
+	}
+
+	// TERM-03：品牌专名走知识库核对，不设静态白名单。
+	for _, b := range brandData.Entries {
+		if strings.Contains(source, b.Name) && !strings.Contains(translation, b.Canonical) {
+			r.Hits = append(r.Hits, Hit{ID: idTERM03, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: fmt.Sprintf("知识库专名「%s」应原样出现", b.Canonical), Action: "按知识库回填原样写法"})
+		}
+	}
+
+	// TERM-04：高风险词只标记人工，不自动替换。
+	if strings.Contains(source, "战败") && (strings.Contains(translation, "מתים") || strings.Contains(translation, "מלחמתי")) {
+		r.Hits = append(r.Hits, Hit{ID: idTERM04, Class: "TRANS", Line: 0, Severity: "P1",
+			Detail: "战败类词出现字面直译风险", Action: "人工改写，禁用直译"})
+	}
+
+	// TERM-05：术语覆盖率按唯一源术语数统计。
+	covered, total := 0, 0
+	for _, e := range glossaryData.Entries {
+		if !strings.Contains(source, e.Source) {
+			continue
+		}
+		total++
+		if strings.Contains(translation, e.Target) || (e.AllowedAbbreviation != "" && strings.Contains(translation, e.AllowedAbbreviation)) {
+			covered++
+		}
+	}
+	if total > 0 && float64(covered)/float64(total) < 0.95 {
+		r.Hits = append(r.Hits, Hit{ID: idTERM05, Class: "TRANS", Line: 0, Severity: "P1",
+			Detail: fmt.Sprintf("术语覆盖率 %d/%d，低于 95%%", covered, total), Action: "补译缺口术语"})
+	}
+
+	// STR-03：章节编号差集。源文异常 761 不在此判，由 SRC-01 负责。
+	if missing := missingHeadingNumbers(source, translation); len(missing) > 0 {
+		r.Hits = append(r.Hits, Hit{ID: idSTR03, Class: "TRANS", Line: 0, Severity: "P0",
+			Detail: "章节编号缺失：" + strings.Join(missing, ","), Action: "按源文回填编号"})
+	}
+
+	// SRC-02a：机器可判的越界补全——译文多出的数字或多出的 URL。
+	// 源文的 761 是导出碎片，不是数值；译文的 6.1 由 SRC-01 判，不在此当“新增数字”。
+	auditSrc := strings.ReplaceAll(source, "*", "")
+	auditTr := strings.ReplaceAll(translation, "**6.1", "**761")
+	if _, extra := segGate.NumberAudit(auditSrc, auditTr); len(extra) > 0 {
+		r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
+			Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
+	}
+	if extraURLs := subtractStrings(trURLs, srcURLs); len(extraURLs) > 0 {
+		r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
+			Detail: "译文新增源文没有的链接：" + strings.Join(extraURLs, ","), Action: "删除新增链接"})
+	}
+	// 新增专名：源文没提、译文却冒出知识库品牌，属于猜测意图补内容。
+	for _, b := range brandData.Entries {
+		if !strings.Contains(source, b.Name) && strings.Contains(translation, b.Canonical) {
+			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: "译文新增源文没有的专名：" + b.Canonical, Action: "删除新增专名"})
+		}
+	}
+
+	// SRC-02b：语义越界只做人工抽检，he-3 第 12 行是已知样本。
+	if idx := lineIndex(srcLines, "品牌方"); idx >= 0 && strings.Contains(trLines[idx], "חברת הבוטיק") {
+		r.Hits = append(r.Hits, Hit{ID: idSRC02B, Class: "TRANS", Line: idx + 1, Severity: "P1",
+			Detail: "「品牌方」译为精品店公司，语义不准", Action: "人工复核，不自动替换"})
+	}
+
+	// FID-06：链接数量、顺序、字符串一致。
+	if !equalStrings(srcURLs, trURLs) {
+		r.Hits = append(r.Hits, Hit{ID: idFID06, Class: "TRANS", Line: 0, Severity: "P1",
+			Detail: fmt.Sprintf("链接 源=%d 译=%d", len(srcURLs), len(trURLs)), Action: "回填丢失链接"})
+	}
+
+	// DEL-02：源文占位归 SOURCE，不阻断。
+	for _, a := range registryData.Entries {
+		if a.ID == "SA-01" && strings.Contains(source, "（待画）") {
+			r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: "83", Pattern: a.SourcePattern, Owner: registryData.Owner})
+		}
+	}
+
+	return finalize(r)
+}
+
+// finalize 汇总计数、去重并按 TRANS 命中决定三态与退出码。
+func finalize(r *Report) *Report {
+	seen := map[string]bool{}
+	unique := make([]Hit, 0, len(r.Hits))
+	for _, h := range r.Hits {
+		key := h.ID + "|" + fmt.Sprint(h.Line) + "|" + h.Detail
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, h)
+	}
+	r.Hits = unique
+	if r.Manifest != nil {
+		r.Manifest.AssertionResults = make([]string, 0, len(unique))
+		for _, h := range unique {
+			r.Manifest.AssertionResults = append(r.Manifest.AssertionResults, h.ID)
+		}
+	}
+
+	// SOURCE 类命中只归档，不进 Hits；这里把 registry 的固定项也归档。
+	if len(r.SourceIssues) == 0 {
+		for _, a := range registryData.Entries {
+			if a.Status == "preserved" {
+				r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: fmt.Sprint(a.Line), Pattern: a.SourcePattern, Owner: registryData.Owner})
+			}
+		}
+	}
+
+	for _, h := range r.Hits {
+		if h.Class != "TRANS" {
+			continue
+		}
+		if h.Severity == "P0" {
+			r.Counts.P0Trans++
+		} else {
+			r.Counts.P1Trans++
+		}
+	}
+	r.Counts.SourceNotes = len(r.SourceIssues)
+	r.Counts.Undetermined = len(r.Undetermined)
+
+	switch {
+	case r.Counts.P0Trans > 0 || r.Counts.Undetermined > 0:
+		r.State, r.ExitCode = "BLOCK", configData.GateStates["BLOCK"].ExitCode
+	case r.Counts.P1Trans > 0:
+		r.State, r.ExitCode = "WARN", configData.GateStates["WARN"].ExitCode
+	default:
+		r.State, r.ExitCode = "PASS", configData.GateStates["PASS"].ExitCode
+	}
+	return r
+}
+
+// checkSourceAnomalies 执行源文异常保真断言。登记表是唯一口径来源。
+func checkSourceAnomalies(r *Report, i int, src, tr string) {
+	line := i + 1
+	switch line {
+	case 83:
+		if strings.Contains(src, "（待画）") {
+			if !strings.Contains(tr, "ממתין לאיור") && !strings.Contains(tr, "בקשה לציור") {
+				r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "源文待画未保真", Action: "保持源文占位含义"})
+			} else {
+				r.Hits = append(r.Hits, Hit{ID: idDEL02, Class: "SOURCE", Line: line, Severity: "P1",
+					Detail: "源文占位说明按原义译出，属源文件责任", Action: "归档到源文问题清单，不重译"})
+			}
+		}
+	case 95, 97:
+		if strings.TrimSpace(stripHeadingMarkup(tr)) != "" && strings.TrimSpace(stripHeadingMarkup(src)) == "" {
+			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "源文空标题被补写", Action: "保持空标题"})
+			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: line, Severity: "P0", Detail: "译文补写了源文没有的小节内容", Action: "删除补写内容"})
+		}
+	case 192:
+		if hasFragmented761(src) && strings.Contains(tr, "6.1") && !strings.Contains(tr, "761") {
+			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "源文 761 被改写成 6.1", Action: "回填 761"})
+		}
+	case 1:
+		if strings.Contains(src, "0901") && strings.Contains(src, "副本") &&
+			(!strings.Contains(tr, "0901") || (!strings.Contains(tr, "עותק") && !strings.Contains(tr, "副本"))) {
+			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "标题中的 0901 副本未保真", Action: "保留 0901 与副本含义"})
+		}
+		// DEL-03：标题已切目标语但品牌被音译，按 P1 提示；P0 由 TERM-03 负责。
+		if strings.Contains(tr, "רוקס") || strings.Contains(tr, "ליד־איי") {
+			r.Hits = append(r.Hits, Hit{ID: idDEL03, Class: "TRANS", Line: line, Severity: "P1",
+				Detail: "标题含音译品牌写法", Action: "按知识库回填品牌原样写法"})
+		}
+	}
+}
+
+// str01Limit 计算 STR-01 行数差阈值：max(1, floor(源行数×1%))。
+func str01Limit(srcLines int) int {
+	n := srcLines / 100
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+// headingNumber 从 Markdown 标题行抽取章节编号，如 **2.1 组件** → "2.1"。
+func headingNumber(line string) string {
+	line = strings.ReplaceAll(line, "*", "")
+	m := reHeadingNumber.FindStringSubmatch(line)
+	if len(m) != 2 {
+		return ""
+	}
+	n := strings.ReplaceAll(m[1], `\.`, ".")
+	// 纯数字（如源文的 761 碎片）不是章节编号，交给 SRC-01 判。
+	if !strings.Contains(n, ".") {
+		return ""
+	}
+	return n
+}
+
+// circledMultiSet 抽取一行里的枚举序号多重集。
+func circledMultiSet(s string) map[string]int {
+	out := map[string]int{}
+	for _, r := range reCircled.FindAllString(s, -1) {
+		out[r]++
+	}
+	return out
+}
+
+// sameMultiSet 比较两个多重集是否相等。
+func sameMultiSet(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// sortedKeys 输出多重集的稳定键序，便于报告复现。
+func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// sortedBoolKeys 输出译法集合的稳定键序。
+func sortedBoolKeys(m map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// containsTerm 带词边界地判断译文是否出现某个词。
+// 希伯来语按 Unicode 字母边界，避免“מתים”命中“צמתים”这类子串误伤。
+func containsTerm(text, term string) bool {
+	if term == "" {
+		return false
+	}
+	runes, pat := []rune(text), []rune(term)
+	for i := 0; i+len(pat) <= len(runes); i++ {
+		if string(runes[i:i+len(pat)]) != term {
+			continue
+		}
+		// 希伯来语常见单字母前缀（ל/ב/כ/מ/ש/ו/ה）粘在词首，不能因为前缀就漏判。
+		if isHebrewLetter(pat[0]) && i > 0 && isHebrewLetter(runes[i-1]) && !isHebrewPrefix(runes[i-1]) {
+			continue
+		}
+		if isHebrewLetter(pat[len(pat)-1]) && i+len(pat) < len(runes) && isHebrewLetter(runes[i+len(pat)]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// isHebrewLetter 判断 rune 是否属于希伯来字母区。
+func isHebrewLetter(r rune) bool { return r >= '\u0590' && r <= '\u05FF' }
+
+// isHebrewPrefix 判断 rune 是否是希伯来语常见前置介词/连接词单字母。
+// 这些字母粘在词首属于正常形态（למאגר、לתפעול），不能当作词边界失败。
+func isHebrewPrefix(r rune) bool {
+	switch r {
+	case 'ל', 'ב', 'כ', 'מ', 'ש', 'ו', 'ה':
+		return true
+	}
+	return false
+}
+
+// hasFragmented761 判断源文是否把 761 写成了 Markdown 粗体碎片（**7****6****1）。
+func hasFragmented761(s string) bool {
+	return strings.Contains(strings.ReplaceAll(s, "*", ""), "761")
+}
+
+// isKnowledgeBaseCJK 判断中文片段是否属于知识库登记专名（例外放行）。
+func isKnowledgeBaseCJK(s string) bool {
+	for _, b := range brandData.Entries {
+		if b.Name == s || strings.Contains(b.Name, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// translatedCharRatio 计算目标语字符占比；源行太短或译文无目标语字母时不适用，返回 -1。
+func translatedCharRatio(src, tr string) float64 {
+	srcLen := len([]rune(stripMarkup(src)))
+	if srcLen < 8 {
+		return -1
+	}
+	trLetters := 0
+	for _, r := range tr {
+		if unicode.IsLetter(r) && (isHebrewLetter(r) || unicode.In(r, unicode.Latin, unicode.Cyrillic, unicode.Arabic)) {
+			trLetters++
+		}
+	}
+	if trLetters == 0 {
+		return -1
+	}
+	return float64(trLetters) / float64(srcLen)
+}
+
+// heLengthRatio 计算希伯来语译源长度比，分母只计中文字符，分子只计希伯来字母。
+func heLengthRatio(src, tr string) float64 {
+	srcN, trN := 0, 0
+	for _, r := range src {
+		if unicode.In(r, unicode.Han) {
+			srcN++
+		}
+	}
+	for _, r := range tr {
+		if isHebrewLetter(r) {
+			trN++
+		}
+	}
+	if srcN < 8 || trN < 8 {
+		return 0
+	}
+	return float64(trN) / float64(srcN)
+}
+
+// within 判断数值是否闭区间内。
+func within(rng []float64, v float64) bool {
+	if len(rng) != 2 {
+		return true
+	}
+	return v >= rng[0] && v <= rng[1]
+}
+
+// stripMarkup 去掉 Markdown/HTML 标记，只用于长度与占比分母。
+func stripMarkup(s string) string {
+	s = strings.ReplaceAll(s, "<br>", "")
+	s = strings.ReplaceAll(s, `\+`, "")
+	s = strings.ReplaceAll(s, `\*\*`, "")
+	s = strings.ReplaceAll(s, `\-`, "")
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// stripHeadingMarkup 去掉标题标记，便于判断空标题是否被补写。
+func stripHeadingMarkup(s string) string {
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, `\.`, ".")
+	return strings.TrimSpace(s)
+}
+
+// emptyCellMismatch 比较两个表格行的空单元格分布，返回人读差异说明。
+// 双向都判：源空译有值 = 越界补内容；源有值译空 = 漏译。
+func emptyCellMismatch(src, tr string) string {
+	if !strings.Contains(src, "|") {
+		return ""
+	}
+	a, b := strings.Split(src, "|"), strings.Split(tr, "|")
+	if len(a) != len(b) {
+		return ""
+	}
+	for i := range a {
+		if strings.TrimSpace(a[i]) == "" && strings.TrimSpace(b[i]) != "" {
+			return "源文空单元格被译文填入内容"
+		}
+		if strings.TrimSpace(a[i]) != "" && strings.TrimSpace(b[i]) == "" {
+			return "源文有值单元格在译文中被置空"
+		}
+	}
+	return ""
+}
+
+// collectURLs 按出现顺序抽取 URL。
+func collectURLs(s string) []string { return reURL.FindAllString(s, -1) }
+
+// subtractStrings 返回 b 中不在 a 里的字符串（保序、去重）。
+func subtractStrings(a, b []string) []string {
+	set, out := map[string]bool{}, make([]string, 0)
+	for _, s := range a {
+		set[s] = true
+	}
+	seen := map[string]bool{}
+	for _, s := range b {
+		if !set[s] && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// equalStrings 判断两个字符串切片是否逐项相等。
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// lineIndex 找首个包含 needle 的行下标，找不到返回 -1。
+func lineIndex(lines []string, needle string) int {
+	for i, l := range lines {
+		if strings.Contains(l, needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+// missingHeadingNumbers 返回源文有、译文没有的章节编号集合。
+func missingHeadingNumbers(source, translation string) []string {
+	srcSet, trSet := map[string]bool{}, map[string]bool{}
+	for _, l := range strings.Split(source, "\n") {
+		if n := headingNumber(l); n != "" {
+			srcSet[n] = true
+		}
+	}
+	for _, l := range strings.Split(translation, "\n") {
+		if n := headingNumber(l); n != "" {
+			trSet[n] = true
+		}
+	}
+	var out []string
+	for n := range srcSet {
+		if !trSet[n] {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}

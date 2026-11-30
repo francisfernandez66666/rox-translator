@@ -1,0 +1,25 @@
+{
+  "version": "he3-baseline-v1",
+  "source_of_truth": "known_brand_knowledge_base",
+  "whitelist_required": false,
+  "note": "品牌与产品/平台专名由知识库给出规范写法；TERM-03 改为知识库核对，不再维护静态白名单。he-3 已原样保留 ROX LEAD-AI。",
+  "entries": [
+    {"name": "ROX LEAD-AI", "canonical": "ROX LEAD-AI", "source_line": 1, "he3_observed": "ROX LEAD-AI"},
+    {"name": "ROX", "canonical": "ROX", "source_line": 12},
+    {"name": "MOSAIC", "canonical": "MOSAIC", "source_line": 120},
+    {"name": "Google", "canonical": "Google", "source_line": 112},
+    {"name": "Bing", "canonical": "Bing", "source_line": 112},
+    {"name": "Yandex", "canonical": "Yandex", "source_line": 112},
+    {"name": "Facebook", "canonical": "Facebook", "source_line": 105},
+    {"name": "Instagram", "canonical": "Instagram", "source_line": 106},
+    {"name": "TikTok", "canonical": "TikTok", "source_line": 107},
+    {"name": "YouTube", "canonical": "YouTube", "source_line": 108},
+    {"name": "LinkedIn", "canonical": "LinkedIn", "source_line": 109},
+    {"name": "WhatsApp", "canonical": "WhatsApp", "source_line": 110},
+    {"name": "Salesforce Einstein", "canonical": "Salesforce Einstein", "source_line": 181},
+    {"name": "HubSpot AI", "canonical": "HubSpot AI", "source_line": 181},
+    {"name": "Coze", "canonical": "Coze", "source_line": 184},
+    {"name": "Dify", "canonical": "Dify", "source_line": 184},
+    {"name": "奇瑞", "canonical": "צ'רי", "source_line": 183, "note": "中文车企名按知识库译法保留音译，不判为中文残留"}
+  ]
+}

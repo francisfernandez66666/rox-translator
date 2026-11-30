@@ -22,6 +22,9 @@ cd "$REPO_ROOT/backend-go" || exit 1
 
 PASS=0
 FAILN=0
+# 本脚本的临时判读日志用 mktemp 生成并在退出时清理，避免 /tmp 残留测试数据。
+TV_COMPARE_LOG="$(mktemp "${TMPDIR:-/tmp}/tv_compare_selftest.XXXXXX")"
+trap 'rm -f "$TV_COMPARE_LOG"' EXIT
 run() {
   local label="$1"; shift
   echo "--- $label ---"
@@ -89,15 +92,30 @@ run "11-22:多Key均衡调用" ./internal/engine/ -run 'TestPickPrimaryRotatesKe
 run "11-23:交付数字守恒" ./internal/engine/ -run 'TestVerifyDeliveredNumbers'
 run "11-23:相邻加粗骨架" ./internal/fileproc/ -run 'TestRestoreAdjacentBoldSkeleton'
 
+# ★ 2026-11-30 今日开发内容：文档级 23 条断言、三态门禁、译前术语注入与译后修复字典。
+run "11-30:文档级23条断言"   ./internal/translationqa/ -run 'TestHe3BaselineDefects|TestHe6AdversarialCases|TestConfigAndRegressionsLoaded'
+run "11-30:术语注入与修复"   ./internal/translationqa/ -run 'TestRepairOnlyAutoRules|TestTermsForAndPromptConstraints'
+run "11-30:引擎文档门禁接线" ./internal/engine/ -run 'TestApplySegmentGates'
+
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后
 #   必须同时保证 65–120 מיליון / 300 מיליון+ 这类真量级错仍判红（反向对照在自锁里）。
-if python3 "$REPO_ROOT/output/tv_acceptance_20261121/tv_compare_selftest.py" >/tmp/tv_compare_selftest.log 2>&1; then
+if python3 "$REPO_ROOT/output/tv_acceptance_20261121/tv_compare_selftest.py" >"$TV_COMPARE_LOG" 2>&1; then
   PASS=$((PASS+1))
   printf '%s\n' "OK:11-22:判读脚本量级词假红锁"
 else
   echo "FAIL:11-22:判读脚本量级词假红锁"
-  tail -12 /tmp/tv_compare_selftest.log
+  tail -12 "$TV_COMPARE_LOG"
+  FAILN=$((FAILN+1))
+fi
+
+# 前端文档级门禁提示块（2026-11-30 新增）
+if (cd "$REPO_ROOT/frontend-react" && npx vitest run src/components/DocGateNoticeBlock.dom.test.tsx >"$TV_COMPARE_LOG" 2>&1); then
+  PASS=$((PASS+1))
+  printf '%s\n' "OK:11-30:文档门禁前端提示块"
+else
+  echo "FAIL:11-30:文档门禁前端提示块"
+  tail -12 "$TV_COMPARE_LOG"
   FAILN=$((FAILN+1))
 fi
 

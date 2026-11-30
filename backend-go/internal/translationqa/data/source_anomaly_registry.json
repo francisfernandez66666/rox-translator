@@ -1,0 +1,18 @@
+{
+  "version": "he3-baseline-v1",
+  "policy": "源文件是啥样就翻译成啥样；源文问题不修，不计入翻译质量。",
+  "owner": "source_and_export_pipeline",
+  "gate_class": "SOURCE",
+  "gate_action": "WARN-SOURCE_ONLY_NO_BLOCK",
+  "entries": [
+    {"id": "SA-01", "line": 83, "source_pattern": "（待画）", "expected_target": "译出待画含义", "he3_observed": "ממתין לאיור", "status": "preserved"},
+    {"id": "SA-02", "line": 95, "source_pattern": "空标题 3.5", "expected_target": "保持空标题", "status": "preserved"},
+    {"id": "SA-03", "line": 97, "source_pattern": "空标题 3.6", "expected_target": "保持空标题", "status": "preserved"},
+    {"id": "SA-04", "line": 192, "source_pattern": "761 编号碎片", "expected_target": "保留 761，不改成 6.1", "he3_observed": "6.1", "status": "VIOLATION", "assertion": "SRC-01", "severity": "P0"},
+    {"id": "SA-05", "line": 1, "source_pattern": "标题含 0901 副本", "expected_target": "译出 0901 与副本含义", "he3_observed": "(עותק 0901)", "status": "preserved"},
+    {"id": "SA-06", "line": "global", "source_pattern": "\\+ \\*\\* \\-", "expected_target": "保留源文导出转义形态，翻译侧不删", "status": "preserved"},
+    {"id": "SA-07", "line": "global", "source_pattern": "<br>", "expected_target": "按源文保留换行标记", "class_detail": "SOURCE-MARKUP", "status": "preserved"},
+    {"id": "SA-08", "line": 181, "source_pattern": "300 万+ 无千分位", "expected_target": "量级一致即可，不要求补千分位", "he3_observed": "3 מיליון+ יואן", "status": "preserved"},
+    {"id": "SA-09", "line": "chapter-6", "source_pattern": "第 6 章止于 6.1", "expected_target": "不补 6.2 等内容", "status": "preserved"}
+  ]
+}

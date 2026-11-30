@@ -1,0 +1,17 @@
+{
+  "version": "he3-baseline-v1",
+  "note": "比较前归一；归一只用于判定，不改写交付文本。",
+  "rules": [
+    {"id": "NUM-WAN", "kind": "number", "source_pattern": "X万", "canonical": "X*10000", "preserve_magnitude": true},
+    {"id": "NUM-MILLION", "kind": "number", "source_pattern": "X百万", "canonical": "X*1000000", "preserve_magnitude": true},
+    {"id": "NUM-SEP", "kind": "number", "source_pattern": "千分位逗号", "canonical": "remove_comma"},
+    {"id": "NUM-PCT", "kind": "number", "source_pattern": "80%+", "equivalent": "80+%"},
+    {"id": "NUM-HOURS", "kind": "number", "source_pattern": "7×24h", "equivalent": "24/7"},
+    {"id": "NUM-MONTH", "kind": "number", "source_pattern": "6月", "equivalent": "חודש 6"},
+    {"id": "RTL-LOGICAL", "kind": "order", "rule": "compare_logical_character_order_not_visual"},
+    {"id": "HEB-MORPH", "kind": "term", "rule": "normalize_inflection_before_term_match"},
+    {"id": "EXPORT-MARKUP", "kind": "markup", "source_patterns": ["\\+", "\\*\\*", "\\-", "<br>"], "class": "SOURCE-MARKUP", "rule": "strip_for_compare_record_source"},
+    {"id": "TRANS-LEAK", "kind": "markup", "source_patterns": ["<sN>", "</sN>"], "class": "TRANS-LEAK", "rule": "flag_p0_when_absent_in_source"},
+    {"id": "CJK-EXCEPT", "kind": "residue", "exceptions": ["奇瑞"], "rule": "source proper noun in exceptions is not Chinese residue"}
+  ]
+}

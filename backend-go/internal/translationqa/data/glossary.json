@@ -1,0 +1,26 @@
+{
+  "version": "he3-baseline-v1",
+  "authority": "translation_system",
+  "final": true,
+  "note": "唯一译法由翻译系统最终定稿；产品不参与逐词拍板。he-3 为基线，he-6 为反例集。品牌与专名走 brand_knowledge.json，不设白名单。",
+  "entries": [
+    {"source": "线索", "target": "לידים", "allow_inflection": true, "scope": "section"},
+    {"source": "成交", "target": "סגירת עסקה", "allow_inflection": false, "scope": "global"},
+    {"source": "到店", "target": "הגעה לחנות", "allow_inflection": true, "scope": "global"},
+    {"source": "评分模型", "target": "מודל ניקוד", "allow_inflection": false, "scope": "global"},
+    {"source": "分层分组引擎", "target": "מנוע פילוח וקיבוץ", "allow_inflection": false, "scope": "global"},
+    {"source": "归因", "target": "ייחוס", "allow_inflection": false, "scope": "global"},
+    {"source": "知识库", "target": "מאגר ידע", "allow_inflection": false, "scope": "global"},
+    {"source": "接口", "target": "ממשקים", "allow_inflection": true, "scope": "global"},
+    {"source": "科目", "target": "סעיף", "allow_inflection": false, "scope": "global"},
+    {"source": "战败", "target": "עסקה אבודה", "allow_inflection": false, "scope": "global"},
+    {"source": "沉睡", "target": "ליד רדום", "allow_inflection": true, "scope": "global"},
+    {"source": "AI", "target": "AI", "allow_inflection": false, "scope": "global"},
+    {"source": "POC", "target": "פיילוט (POC)", "allow_inflection": false, "scope": "global"},
+    {"source": "阿联酋", "target": "איחוד האמירויות", "allow_inflection": false, "scope": "global", "allowed_abbreviation": "איחו״ל"},
+    {"source": "欧美", "target": "אירופה וארה״ב", "allow_inflection": false, "scope": "global"},
+    {"source": "第三方", "target": "ממקורות צד שלישי", "allow_inflection": false, "scope": "global"},
+    {"source": "越投越准", "target": "ככל שמשקיעים יותר, כך הדיוק עולה", "allow_inflection": false, "scope": "global"},
+    {"source": "孵化池", "target": "בריכת אינקובציה", "allow_inflection": false, "scope": "global"}
+  ]
+}

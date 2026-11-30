@@ -1,0 +1,16 @@
+{
+  "version": "he3-baseline-v1",
+  "authority": "translation_system",
+  "note": "译后自动修复字典。只做唯一正确解替换；人工级条目只标记不替换；不得新增源文没有的信息。",
+  "rules": [
+    {"source": "线索", "wrong": ["רמזים", "קווי ידיעה"], "right": "לידים", "mode": "auto", "guard": "he-3 已正确；קווים 可能是合法线路词，交人工确认，不自动替换"},
+    {"source": "评分模型", "wrong": ["מודל דיפלוי זיכרון", "דיפלוי זיכרון", "מודל דירוג זיכרון"], "right": "מודל ניקוד", "mode": "auto", "guard": "仅在术语行上下文替换"},
+    {"source": "分层分组引擎", "wrong": ["מחלקות מפורגנות", "מחלקות מגובשות"], "right": "מנוע פילוח וקיבוץ", "mode": "auto", "guard": "避免重复词首 מנוע"},
+    {"source": "归因", "wrong": ["תפרידה", "להצבעה", "תפעול"], "right": "ייחוס", "mode": "auto", "guard": "仅在源文含归因的段替换"},
+    {"source": "孵化池", "wrong": ["מאגר הדגירה", "בריכת הפרית"], "right": "בריכת אינקובציה", "mode": "auto", "guard": "无"},
+    {"source": "第三方", "wrong": ["משלושה צדדים"], "right": "ממקורות צד שלישי", "mode": "auto", "guard": "无"},
+    {"source": "POC", "wrong": ["פיור-טוסט", "פיור-פרוק"], "right": "פיילוט (POC)", "mode": "auto", "guard": "无"},
+    {"source": "科目", "wrong": ["תחומים", "מדעים"], "right": "סעיף", "mode": "context", "guard": "仅表头语境，人工确认"},
+    {"source": "ROX LEAD-AI", "wrong": ["רוקס ליד־איי"], "right": "ROX LEAD-AI", "mode": "auto", "guard": "由知识库核对，不进静态白名单"}
+  ]
+}

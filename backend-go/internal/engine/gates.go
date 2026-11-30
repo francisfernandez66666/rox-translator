@@ -24,6 +24,7 @@ import (
 	"translator/internal/observability"
 	"translator/internal/store"
 	"translator/internal/tenant"
+	"translator/internal/translationqa"
 )
 
 // gateRecheckMax 闸门"检查 + 带反馈重译"的合并计数上限（方案 §6.4 Q2 / D2，2026-11-21 补齐）。
@@ -351,6 +352,13 @@ func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[str
 			if tr == SensitivePlaceholderText { // ★ S8：拦截占位段不进质量闸门
 				continue
 			}
+			// ★ 2026-11-30 译后修复钩子：只处理修复字典里“唯一正确解”的自动条目；
+			// 需语境判断的条目不在这里替换，交给后面的 WARN/人工抽检。
+			if fixed, n := translationqa.Repair(orig, tr, lc); n > 0 {
+				tr = fixed
+				m[orig] = fixed
+				warnings = append(warnings, fmt.Sprintf("%s 译后修复 %d 处（按修复字典）", langLabel(lc), n))
+			}
 			// ★ 2026-11-21：带语境重译——这一段若来自源文清单，就把它的表头/邻段挂进 ctx。
 			// 取不到索引（文本主路径、或源段与清单对不上）⇒ 原样 ctx，行为与改造前逐字一致。
 			segCtx := hfCtx
@@ -381,8 +389,41 @@ func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[str
 				warnings = append(warnings, fmt.Sprintf("%s %s", langLabel(lc), c.Detail))
 			}
 		}
+
+		// ★ 2026-11-30 文档级门禁改造：段落级闸门跑完后，再按源文行序跑一次整篇断言。
+		// 只对希伯来语首批数据生效（术语表与知识库都是 he 口径），其他语言维持既有行为。
+		// 行级断言依赖行号对齐，因此这里必须用 texts 的原始顺序，不能用 map 遍历顺序。
+		if lc == "he" {
+			orderedSrc := make([]string, 0, len(texts))
+			orderedTr := make([]string, 0, len(texts))
+			for _, s := range texts {
+				if _, ok := m[s]; ok {
+					orderedSrc = append(orderedSrc, s)
+					orderedTr = append(orderedTr, m[s])
+				}
+			}
+			docReport := translationqa.RunDocument(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc)
+			for _, h := range docReport.Hits {
+				prefix := "文档门禁警告"
+				if h.Severity == "P0" {
+					prefix = "文档门禁阻断"
+				}
+				warnings = append(warnings, fmt.Sprintf("%s %s %s@%d：%s", langLabel(lc), prefix, h.ID, h.Line, h.Detail))
+			}
+		}
 	}
 	return capWarnings(warnings)
+}
+
+// docGateBlockMessage 从警告列表里提取文档级门禁的阻断信息。
+// 文档级 BLOCK 必须阻止交付；只在警告里出现是“假绿”，这里把它升级成硬错误。
+func docGateBlockMessage(warnings []string) string {
+	for _, w := range warnings {
+		if strings.Contains(w, "文档门禁阻断") {
+			return w
+		}
+	}
+	return ""
 }
 
 // firstGateFail 取首个未通过约束项的描述，便于在警告/重翻反馈中提示。

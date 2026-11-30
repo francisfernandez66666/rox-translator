@@ -1,0 +1,39 @@
+{
+  "version": "he3-baseline-v1",
+  "baseline": "he-3",
+  "adversarial_set": "he-6",
+  "other_versions_supplied": false,
+  "assertion_count": 23,
+  "authority": {
+    "glossary_unique_translation": "translation_system_final",
+    "brand_proper_noun": "knowledge_base",
+    "source_issues": "source_and_export_pipeline"
+  },
+  "thresholds": {
+    "STR-01_line_diff": "max(1, floor(source_line_count * 0.01))",
+    "TERM-02_scope": "h2_section; cross_section_variant_is_WARN",
+    "TERM-05_coverage_denominator": "unique_source_terms",
+    "FID-03_ratio_denominator": "target_chars / source_nonblank_nonmarkup_chars",
+    "FID-04_length_ratio": {
+      "calibration": "he-3 n=96 min=2.000 p05=2.412 median=3.239 p95=4.442 max=5.476",
+      "interval": [2.0, 5.5],
+      "severity": "P1",
+      "note": "he-3 全部 96 行落在区间内；原 0.6–1.4 区间作废"
+    }
+  },
+  "gate_states": {
+    "PASS": {"exit_code": 0, "condition": "no TRANS P0 and no TRANS P1"},
+    "WARN": {"exit_code": 1, "condition": "TRANS P1 or manual review item"},
+    "BLOCK": {"exit_code": 2, "condition": "any TRANS P0 or any UNDETERMINED"}
+  },
+  "runtime": {
+    "source_class_effect": "archive_only_no_state_change",
+    "alignment_failure": "mark_line_dependent_assertions_UNDETERMINED_and_BLOCK",
+    "manual_item_owner": "translation_system_maintainer",
+    "manual_item_sla_hours": 24,
+    "manual_item_timeout": "return_to_previous_version_no_degraded_delivery",
+    "retry_limit_per_block": 2,
+    "retry_exceeded_action": "escalate_to_translation_system_maintainer_no_auto_pass",
+    "source_issues_policy": "allow_delivery_with_archive_no_block"
+  }
+}

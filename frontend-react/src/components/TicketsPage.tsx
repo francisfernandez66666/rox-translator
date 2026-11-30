@@ -36,6 +36,8 @@ import { ticketSourceLabel } from '@/lib/ticketSource'
 import { Icon } from '@/ui/langcross/src'
 // ★ 2026-09-22：进度气泡接入全站共享换词动效（唯一实现见 components/WordSwap.tsx）
 import WordSwap from './WordSwap'
+// ★ 2026-11-30：文档级 23 条断言的门禁结果单独成块，不与普通闸门计数混排。
+import DocGateNoticeBlock from './DocGateNoticeBlock'
 import { fmtDateTime } from '../lib/format'
 
 // ============ 本文件职责中文说明 ============
@@ -1201,6 +1203,8 @@ export default function TicketsPage() {
             <Icon n="alert" /> {tpl('tk.gateWarningCount', { n: gateWarnings.length })}
           </div>
         )}
+        {/* ★ 2026-11-30：文档级门禁的阻断/警告单独露出，避免被普通闸门计数淹没 */}
+        <DocGateNoticeBlock warnings={gateWarnings} />
         {/* ★ 2026-10-26 九-1：上游那一族的客户面诚实块（逐语种、三档各一句；读不到键＝整块不渲染） */}
         <UpstreamNoticeBlock q={detail?.quality} lang={lang} />
         {/* ★ 2026-11-03 合规闸批：命中禁词被跳过的那几处（处置说明取接口原文；读不到键＝整块不渲染） */}
