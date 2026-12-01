@@ -7,10 +7,13 @@
     {"id": "NUM-SEP", "kind": "number", "source_pattern": "千分位逗号", "canonical": "remove_comma"},
     {"id": "NUM-PCT", "kind": "number", "source_pattern": "80%+", "equivalent": "80+%"},
     {"id": "NUM-HOURS", "kind": "number", "source_pattern": "7×24h", "equivalent": "24/7"},
-    {"id": "NUM-MONTH", "kind": "number", "source_pattern": "6月", "equivalent": "חודש 6"},
+    {"id": "NUM-MONTH", "kind": "number", "source_pattern": "6月", "equivalent": "ביוני／חודש 6"},
+    {"id": "NUM-YEAR2", "kind": "number", "source_pattern": "26年", "equivalent": "2026"},
+    {"id": "NUM-PHRASE", "kind": "number", "pairs": [{"source": "1 周", "target": "שבוע／1 שבוע"}, {"source": "2h", "target": "שעתיים"}, {"source": "1/2", "target": "חצי"}, {"source": "1 个市场", "target": "שוק אחד"}, {"source": "2 个月", "target": "חודשיים／2 חודשים"}, {"source": "五级", "target": "5"}]},
     {"id": "RTL-LOGICAL", "kind": "order", "rule": "compare_logical_character_order_not_visual"},
     {"id": "HEB-MORPH", "kind": "term", "rule": "normalize_inflection_before_term_match"},
     {"id": "EXPORT-MARKUP", "kind": "markup", "source_patterns": ["\\+", "\\*\\*", "\\-", "<br>"], "class": "SOURCE-MARKUP", "rule": "strip_for_compare_record_source"},
+    {"id": "LABEL-P0", "kind": "label", "source_pattern": "P0", "rule": "strip_from_both_sides_not_a_number"},
     {"id": "TRANS-LEAK", "kind": "markup", "source_patterns": ["<sN>", "</sN>"], "class": "TRANS-LEAK", "rule": "flag_p0_when_absent_in_source"},
     {"id": "CJK-EXCEPT", "kind": "residue", "exceptions": ["奇瑞"], "rule": "source proper noun in exceptions is not Chinese residue"}
   ]

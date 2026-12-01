@@ -7,6 +7,8 @@ package translationqa
 import (
 	"strings"
 	"testing"
+
+	segGate "translator/internal/gate"
 )
 
 // TestRepairOnlyAutoRules 验证自动修复只处理唯一正确解。
@@ -25,6 +27,32 @@ func TestRepairOnlyAutoRules(t *testing.T) {
 	// 非 he 语言不动。
 	if out, n := Repair(src, tr, "en"); n != 0 || out != tr {
 		t.Errorf("非 he 应保持原样，实际 n=%d out=%s", n, out)
+	}
+}
+
+// TestMarkdownHeadingNumberEquivalence 验证 Markdown 转义标题号与目标语普通写法视为同一数字。
+func TestMarkdownHeadingNumberEquivalence(t *testing.T) {
+	for _, tc := range []struct{ src, tr string }{
+		{`**5\.1 三条路线总览**`, `**5.1 סקירה כללית**`},
+		{`**5****\.1 三条路线总览**`, `**5****.1 סקירה כללית**`},
+		{`**7****6****1 组织架构**`, `**761 ארגון**`},
+	} {
+		srcNorm, trNorm := normalizeNumberPair(tc.src, tc.tr)
+		missing, extra := segGate.NumberAudit(srcNorm, trNorm)
+		if len(missing) != 0 || len(extra) != 0 {
+			t.Fatalf("标题号应等价，src=%q tr=%q missing=%v extra=%v", tc.src, tc.tr, missing, extra)
+		}
+	}
+}
+
+// TestNumericRangeEquivalence 验证「150–250 万」与「1,500,000–2,500,000」不误报。
+func TestNumericRangeEquivalence(t *testing.T) {
+	src := `|150–250 万<br>|2 个月 POC 上线|`
+	tr := `|1,500,000–2,500,000<br>|2 חודשים POC ראשונה|`
+	srcNorm, trNorm := normalizeNumberPair(src, tr)
+	missing, extra := segGate.NumberAudit(srcNorm, trNorm)
+	if len(missing) != 0 || len(extra) != 0 {
+		t.Fatalf("数值区间应等价，srcNorm=%q trNorm=%q missing=%v extra=%v", srcNorm, trNorm, missing, extra)
 	}
 }
 

@@ -93,8 +93,7 @@ run "11-23:交付数字守恒" ./internal/engine/ -run 'TestVerifyDeliveredNumbe
 run "11-23:相邻加粗骨架" ./internal/fileproc/ -run 'TestRestoreAdjacentBoldSkeleton'
 
 # ★ 2026-11-30 今日开发内容：文档级 23 条断言、三态门禁、译前术语注入与译后修复字典。
-run "11-30:文档级23条断言"   ./internal/translationqa/ -run 'TestHe3BaselineDefects|TestHe6AdversarialCases|TestConfigAndRegressionsLoaded'
-run "11-30:术语注入与修复"   ./internal/translationqa/ -run 'TestRepairOnlyAutoRules|TestTermsForAndPromptConstraints'
+run "11-30:文档级门禁全部测试" ./internal/translationqa/
 run "11-30:引擎文档门禁接线" ./internal/engine/ -run 'TestApplySegmentGates'
 
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。

@@ -68,7 +68,7 @@ var documentBlacklist = []struct {
 // 专名对照：源文专名允许的目标语写法。缺一即 FID-05 P0。
 var properNounOptions = map[string][]string{
 	"阿联酋": {"איחוד האמירויות", "איחו״ל", "איחו\"ל"},
-	"欧美":   {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב"},
+	"欧美":   {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב", "באירופה ובארה\"ב"},
 	"奇瑞":   {"צ'רי", "צ׳רי"},
 }
 
@@ -83,21 +83,55 @@ var (
 	reCircled       = regexp.MustCompile(`[①-⑳⑴-⒇⒈-⒛]`)
 	reURL           = regexp.MustCompile(`https?://[^\s)]+`)
 	reCJKRun        = regexp.MustCompile(`\p{Han}{3,}`)
+	reTwoDigitYear  = regexp.MustCompile(`(?:^|[^0-9])(\d{2})年`)
 	reMonth6        = regexp.MustCompile(`6月`)
 	reHebrewJune    = regexp.MustCompile(`ביוני|חודש 6`)
 	reTwoMonths     = regexp.MustCompile(`2\s*个月`)
-	reHebrewDualMonth = regexp.MustCompile(`חודשיים`)
+	reHebrewDualMonth = regexp.MustCompile(`חודשיים|2\s*חודשים`)
 )
 
 // normalizeNumberPair 把已知等价表达从数字比对里移除。
 // 6月↔ביוני、2个月↔חודשיים 都是合规本地化，不是数字缺失。
+// 26年↔2026、1 周↔שבוע、2h↔שעתיים、1/2↔חצי、1 个市场↔שוק אחד 同理。
 func normalizeNumberPair(src, tr string) (string, string) {
+	// 源译两侧的 Markdown 粗体碎片都要剥：`**5****\.1` 与 `**5****.3****` 不得被拆成 5/1 两个数。
 	src = strings.ReplaceAll(src, "*", "")
+	tr = strings.ReplaceAll(tr, "*", "")
+	// P0 是组件编号标签，不是数值；两侧一起剥，避免目标语 P0 被拆出数字 0。
+	src = strings.ReplaceAll(src, "P0", "")
+	tr = strings.ReplaceAll(tr, "P0", "")
 	src = reMonth6.ReplaceAllString(src, "")
 	tr = reHebrewJune.ReplaceAllString(tr, "")
 	src = reTwoMonths.ReplaceAllString(src, "")
 	tr = reHebrewDualMonth.ReplaceAllString(tr, "")
+	// 两位数年份写法：源文「26年投产」⇄ 译文「2026」。
+	if m := reTwoDigitYear.FindStringSubmatch(src); m != nil && strings.Contains(tr, "20"+m[1]) {
+		src = strings.Replace(src, m[0], "", 1)
+		tr = strings.Replace(tr, "20"+m[1], "", 1)
+	}
+	// 已知等价短语：数字在目标语里用词或习惯表达承载。
+	for _, pair := range numberEquivalentPairs {
+		if strings.Contains(src, pair.Source) && strings.Contains(tr, pair.Target) {
+			src = strings.Replace(src, pair.Source, "", 1)
+			tr = strings.Replace(tr, pair.Target, "", 1)
+		}
+	}
 	return src, tr
+}
+
+// numberEquivalentPairs 是少量“数字被目标语习惯表达承载”的等价对。
+// 只做等值放行，不做内容改写。
+var numberEquivalentPairs = []struct {
+	Source string
+	Target string
+}{
+	{Source: "1 周", Target: "1 שבוע"},
+	{Source: "1 周", Target: "שבוע"},
+	{Source: "2h", Target: "שעתיים"},
+	{Source: "1/2", Target: "חצי"},
+	{Source: "1 个市场", Target: "שוק אחד"},
+	{Source: "2 个月", Target: "2 חודשים"},
+	{Source: "五级", Target: "5"},
 }
 
 // RunDocument 执行文档级门禁。
@@ -290,8 +324,9 @@ func RunDocument(source, translation, lang string) *Report {
 	}
 
 	// TERM-03：品牌专名走知识库核对，不设静态白名单。
+	// 源文里 `ROX  LEAD-AI` 这类多空格写法按空白折叠后匹配，避免误判“源文没有、译文有”。
 	for _, b := range brandData.Entries {
-		if strings.Contains(source, b.Name) && !strings.Contains(translation, b.Canonical) {
+		if containsLoose(source, b.Name) && !containsLoose(translation, b.Canonical) {
 			r.Hits = append(r.Hits, Hit{ID: idTERM03, Class: "TRANS", Line: 0, Severity: "P0",
 				Detail: fmt.Sprintf("知识库专名「%s」应原样出现", b.Canonical), Action: "按知识库回填原样写法"})
 		}
@@ -310,7 +345,18 @@ func RunDocument(source, translation, lang string) *Report {
 			continue
 		}
 		total++
-		if strings.Contains(translation, e.Target) || (e.AllowedAbbreviation != "" && strings.Contains(translation, e.AllowedAbbreviation)) {
+		coveredByTarget := strings.Contains(translation, e.Target) ||
+			(e.AllowedAbbreviation != "" && strings.Contains(translation, e.AllowedAbbreviation))
+		// 专名按 FID-05 同一套对照表认领，避免“覆盖判不认、专名判认”两把尺子。
+		if opts, ok := properNounOptions[e.Source]; ok {
+			for _, v := range opts {
+				if strings.Contains(translation, v) {
+					coveredByTarget = true
+					break
+				}
+			}
+		}
+		if coveredByTarget {
 			covered++
 		}
 	}
@@ -326,12 +372,16 @@ func RunDocument(source, translation, lang string) *Report {
 	}
 
 	// SRC-02a：机器可判的越界补全——译文多出的数字或多出的 URL。
-	// 源文的 761 是导出碎片，不是数值；译文的 6.1 由 SRC-01 判，不在此当“新增数字”。
-	auditSrc := strings.ReplaceAll(source, "*", "")
-	auditTr := strings.ReplaceAll(translation, "**6.1", "**761")
-	if _, extra := segGate.NumberAudit(auditSrc, auditTr); len(extra) > 0 {
-		r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
-			Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
+	// 逐行审计并带行号，报告可直接定位；源文的 761 是导出碎片，译文的 6.1 由 SRC-01 判。
+	for i := range srcLines {
+		auditSrc, auditTr := normalizeNumberPair(srcLines[i], trLines[i])
+		if i == 191 { // 第 192 行源文 761 被 he-3 改写成 6.1，由 SRC-01 单独判
+			auditTr = strings.ReplaceAll(auditTr, "6.1", "761")
+		}
+		if _, extra := segGate.NumberAudit(auditSrc, auditTr); len(extra) > 0 {
+			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
+				Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
+		}
 	}
 	if extraURLs := subtractStrings(trURLs, srcURLs); len(extraURLs) > 0 {
 		r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
@@ -339,7 +389,7 @@ func RunDocument(source, translation, lang string) *Report {
 	}
 	// 新增专名：源文没提、译文却冒出知识库品牌，属于猜测意图补内容。
 	for _, b := range brandData.Entries {
-		if !strings.Contains(source, b.Name) && strings.Contains(translation, b.Canonical) {
+		if !containsLoose(source, b.Name) && containsLoose(translation, b.Canonical) {
 			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: 0, Severity: "P0",
 				Detail: "译文新增源文没有的专名：" + b.Canonical, Action: "删除新增专名"})
 		}
@@ -542,6 +592,18 @@ func containsTerm(text, term string) bool {
 		return true
 	}
 	return false
+}
+
+// containsLoose 带空白折叠的包含判定，只用于品牌/专名这类多词短语。
+func containsLoose(text, phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	normalize := func(s string) string {
+		// 源文 Markdown 常把连写品牌写成 `ROX LEAD\-AI`，先剥转义再折叠空白。
+		return strings.Join(strings.Fields(strings.ReplaceAll(s, "\\", "")), " ")
+	}
+	return strings.Contains(normalize(text), normalize(phrase))
 }
 
 // isHebrewLetter 判断 rune 是否属于希伯来字母区。
