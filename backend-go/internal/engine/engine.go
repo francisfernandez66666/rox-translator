@@ -2849,6 +2849,9 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 		// ★ 2026-10-29 第十二轮：本单领域词表（空词表逐字不加；位置与表头/直译同一档，
 		//   编号契约必须在末尾）。
 		glossaryNote(opts.GlossaryLabel, opts.Glossary) +
+		// ★ 2026-12-02：源文异常保真约束必须进批量首翻（此前只在逐段腿 dynNotes），
+		// 否则首翻模型从未被教过「标题 0901 副本怎么译」，下游却按 P0 判死。
+		opts.PromptConstraint +
 		"\n请按编号逐条翻译用户消息中的条目，用 <sN>...</sN> 包裹每条翻译结果："
 
 	// ★ 2026-10-28 计价与成本批：先查译文记忆（A 进程内 + B 跨单库表），只把**未命中**的段送模型。

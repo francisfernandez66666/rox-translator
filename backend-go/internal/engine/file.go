@@ -1212,12 +1212,20 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		for _, t := range glossaryProf.Terms {
 			seen[t.Src] = true
 		}
-		for _, p := range translationqa.TermsFor(qaSample, lc) {
+		// ★ 2026-12-02 接线修复：翻译系统定稿的「保真类」术语必须前置。
+		// 文件链 MaxTerms=12（FileLimits），领域词表探测器先塞满 12 条后，
+		// 追加在末尾的定稿术语会被 TermsFor(lc, 12) 截掉——模型首翻根本收不到。
+		// 本次源件命中 18 条定稿术语，「副本→עותק」排末位，必然被截。
+		// 用逆序插队到最前：既保证关键术语入提示词，又不抬高上限/不多花 token；
+		// tm 指纹按排序后计算（tmGlossaryHash 有 sort.Strings），顺序变化不影响记忆键。
+		qaTerms := translationqa.TermsFor(qaSample, lc)
+		for i := len(qaTerms) - 1; i >= 0; i-- {
+			p := qaTerms[i]
 			if seen[p.Source] {
 				continue
 			}
 			seen[p.Source] = true
-			glossaryProf.Terms = append(glossaryProf.Terms, domain.TermTargets{Src: p.Source, Targets: map[string]string{lc: p.Target}})
+			glossaryProf.Terms = append([]domain.TermTargets{{Src: p.Source, Targets: map[string]string{lc: p.Target}}}, glossaryProf.Terms...)
 		}
 		ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
 	}
@@ -1436,7 +1444,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						// texts 全局段号（事件带原始源文而非品牌保护后的 protSrc，保证前端行对得上号）
 						se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, needModelIdx),
 						// ★ P5：表头语境（关闭时为空串 ⇒ 提示词与记忆键逐字不变）
-						BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel()})
+						BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
 					// ★ pro 模式批量审校：本块一次 LLM 调用逐条修正，失败/不符原样保留
 					if !fast {
 						batch = e.reviewBatchSafe(ctx, protSrc, batch, lc,
@@ -1485,7 +1493,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				// ★B3：同 KB 路径——进度 + 逐段 segment_done（sendIdx 映射回全局段号/原始源文）
 				se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, sendIdx),
 				// ★ P5：表头语境（同上）
-				BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel()})
+				BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
 			// ★ pro 模式批量审校（同上：整块一次调用）
 			if !fast {
 				batch = e.reviewBatchSafe(ctx, protSrc, batch, lc,
@@ -1603,7 +1611,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					// ★B3：硬闸重译块同样逐段推进度+segment_done（补漏段此前无行，前端据此补行）
 					se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, stillIdx),
 					// ★ P5：硬闸重译同样带表头语境——补译的那几行正是最容易跑偏术语的一批
-					BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel()})
+					BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
 				for i, m := range still {
 					// ★ 硬闸写入点同样走 fileTranslationUsable（原手写 3 个不等式 + 无指令残留判定）：
 					//   仍回显/仍残留指令 ⇒ 不写入，该段留在缺失集合里直至被收尾统计浮出。

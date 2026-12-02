@@ -51,6 +51,11 @@ type BatchOptions struct {
 	Glossary []domain.Term
 	// GlossaryLabel 词表的领域中文名（只用于提示词那一句话；空时渲染成 domain-specific）。
 	GlossaryLabel string
+	// PromptConstraint 本单源文异常保真约束（2026-12-02）。
+	// 由 translationqa.PromptConstraints(qaSample, lang) 生成，只在源文命中对应异常时非空。
+	// 必须进批量首翻的 system 前缀：只放在逐段腿（dynNotes）时，首翻模型收不到这条要求，
+	// 于是「门禁只判不教」在首翻这一最主要的腿上依旧成立。零值时行为与改造前逐字等价。
+	PromptConstraint string
 }
 
 // tmContextHash 把「会改变译文的全部上下文」折成记忆键的那一个维度。
@@ -65,6 +70,8 @@ func tmContextHash(opts BatchOptions) string {
 	// ★ 2026-10-29 第十二轮：本单领域词表也是"会改变译文的上下文"——不折进键，
 	//   加词表的那一单会直接复用"没有词表"的旧译文（literalOCRNote 那次同形）。
 	base = joinTmMark(base, tmGlossaryHash(opts.Glossary))
+	// 源文异常保真约束会改变译文：不折进键时，带约束的这一单会复用"没有约束"的旧译文。
+	base = joinTmMark(base, tmPromptConstraintHash(opts.PromptConstraint))
 	if !opts.LiteralOCR {
 		return base
 	}
@@ -72,6 +79,16 @@ func tmContextHash(opts BatchOptions) string {
 		return tmLiteralOCRMark
 	}
 	return base + tmLiteralOCRMark
+}
+
+// tmPromptConstraintHash 把源文异常保真约束折进记忆键：空约束 ⇒ ""（与改造前逐字等价）。
+// 用全文 sha 而非布尔值：约束句内容变了（新增保真项）也必须让旧译文不再被复用。
+func tmPromptConstraintHash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "|pc:" + hex.EncodeToString(sum[:8])
 }
 
 // joinTmMark 把一段标记并入记忆键：空标记不改变原值（关档与"没判出来"必须逐字等价）。

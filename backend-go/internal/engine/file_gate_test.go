@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -182,6 +183,62 @@ func TestLeakRatioExceeded(t *testing.T) {
 				t.Fatalf("LeakRatioExceeded(%v,%d)=%v, want %v", c.un, c.tot, got, c.want)
 			}
 		})
+	}
+}
+
+// TestPromptConstraintReachesBatchFirstPass 锁住源文异常约束进入批量首翻的接线。
+// 只放在逐段腿（dynNotes）时，首翻模型收不到保真要求，下游门禁却按 P0 判死。
+func TestPromptConstraintReachesBatchFirstPass(t *testing.T) {
+	eng, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatalf("读 engine.go 失败：%v", err)
+	}
+	code := string(eng)
+	if !strings.Contains(code, "opts.PromptConstraint +") {
+		t.Fatal("批量首翻 sysBatch 未拼入 PromptConstraint，接线断了")
+	}
+	file, err := os.ReadFile("file.go")
+	if err != nil {
+		t.Fatalf("读 file.go 失败：%v", err)
+	}
+	fcode := string(file)
+	if n := strings.Count(fcode, "PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)"); n != 3 {
+		t.Errorf("三处 BatchOptions 构造点都应传约束，实得 %d 处", n)
+	}
+	// 记忆键必须折进约束，否则带约束的这一单会复用没有约束的旧译文。
+	bo, err := os.ReadFile("batch_options.go")
+	if err != nil {
+		t.Fatalf("读 batch_options.go 失败：%v", err)
+	}
+	if !strings.Contains(string(bo), "tmPromptConstraintHash(opts.PromptConstraint)") {
+		t.Fatal("tmContextHash 未折进 PromptConstraint，译文记忆会串味")
+	}
+	if got := tmPromptConstraintHash(""); got != "" {
+		t.Errorf("空约束的记忆标记应为空，实得 %q", got)
+	}
+	if got := tmPromptConstraintHash("标题保真"); !strings.HasPrefix(got, "|pc:") {
+		t.Errorf("非空约束的记忆标记形态不对：%q", got)
+	}
+}
+
+// TestQATermsPrependedBeforeMaxTerms 锁住定稿术语的「前置」接线：
+// 文件链 MaxTerms=12，源件命中 18 条定稿术语；若继续 append 到末尾，
+// 「副本→עותק」必被 TermsFor(lc,12) 截掉，模型首翻收不到，门禁只判不教的缺口重现。
+func TestQATermsPrependedBeforeMaxTerms(t *testing.T) {
+	src, err := os.ReadFile("file.go")
+	if err != nil {
+		t.Fatalf("读 file.go 失败：%v", err)
+	}
+	code := string(src)
+	if !strings.Contains(code, "for i := len(qaTerms) - 1; i >= 0; i--") {
+		t.Fatal("定稿术语未逆序前置：会被 MaxTerms=12 截掉，首翻提示词拿不到保真术语")
+	}
+	if !strings.Contains(code, "append([]domain.TermTargets{{Src: p.Source") {
+		t.Fatal("定稿术语未插到词表最前（仍是 append 到末尾）")
+	}
+	// 反向对照：旧形态（直接 append 到末尾）不得再出现在这段合并逻辑里。
+	if strings.Contains(code, "glossaryProf.Terms = append(glossaryProf.Terms, domain.TermTargets{Src: p.Source") {
+		t.Fatal("检测到旧的后置合并形态，前置修复被摘掉")
 	}
 }
 

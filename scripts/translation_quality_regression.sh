@@ -101,6 +101,8 @@ run "11-30:引擎文档门禁接线" ./internal/engine/ -run 'TestApplySegmentGa
 #   capWarnings 曾把末尾 P0「阻断」截掉 ⇒ docGateBlockMessage 假绿放行，现豁免文档门禁项。
 run "12-02:标题副本三处等值锁" ./internal/translationqa/ -run 'TestTitleFidelityLayered|TestTermsForAndPromptConstraints|TestRepairTitleCopyVariants'
 run "12-02:文档门禁告警不截断" ./internal/engine/ -run 'TestCapWarningsPreservesDocGate'
+# 生产验证补腿（同日）：首翻提示词必须拿到定稿术语与保真约束，且译文记忆键要折进约束。
+run "12-02:首翻保真接线" ./internal/engine/ -run 'TestPromptConstraintReachesBatchFirstPass|TestQATermsPrependedBeforeMaxTerms'
 
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后
