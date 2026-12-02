@@ -449,9 +449,26 @@ func langLabel(lc string) string {
 }
 
 // capWarnings 限制警告条数，避免大文件产生海量提示。
+//
+// ★ 2026-12-02 加固：文档级门禁项豁免 100 条配额。
+// 原实现直接截前 100 条，而文档门禁项是在 applySegmentGates 末尾 append 的；
+// 段落级警告一旦超限，末尾的「文档门禁阻断」就会被截掉，file.go 的
+// docGateBlockMessage 从 cap 之后的列表里找不到阻断文案 ⇒ 假绿带病交付。
+// 文档门禁项既保留原文案（docGateBlockMessage 依赖「阻断」二字），也不占配额。
 func capWarnings(ws []string) []string {
-	if len(ws) > 100 {
-		return ws[:100]
+	if len(ws) <= 100 {
+		return ws
 	}
-	return ws
+	out := make([]string, 0, 100)
+	ordinary := 0
+	for _, w := range ws {
+		isDocGate := strings.Contains(w, "文档门禁阻断") || strings.Contains(w, "文档门禁警告")
+		if isDocGate || ordinary < 100 {
+			out = append(out, w)
+			if !isDocGate {
+				ordinary++
+			}
+		}
+	}
+	return out
 }

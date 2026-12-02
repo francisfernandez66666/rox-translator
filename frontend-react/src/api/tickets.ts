@@ -34,6 +34,8 @@ export interface TicketArtifactSummary {
   original: TicketArtifactRow | null
 }
 
+// 工单积分阶段归因的单条出栈：stage 为阶段名（如 file_initial / review），
+// status 为该阶段回执态，points 是这一阶段实际入账的积分数；列表按 ticket_id 汇总展示。
 export interface TicketUsageStage {
   stage: string
   status: string

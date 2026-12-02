@@ -7,6 +7,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 
 	"translator/internal/fileproc"
@@ -181,5 +182,41 @@ func TestLeakRatioExceeded(t *testing.T) {
 				t.Fatalf("LeakRatioExceeded(%v,%d)=%v, want %v", c.un, c.tot, got, c.want)
 			}
 		})
+	}
+}
+
+// TestCapWarningsPreservesDocGate 验证 100 条截断不会吞掉文档级门禁项。
+//
+// 2026-12-02 加固：docGateBlockMessage 从 cap 之后的 warnings 里找「文档门禁阻断」。
+// 文档门禁项在 applySegmentGates 末尾 append，若被截掉就会假绿带病交付。
+// 本测试造 120 条普通警告 + 末尾一条 P0 阻断项，反向对照验证加固射程。
+func TestCapWarningsPreservesDocGate(t *testing.T) {
+	ws := make([]string, 0, 122)
+	for i := 0; i < 120; i++ {
+		ws = append(ws, "普通闸门警告")
+	}
+	ws = append(ws, "希伯来语 文档门禁阻断 SRC-01@1：标题中的 0901 副本未保真")
+	ws = append(ws, "希伯来语 文档门禁警告 TERM-05：术语覆盖率 8/9")
+
+	got := capWarnings(ws)
+	blockFound, warnFound, ordinary := false, false, 0
+	for _, w := range got {
+		switch {
+		case strings.Contains(w, "文档门禁阻断"):
+			blockFound = true
+		case strings.Contains(w, "文档门禁警告"):
+			warnFound = true
+		default:
+			ordinary++
+		}
+	}
+	if !blockFound || !warnFound {
+		t.Fatalf("文档门禁项被截断吞掉：block=%v warn=%v total=%d", blockFound, warnFound, len(got))
+	}
+	if ordinary != 100 {
+		t.Errorf("普通警告应保留 100 条，实得 %d", ordinary)
+	}
+	if docGateBlockMessage(got) == "" {
+		t.Error("硬阻断文案在 cap 之后仍应可被 docGateBlockMessage 识别")
 	}
 }

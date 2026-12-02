@@ -11,6 +11,8 @@
     {"source": "第三方", "wrong": ["משלושה צדדים"], "right": "ממקורות צד שלישי", "mode": "auto", "guard": "无"},
     {"source": "POC", "wrong": ["פיור-טוסט", "פיור-פרוק"], "right": "פיילוט (POC)", "mode": "auto", "guard": "无"},
     {"source": "科目", "wrong": ["תחומים", "מדעים"], "right": "סעיף", "mode": "context", "guard": "仅表头语境，人工确认"},
-    {"source": "ROX LEAD-AI", "wrong": ["רוקס ליד־איי"], "right": "ROX LEAD-AI", "mode": "auto", "guard": "由知识库核对，不进静态白名单"}
+    {"source": "ROX LEAD-AI", "wrong": ["רוקס ליד־איי"], "right": "ROX LEAD-AI", "mode": "auto", "guard": "由知识库核对，不进静态白名单"},
+    {"source": "副本", "wrong": ["0901 צילום", "צילום 0901", "0901 קופיה", "קופיה 0901"], "right": "0901 עותק", "mode": "auto", "guard": "仅源段同时含「副本」时触发；wrong 必须带 0901，避免误伤正文合法拍照语境"},
+    {"source": "副本", "wrong": ["גרסה 0901", "0901 גרסה", "גרסה מתוקנת 0901", "0901 ערוכה"], "right": "0901 עותק", "mode": "context", "guard": "近义写法有争议：Repair 的 auto 分支不处理 mode=context，它只是字典记录，不会自动替换、也不会产生 WARN；放行由 gate 的 P1 分支负责"}
   ]
 }

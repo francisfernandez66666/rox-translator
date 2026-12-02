@@ -58,28 +58,53 @@ func TestNumericRangeEquivalence(t *testing.T) {
 
 // TestTermsForAndPromptConstraints 验证术语按源文命中挑选，约束句按源文异常出现。
 func TestTermsForAndPromptConstraints(t *testing.T) {
-	src := "评分模型与孵化池；标题 **7****6****1**；（待画）"
+	src := "评分模型与孵化池；标题 **7****6****1**；（待画）；# ROX LEAD-AI 项目立项与实施方案 0901 副本"
 	terms := TermsFor(src, "he")
 	if len(terms) < 2 {
 		t.Fatalf("应命中至少 2 条术语，实际 %d", len(terms))
 	}
-	hasModel, hasPool := false, false
+	hasModel, hasPool, hasCopy := false, false, false
 	for _, p := range terms {
 		switch p.Source {
 		case "评分模型":
 			hasModel = p.Target == "מודל ניקוד"
 		case "孵化池":
 			hasPool = p.Target == "בריכת אינקובציה"
+		case "副本":
+			hasCopy = p.Target == "עותק"
 		}
 	}
-	if !hasModel || !hasPool {
+	if !hasModel || !hasPool || !hasCopy {
 		t.Errorf("定稿译法不符：%+v", terms)
 	}
 	c := PromptConstraints(src, "he")
 	if !strings.Contains(c, "761") || !strings.Contains(c, "占位说明") {
 		t.Errorf("约束句缺少源文异常项：%s", c)
 	}
+	if !strings.Contains(c, "0901") || !strings.Contains(c, "עותק") {
+		t.Errorf("约束句缺少标题保真项：%s", c)
+	}
+	// 反向对照：源文没有 0901 时不得注入标题约束，否则恒真、判据无射程。
+	if plain := PromptConstraints("这是一段没有异常的正文", "he"); strings.Contains(plain, "0901") {
+		t.Errorf("无关源文不应注入标题约束：%s", plain)
+	}
 	if PromptConstraints(src, "en") != "" {
 		t.Error("非 he 不应注入约束句")
+	}
+}
+
+// TestRepairTitleCopyVariants 验证标题副本的译后修复字典：
+// 明确错译走 auto 替换，正文合法「拍照」语境不得被误伤。
+func TestRepairTitleCopyVariants(t *testing.T) {
+	src := "# ROX LEAD-AI 项目立项与实施方案 0901 副本"
+	fixed, n := Repair(src, "# ROX LEAD-AI פרויקט 0901 צילום", "he")
+	if n == 0 || !strings.Contains(fixed, "0901 עותק") {
+		t.Errorf("明确错译未被修复：fixed=%q n=%d", fixed, n)
+	}
+	// 射程反证：源文不含「副本」时同样译文不得被替换。
+	plain := "我在店里拍了一张照片"
+	out, m := Repair(plain, "צילום", "he")
+	if m != 0 || out != "צילום" {
+		t.Errorf("无副本源文不应触发修复：out=%q n=%d", out, m)
 	}
 }

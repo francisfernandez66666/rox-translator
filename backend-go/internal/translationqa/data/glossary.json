@@ -21,6 +21,7 @@
     {"source": "欧美", "target": "אירופה וארה״ב", "allow_inflection": false, "scope": "global"},
     {"source": "第三方", "target": "ממקורות צד שלישי", "allow_inflection": false, "scope": "global"},
     {"source": "越投越准", "target": "ככל שמשקיעים יותר, כך הדיוק עולה", "allow_inflection": false, "scope": "global"},
-    {"source": "孵化池", "target": "בריכת אינקובציה", "allow_inflection": false, "scope": "global"}
+    {"source": "孵化池", "target": "בריכת אינקובציה", "allow_inflection": false, "scope": "global"},
+    {"source": "副本", "target": "עותק", "allow_inflection": false, "scope": "global"}
   ]
 }

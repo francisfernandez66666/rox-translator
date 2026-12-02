@@ -309,6 +309,8 @@ func RunDocument(source, translation, lang string) *Report {
 		}
 
 		checkSourceAnomalies(r, i, src, tr)
+		// 标题「0901 副本」保真：按含该组合的行定位，不硬编码第 1 行。
+		checkTitleFidelity(r, i, src, tr)
 	}
 
 	// TERM-02 汇总：同一小节内多种译法，P0。
@@ -493,15 +495,46 @@ func checkSourceAnomalies(r *Report, i int, src, tr string) {
 			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "源文 761 被改写成 6.1", Action: "回填 761"})
 		}
 	case 1:
-		if strings.Contains(src, "0901") && strings.Contains(src, "副本") &&
-			(!strings.Contains(tr, "0901") || (!strings.Contains(tr, "עותק") && !strings.Contains(tr, "副本"))) {
-			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "标题中的 0901 副本未保真", Action: "保留 0901 与副本含义"})
-		}
+		// 标题的 0901 副本保真已移到 checkTitleFidelity（按行内容定位，不再硬编码第 1 行）。
 		// DEL-03：标题已切目标语但品牌被音译，按 P1 提示；P0 由 TERM-03 负责。
 		if strings.Contains(tr, "רוקס") || strings.Contains(tr, "ליד־איי") {
 			r.Hits = append(r.Hits, Hit{ID: idDEL03, Class: "TRANS", Line: line, Severity: "P1",
 				Detail: "标题含音译品牌写法", Action: "按知识库回填品牌原样写法"})
 		}
+	}
+}
+
+// checkTitleFidelity 校验标题里的「0901 副本」源文异常是否被保真。
+//
+// 与 checkSourceAnomalies 里其他按行号硬判的项不同，这里按**行内容**定位：
+// 产物若带前置注释或空行，标题未必落在第 1 行，硬编码行号会漏判。
+// 三档口径：编号丢失 P0；编号与副本含义都丢 P0；只用近义写法表达副本降 P1 放行。
+// 近义识别刻意用 strings.Contains 而非 containsTerm：后者词边界敏感，会漏掉
+// גרסת／קופיית 这类构造态，把近义误判成 P0；此处是降级判定，宁宽勿严。
+func checkTitleFidelity(r *Report, i int, src, tr string) {
+	if !(strings.Contains(src, "0901") && strings.Contains(src, "副本")) {
+		return
+	}
+	line := i + 1
+	hasNum := strings.Contains(tr, "0901")
+	hasCopy := strings.Contains(tr, "עותק") || strings.Contains(tr, "副本")
+	hasNear := false
+	for _, w := range []string{"גרסה", "קופיה", "צילום", "ערוכה", "מתוקנת"} {
+		if strings.Contains(tr, w) {
+			hasNear = true
+			break
+		}
+	}
+	switch {
+	case !hasNum:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
+			Detail: "标题中的编号 0901 丢失", Action: "回填 0901"})
+	case !hasCopy && !hasNear:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
+			Detail: "标题中的 0901 副本未保真", Action: "按定稿译法回填 עותק"})
+	case !hasCopy && hasNear:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P1",
+			Detail: "标题中的副本用了近义写法", Action: "人工复核；必要时按定稿译法回填 עותק"})
 	}
 }
 

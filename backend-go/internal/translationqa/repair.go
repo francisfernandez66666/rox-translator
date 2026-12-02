@@ -104,6 +104,11 @@ func PromptConstraints(source, lang string) string {
 	if strings.Contains(source, "（待画）") {
 		b.WriteString("占位说明按源文含义译出，不补写实质内容；")
 	}
+	// 标题里的「0901 副本」是源文自带的版本标记，属源文异常保真项。
+	// 上游必须告诉模型定稿译法，否则下游 SRC-01 只能判死、模型却从未被教过。
+	if strings.Contains(source, "0901") && strings.Contains(source, "副本") {
+		b.WriteString("标题中的编号 0901 必须原样保留，「副本」按定稿译法 עותק 译出，不得改写成版本、影印或其它近义词；")
+	}
 	b.WriteString("空标题与空白单元格保持为空；导出标记与换行标记按源文保留。\n")
 	return b.String()
 }

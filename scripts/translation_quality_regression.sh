@@ -96,6 +96,12 @@ run "11-23:相邻加粗骨架" ./internal/fileproc/ -run 'TestRestoreAdjacentBol
 run "11-30:文档级门禁全部测试" ./internal/translationqa/
 run "11-30:引擎文档门禁接线" ./internal/engine/ -run 'TestApplySegmentGates'
 
+# ★ 2026-12-02 今日开发内容：标题「0901 副本」保真三处等值锁 + capWarnings 假绿加固。
+#   上游补定稿术语与提示词约束，下游 SRC-01@1 改按行内容定位并分三档（近义降 P1、丢编号仍 P0）。
+#   capWarnings 曾把末尾 P0「阻断」截掉 ⇒ docGateBlockMessage 假绿放行，现豁免文档门禁项。
+run "12-02:标题副本三处等值锁" ./internal/translationqa/ -run 'TestTitleFidelityLayered|TestTermsForAndPromptConstraints|TestRepairTitleCopyVariants'
+run "12-02:文档门禁告警不截断" ./internal/engine/ -run 'TestCapWarningsPreservesDocGate'
+
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后
 #   必须同时保证 65–120 מיליון / 300 מיליון+ 这类真量级错仍判红（反向对照在自锁里）。
