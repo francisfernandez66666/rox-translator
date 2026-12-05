@@ -7,6 +7,7 @@
 //   - P0 只由 TRANS 类触发；语义判断（SRC-02b）只做 P1 人工抽检。
 //   - 源文异常一律保真，不把“修好源文”当成绩。
 //   - 数字、URL、术语匹配全部走归一化/词边界，不让合规本地化误报。
+//
 // =============================================
 package translationqa
 
@@ -22,13 +23,13 @@ import (
 
 // 断言编号常量：报告里直接用这些字面量，调用方不需要再抄一份。
 const (
-	idSTR01 = "STR-01"
-	idSTR02 = "STR-02"
-	idSTR03 = "STR-03"
-	idSTR04 = "STR-04"
-	idSTR05 = "STR-05"
-	idSTR06 = "STR-06"
-	idSRC01 = "SRC-01"
+	idSTR01  = "STR-01"
+	idSTR02  = "STR-02"
+	idSTR03  = "STR-03"
+	idSTR04  = "STR-04"
+	idSTR05  = "STR-05"
+	idSTR06  = "STR-06"
+	idSRC01  = "SRC-01"
 	idSRC02A = "SRC-02a"
 	idSRC02B = "SRC-02b"
 	idTERM01 = "TERM-01"
@@ -36,15 +37,15 @@ const (
 	idTERM03 = "TERM-03"
 	idTERM04 = "TERM-04"
 	idTERM05 = "TERM-05"
-	idFID01 = "FID-01"
-	idFID02 = "FID-02"
-	idFID03 = "FID-03"
-	idFID04 = "FID-04"
-	idFID05 = "FID-05"
-	idFID06 = "FID-06"
-	idDEL01 = "DEL-01"
-	idDEL02 = "DEL-02"
-	idDEL03 = "DEL-03"
+	idFID01  = "FID-01"
+	idFID02  = "FID-02"
+	idFID03  = "FID-03"
+	idFID04  = "FID-04"
+	idFID05  = "FID-05"
+	idFID06  = "FID-06"
+	idDEL01  = "DEL-01"
+	idDEL02  = "DEL-02"
+	idDEL03  = "DEL-03"
 )
 
 // 黑名单规则：源文出现 Source 时，译文出现任一 Banned 即判 TRANS P0。
@@ -68,8 +69,8 @@ var documentBlacklist = []struct {
 // 专名对照：源文专名允许的目标语写法。缺一即 FID-05 P0。
 var properNounOptions = map[string][]string{
 	"阿联酋": {"איחוד האמירויות", "איחו״ל", "איחו\"ל"},
-	"欧美":   {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב", "באירופה ובארה\"ב"},
-	"奇瑞":   {"צ'רי", "צ׳רי"},
+	"欧美":  {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב", "באירופה ובארה\"ב"},
+	"奇瑞":  {"צ'רי", "צ׳רי"},
 }
 
 // 内部工单措辞：译文出现而源文对应位置没有时判 DEL-01 P0。
@@ -80,13 +81,14 @@ var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t
 
 var (
 	reHeadingNumber = regexp.MustCompile(`^(\d+(?:\\?\.\d+)*)`)
-	reCircled       = regexp.MustCompile(`[①-⑳⑴-⒇⒈-⒛]`)
-	reURL           = regexp.MustCompile(`https?://[^\s)]+`)
-	reCJKRun        = regexp.MustCompile(`\p{Han}{3,}`)
-	reTwoDigitYear  = regexp.MustCompile(`(?:^|[^0-9])(\d{2})年`)
-	reMonth6        = regexp.MustCompile(`6月`)
-	reHebrewJune    = regexp.MustCompile(`ביוני|חודש 6`)
-	reTwoMonths     = regexp.MustCompile(`2\s*个月`)
+	// ★ 2026-12-04 C2：`reCircled` 已删除——枚举标记的 rune 区间唯一事实源在 gate 包，
+	//   文档级改走 segGate.EnumerationAudit / EnumerationLabels，此处不再保留第二份。
+	reURL             = regexp.MustCompile(`https?://[^\s)]+`)
+	reCJKRun          = regexp.MustCompile(`\p{Han}{3,}`)
+	reTwoDigitYear    = regexp.MustCompile(`(?:^|[^0-9])(\d{2})年`)
+	reMonth6          = regexp.MustCompile(`6月`)
+	reHebrewJune      = regexp.MustCompile(`ביוני|חודש 6`)
+	reTwoMonths       = regexp.MustCompile(`2\s*个月`)
 	reHebrewDualMonth = regexp.MustCompile(`חודשיים|2\s*חודשים`)
 )
 
@@ -138,6 +140,23 @@ var numberEquivalentPairs = []struct {
 //
 // source 与 translation 必须是同一篇文档的整篇文本；lang 为目标语言码。
 // 返回的 Report 已算好三态、退出码与计数，调用方只负责落盘/展示/触发重试。
+// EnumerationBlocked 判断报告里是否还有未消化的枚举序号阻断（STR-04 的 P0）。
+//
+// 用途：文档门禁的"先修再拒"逻辑（engine/docgate_repair.go）只消化 STR-04 这一类，
+// 其余 P0（STR-01 行数、STR-02 管道符…）必须继续阻断。把"哪一类算可修"收在这里，
+// 调用方就不再硬编码 `"STR-04"` 字面量（idSTR04 是包内常量，对外只能经这个判据）。
+func EnumerationBlocked(r *Report) bool {
+	if r == nil {
+		return false
+	}
+	for _, h := range r.Hits {
+		if h.ID == idSTR04 && h.Severity == "P0" {
+			return true
+		}
+	}
+	return false
+}
+
 func RunDocument(source, translation, lang string) *Report {
 	_ = loadAll()
 	r := &Report{
@@ -196,9 +215,15 @@ func RunDocument(source, translation, lang string) *Report {
 		}
 
 		// STR-04：枚举序号多重集逐行守恒。
-		if sm, tm := circledMultiSet(src), circledMultiSet(tr); !sameMultiSet(sm, tm) {
+		// ★ 2026-12-04 C2：判据唯一实现在 gate.EnumerationAudit（文档级与段级共用同一份，
+		//   连 §2.5 的「同序号纯数字行首」容忍腿也一起共用）。这里**不许**再自带 rune 集合：
+		//   修前那份 reCircled 只认三族、与 gate 的枚举表是两把尺子，任一侧加一族就会出现
+		//   「段级报、文档级不报」的分裂。Detail 仍保持 `枚举序号 源=[…] 译=[…]` 便于历史日志对账。
+		//   文档级刻意**不设门槛**：逐行对齐后任何标记缺失都是事实损失；段级才需要精度阈值
+		//   （单标记触发重译会白烧模型调用，见 gate.enumerationStrictApplicable）。
+		if missing, duplicated, _ := segGate.EnumerationAudit(src, tr); len(missing) > 0 || len(duplicated) > 0 {
 			r.Hits = append(r.Hits, Hit{ID: idSTR04, Class: "TRANS", Line: line, Severity: "P0",
-				Detail: fmt.Sprintf("枚举序号 源=%v 译=%v", sortedKeys(sm), sortedKeys(tm)),
+				Detail: fmt.Sprintf("枚举序号 源=%v 译=%v", segGate.EnumerationLabels(src), segGate.EnumerationLabels(tr)),
 				Action: "补序号；重号保留首个"})
 		}
 
@@ -562,37 +587,10 @@ func headingNumber(line string) string {
 	return n
 }
 
-// circledMultiSet 抽取一行里的枚举序号多重集。
-func circledMultiSet(s string) map[string]int {
-	out := map[string]int{}
-	for _, r := range reCircled.FindAllString(s, -1) {
-		out[r]++
-	}
-	return out
-}
-
-// sameMultiSet 比较两个多重集是否相等。
-func sameMultiSet(a, b map[string]int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
-}
-
-// sortedKeys 输出多重集的稳定键序，便于报告复现。
-func sortedKeys(m map[string]int) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
+// ★ 2026-12-04 C2：circledMultiSet / sameMultiSet / sortedKeys 已删除。
+//   STR-04 的行情报口径改为 segGate.EnumerationLabels，判据改为 segGate.EnumerationAudit，
+//   与段级（gate.RunWithTerms 第 14 项）共用同一份实现。删掉第二份 rune 集合是有意的：
+//   两份存在时，往任一侧加一族都只会让"文档级/段级"里的一侧静默失明（§一·11 多把尺子）。
 
 // sortedBoolKeys 输出译法集合的稳定键序。
 func sortedBoolKeys(m map[string]bool) []string {

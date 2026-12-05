@@ -84,9 +84,37 @@ func renderIdentityOnly(src string) bool {
 	return fileproc.IsIdentityOnlyText(src)
 }
 
+// 译文可用性判据的**子原因码**（★ 2026-12-04 A1，对外排障契约，逐字钉住不许改名）。
+//
+// 为什么要把布尔值拆成原因码：现网排障只能看到 `IsTranslationUsable` 这个黑箱名，
+// 于是「为什么这一段没译出」永远要人肉复现一遍判据；而 A2 的 ticket_segment_failures
+// 与 B 的救援账本都要按原因分类（同一个原因连打三次才值得收手）。
+// ⚠️ 这些是**对外契约**：工单详情、日志、UAT 断言都读它们，改名等于让历史读数失去意义。
+const (
+	usabilityEmpty                 = "empty"                    // 空串/纯空白
+	usabilityFailureMark           = "failure_mark"             // 批量失败占位 [翻译失败]
+	usabilitySameAsSource          = "same_as_source"           // 原样回显（含中文泄露）
+	usabilityCJKSkeleton           = "cjk_skeleton"             // 中文回显被洗成符号骨架
+	usabilityInstructionEcho       = "instruction_echo"         // 提示词指令回显残留
+	usabilityRefusal               = "refusal"                  // 模型拒译/答非所问
+	usabilityLengthExplosion       = "length_explosion"         // 短格长度爆炸
+	usabilityNonlinguistic         = "nonlinguistic_verbatim"   // 无需翻译的段被改写
+	usabilityDegenerate            = "degenerate_function_word" // 实义词退化成孤立功能词
+	usabilityQuotedSourceExplained = "quoted_source_explained"  // 逐字引用源文再解释
+)
+
 // IsTranslationUsable 判定一份候选译文能否作为交付（文件主链 5 个写入点的唯一口径）。
 // 参数 src: 送翻的源文段；out: 候选译文（KB 命中值或模型返回，未经判定前的原始候选）。
-// 判不可用的九类，任一命中即 false：
+// ★ 2026-12-04 A1：薄委托到 translationUsabilityIssue（判据体只有一份），
+// 布尔版与原因版**必须同体**——两处各写一份的话，诊断会说"骨架拒的"而实际是"回显拒的"。
+func IsTranslationUsable(src, out string) bool {
+	return translationUsabilityIssue(src, out) == ""
+}
+
+// translationUsabilityIssue 九类判据的**唯一实现体**，返回第一个命中的子原因（"" = 可用）。
+//
+// 参数 src: 送翻的源文段；out: 候选译文（KB 命中值或模型返回，未经判定前的原始候选）。
+// 判不可用的九类，任一命中即返回对应子原因：
 //  1. 空串 / 纯空白 —— 没有内容可言交付；
 //  2. 批量失败占位 [翻译失败] —— 上游明确报错的槽位；
 //  3. 与源文同文（去空白后逐字相等）—— 模型或 KB 原样回显 = 根本没翻（含 "#"/"1"/"•"
@@ -104,10 +132,13 @@ func renderIdentityOnly(src string) bool {
 //     you requested"）—— 见 refusalResidue。命中后该段回落原文交付并出声（GateWarnings）。
 //
 // ★ 不能只判非空：这是本文件存在的理由，任何新增写入点都必须先过本函数。
-func IsTranslationUsable(src, out string) bool {
+func translationUsabilityIssue(src, out string) string {
 	o := strings.TrimSpace(out)
-	if o == "" || o == translationFailureMark {
-		return false
+	if o == "" {
+		return usabilityEmpty
+	}
+	if o == translationFailureMark {
+		return usabilityFailureMark
 	}
 	if normalizeForCompare(src) == normalizeForCompare(out) {
 		// ★ 判据 3′（★ 2026-10-19 工单 107 收口；用户令「无中文源回吐即视为原文交付」）：
@@ -124,35 +155,38 @@ func IsTranslationUsable(src, out string) bool {
 		//   同文即正确交付。与 identitySegments 的预填同源（同一个 NeedsIdentityDelivery），不另立判据。
 		//   不补这支会出现**两把尺子互相否决**：预填说"这段交付原文"，判据说"同文不可用"，
 		//   于是图片链每一轮补译都被同一判据否掉，最终把「の」写成"未译出"（本单 T20261027214604CXY）。
-		return !sourceHasTranslatableLetters(src) || NeedsIdentityDelivery(src)
+		if !sourceHasTranslatableLetters(src) || NeedsIdentityDelivery(src) {
+			return ""
+		}
+		return usabilitySameAsSource
 	}
 	// ★ 判据 3″（2026-10-27 工单 136 复盘）：**中文回显被后处理洗成符号骨架**。
 	// 必须紧跟判据 3：它正是判据 3 被"后处理发生在判定之前"绕过之后留下的那个洞。
 	if cjkEchoWashedToSkeleton(src, out) {
-		return false
+		return usabilityCJKSkeleton
 	}
 	if hasInstructionEcho(src, out) {
-		return false
+		return usabilityInstructionEcho
 	}
 	// ★ 判据 9（2026-10-21 UAT 收口 M1）：模型「拒译/答非所问」——
 	//   现网五件交付物全叫 "I am unable to provide the translation you requested"，
 	//   旧八类判据逐条放行（详见本文件下方 refusalResidue 的注释）。
 	if refusalResidue(src, out) {
-		return false
+		return usabilityRefusal
 	}
 	if hasLengthExplosion(src, out) {
-		return false
+		return usabilityLengthExplosion
 	}
 	if nonLinguisticMustStayVerbatim(src, out) {
-		return false
+		return usabilityNonlinguistic
 	}
 	if degenerateToFunctionWord(src, out) {
-		return false
+		return usabilityDegenerate
 	}
 	if quotedVerbatimSourceExplained(src, out) {
-		return false
+		return usabilityQuotedSourceExplained
 	}
-	return true
+	return ""
 }
 
 // normalizeForCompare 折叠全部空白用于「同文」比较。

@@ -104,7 +104,7 @@ var costModelLockSpec = []struct {
 	mustRef []string // 函数体代码行里必须出现的引用（真实提示词／折算腿）
 }{
 	{"func ChatLegFixedTokens", []string{"ScriptTokens(", "translateInstruction(", "outputContractNote(", "reviewPromptFmt", "CulturePromptAllowanceTokens("}},
-	{"func EstimateChatTokens", []string{"ScriptTokens(", "ChatLegFixedTokens("}},
+	{"func EstimateChatTokens", []string{"ScriptTokens(", "ChatLegFixedTokens(", "reviewOutFloorTokens("}},
 }
 
 // TestCostModelDerivesFromRealPrompts ② 静态腿：两个函数体都不许出现「每句 N token」那类字面量，
@@ -231,6 +231,11 @@ func TestEstimateScalesWithLangsAndSegments(t *testing.T) {
 //
 // 判据按 costmodel.go 顶部写明的公式**逐项现推**（不写死比例）：初翻腿 leg1、校对腿 leg2、
 // pro 上限＝(leg1+leg2)×1.5。公式一变这条锁当场红，所以它是等值锁而不是「看着差不多」的单向锁。
+//
+// ★ 2026-12-04 D8 **判据方向已翻转**：校对腿的输出项由「按源文 1:1 折中」改成
+// `reviewOutFloorTokens(src)`（与实发 reviewBudget 共用常量，含思考链开销）。
+// 翻转理由：旧口径下预估按 1:1 算、实发按 16×字符算，客户按预估备的钱不够花
+// （AGENTS §一·5④「预估与实扣两把尺子」）。别把它改回 `+ src`——那正是本批要消灭的形态。
 func TestEstimateFastVsPro(t *testing.T) {
 	mf, xf := EstimateChatTokens(screenshotText, []string{"zh"}, "fast", "", "zh")
 	mp, xp := EstimateChatTokens(screenshotText, []string{"zh"}, "pro", "", "zh")
@@ -238,7 +243,7 @@ func TestEstimateFastVsPro(t *testing.T) {
 	src := ScriptTokens(screenshotText)
 	initial, review := ChatLegFixedTokens("", "zh", "zh")
 	leg1 := initial + src + src
-	leg2 := review + src + src + src
+	leg2 := review + src + src + reviewOutFloorTokens(src)
 	wantFast := leg1
 	wantPro := (leg1 + leg2) + (leg1+leg2)/2
 

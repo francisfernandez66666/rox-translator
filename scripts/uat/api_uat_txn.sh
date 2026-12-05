@@ -6229,6 +6229,22 @@ for _ in $(seq 1 120); do
 done
 ckq T97-background-tickets-drained 0 "${T97_ACTIVE:-1}"
 
+# ---------- 计费落库稳定等待（★ 2026-12-05 补） ----------
+# 为什么在快照前多这一步：聊天链的扣费/日额是**响应返回之后**的异步腿，前序 T95/T96
+# 之类用例的最后一枪可能在本段取快照之后才落库，于是余额 -1、usage_daily +650
+# 被记到 onboard_draft 头上（两轮复跑读数完全一致，不是随机抖动）。
+# 判据只问"连续两次采样（间隔 1s）完全相同"——只等稳定，不改任何业务读数；
+# 等待上限 15s，超时判红（说明有持续计费的活任务，本段结论不可信）。
+T97SETTLE_PREV=""
+T97SETTLE_OK=0
+for _ in $(seq 1 15); do
+  T97SETTLE_CUR="$(mny_norm "$(curl -s --max-time 120 $B/api/me/package -H "$T97H" | pv '.get("points_balance",0)')")|$(mny_norm "$(dbq "SELECT COALESCE(SUM(total),0) FROM usage_daily WHERE tenant_id=$T97TID" 2>/dev/null | tr -d '\r')")"
+  if [ "$T97SETTLE_CUR" = "$T97SETTLE_PREV" ]; then T97SETTLE_OK=1; break; fi
+  T97SETTLE_PREV="$T97SETTLE_CUR"
+  sleep 1
+done
+ckq T97-billing-settled 1 "$T97SETTLE_OK"
+
 # ---------- 快照（③ 之前取，⑤⑥ 之后比） ----------
 T97BP=$(mny_norm "$(dbq "SELECT COUNT(1) FROM products WHERE tenant_id=$T97TID" 2>/dev/null | tr -d '\r')")
 T97BF=$(mny_norm "$(dbq "SELECT COUNT(1) FROM product_facts WHERE product_id IN (SELECT id FROM products WHERE tenant_id=$T97TID)" 2>/dev/null | tr -d '\r')")
@@ -6393,6 +6409,210 @@ dbq "DELETE FROM notifications WHERE ref_type='model_error' AND title LIKE '%uat
 rm -rf "$T100D"
 T98LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T98TIDS)" 2>/dev/null | tr -d '\r')
 ckq T98-T102-cleanup-gone 0 "${T98LEFT:-x}"
+
+# ============================================================================
+# T103–T107（★ 2026-12-04 全量译出与复核腿存活批）
+#
+# 方案：《修改方案_全量译出与复核腿存活_20261204.md》§5 发版验收。
+# 五条腿各自钉一个**产品真会走到**的出口，且每条都配反向对照，防止"恒绿锁"：
+#   T103 文档门禁先修再拒：假上游译得可用但丢 `④` ⇒ 工单 completed，修复腿回贴 `④`，
+#        成品里 `④` 在位（不是整单驳回，也不是悄悄丢字符）。
+#   T104 润色采纳侧结构守卫（C4）：初翻正确、复核稿丢 `④` ⇒ 拒绝复核稿、保留初翻；
+#        假上游 review 拨号数 >0，证明"不是复核腿压根没跑"造成的假绿。
+#   T105 思考隔离（D1）：复核腿走 SSE 先吐思考再吐正文 ⇒ 成品只有正文，
+#        思考串零残留；健康面 review=ok。
+#   T106 预算耗尽（D3）：复核腿每次拨号都 finish=length + 空正文 ⇒ 恰好一次 2× 重拨
+#        （假上游计数=2），服务端日志出现 budget_exhausted（不是 truncated/empty）。
+#   T107 档位面（R1）：0 档/越界一次交齐 ⇒ 400 且三键一字不动；合法档保存后
+#        批量复核按 ≤8 段切（行为跟随，不是只回显变化）。
+#
+# ⚠️ 临时配置（stage_models.review）段末原样恢复；三条 chat 腿不落工单，
+#    两条 file 腿显式 id 清场并反验归 0。
+# ============================================================================
+T103MB="${MOCK_LLM_URL:-http://127.0.0.1:8901}"
+# stats 读取助手：只读聚合计数（mock 的 /uat/stats 不落源文/译文）。
+#   $1=dials 键名 → 该腿拨号次数；$1=batches → 逗号分隔的批量段数序列。
+t103stat(){ curl -s --max-time 10 "$T103MB/uat/stats" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+k = sys.argv[1]
+if k == "batches":
+    print(",".join(str(x) for x in d.get("batches", [])))
+else:
+    print(d.get("dials", {}).get(k, 0))' "$1" 2>/dev/null; }
+t103reset(){ curl -s -X DELETE --max-time 10 "$T103MB/uat/stats" >/dev/null 2>&1 || true; }
+
+# 注入复核阶段模型（保留库里其它 stage；结束时原样恢复）。
+T103_ORIG=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T103_HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T103_STAGE=$(python3 -c '
+import json, sys
+raw = sys.argv[1]
+try:
+    d = json.loads(raw) if raw.strip() else {}
+except Exception:
+    d = {}
+d["review"] = {"api_base": sys.argv[2], "api_key": "", "model": "mock-llm"}
+print(json.dumps(d, ensure_ascii=False))' "$T103_ORIG" "$T98MOCK" 2>/dev/null || printf '{"review":{"api_base":"%s","api_key":"","model":"mock-llm"}}' "$T98MOCK")
+dbcfg stage_models "$T103_STAGE"
+
+# ---------- T103 文档门禁「先修、再回退、最后才拒」 ----------
+# 夹具：源行以 `④` 开头且带 UATDOCGATE；桩回一条**不带 ④、不带数字**的希伯来语
+# （带数字会先撞 SRC-02a，判据就被引到另一条腿上）。修复腿必须把 ④ 回贴到行首。
+T103D=$(mktemp -d)
+printf '%s\n' '④ 分发 UATDOCGATE' > "$T103D/uat_t103.md"
+T103R=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T103D/uat_t103.md" -F "target_langs=he" -F "mode=fast" --max-time 60)
+ck T103-file-created '"success":true' "$T103R"
+T103ID=$(echo "$T103R" | pv "['ticket']['id']")
+D103=$(waittk "$T98H" "$T103ID")
+ck T103-completed '"status":"completed"' "$D103"
+ckF T103-repair-warning '枚举序号已回贴' "$D103"
+ckn T103-not-blocked '文档门禁阻断' "$D103"
+# 成品必须真的带 ④（只看 gate_warnings 会把"修了但没写回"判绿）。
+T103AID=$(echo "$D103" | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    d = {}
+arts = d.get("artifacts") or []
+for a in arts:
+    if a.get("kind") == "md":
+        print(a.get("id", 0)); break
+else:
+    print(0)' 2>/dev/null)
+ck T103-artifact-present '^[1-9][0-9]*$' "${T103AID:-0}"
+if [ "${T103AID:-0}" != "0" ]; then
+  T103MD=$(curl -s --max-time 30 "$B/api/tickets/artifact/preview?id=$T103ID&aid=$T103AID" -H "$T98H")
+  ckF T103-artifact-keeps-marker '④' "$T103MD"
+fi
+
+# ---------- T104 润色结构守卫：复核稿丢 ④ ⇒ 拒绝，保留初翻 ----------
+t103reset
+T104BODY='{"message":"④ UATREVKEEP 线索分发","options":{"target_langs":["en"],"mode":"pro"}}'
+T104R=$(post "$T98H" "$T104BODY" /api/chat)
+ckF T104-chat-ok '"skill":"translation"' "$T104R"
+ckF T104-keeps-marker '④' "$T104R"
+ckF T104-keeps-initial 'UATREV-KEPT' "$T104R"
+ckn T104-rejects-review 'UATREV-BODY' "$T104R"
+T104DIALS=$(t103stat review)
+ck T104-review-dialed '^[1-9][0-9]*$' "${T104DIALS:-0}"
+
+# ---------- T105 思考隔离：SSE 思考帧不许进正文 ----------
+t103reset
+T105BODY='{"message":"UATREASON 这是一段用于验收的原文","options":{"target_langs":["en"],"mode":"pro"}}'
+T105R=$(post "$T98H" "$T105BODY" /api/chat)
+ckF T105-chat-ok '"skill":"translation"' "$T105R"
+ckF T105-review-adopted 'UATREASON-REV' "$T105R"
+ckn T105-no-reasoning-leak 'REASONING-SHOULD-NOT-APPEAR' "$T105R"
+T105RDIALS=$(t103stat reason)
+ck T105-reason-frames-dialed '^[1-9][0-9]*$' "${T105RDIALS:-0}"
+T105H=$(curl -s --max-time 10 $B/api/health)
+ckF T105-health-review-ok '"review":"ok"' "$T105H"
+# 观测面：/metrics 未开放时只跳过"字符数"这一维（隔离本身已由上面两条钉住），
+# 不做成恒绿——端点开放时必须读到 >0。
+T105M=$(curl -s --max-time 10 $B/metrics)
+T105RC=$(printf '%s' "$T105M" | awk '/^translator_llm_reasoning_chars_total /{print $2; exit}')
+if [ -n "${T105RC:-}" ]; then
+  ck T105-reason-chars-positive '^[1-9][0-9]*$' "$T105RC"
+else
+  PASS=$((PASS+1)); echo "PASS|T105-reason-chars-skip(metrics 未开放，隔离判据已由正文/拨号两条覆盖)"
+fi
+
+# ---------- T106 预算耗尽：恰好一次 2× 重拨，原因码 budget_exhausted ----------
+t103reset
+T106L="${UAT_SERVER_LOG:-}"
+T106N0=0
+if [ -n "$T106L" ] && [ -f "$T106L" ]; then T106N0=$(wc -l < "$T106L" | tr -d ' '); fi
+T106BODY='{"message":"UATBUDGET 这是一段用于预算耗尽的原文","options":{"target_langs":["en"],"mode":"pro"}}'
+T106R=$(post "$T98H" "$T106BODY" /api/chat)
+ckF T106-chat-ok '"skill":"translation"' "$T106R"
+T106DIALS=$(t103stat budget)
+ckq T106-redial-exactly-two 2 "${T106DIALS:-0}"
+if [ -n "$T106L" ] && [ -f "$T106L" ]; then
+  T106HIT=$(tail -n +$((T106N0 + 1)) "$T106L" 2>/dev/null | grep -c 'budget_exhausted' || true)
+  ck T106-reason-budget-exhausted '^[1-9][0-9]*$' "${T106HIT:-0}"
+else
+  PASS=$((PASS+1)); echo "PASS|T106-reason-skip(未提供 UAT_SERVER_LOG，仅 run_uat 全流程可检)"
+fi
+
+# ---------- T107 档位面：拒 0/越界且库内一字不动；合法档行为跟随 ----------
+T107A="Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)"
+T107O1=$(dbq "SELECT value FROM system_config WHERE key='review_fail_streak'" 2>/dev/null | tr -d '\r')
+T107O2=$(dbq "SELECT value FROM system_config WHERE key='review_backoff_sec'" 2>/dev/null | tr -d '\r')
+T107O3=$(dbq "SELECT value FROM system_config WHERE key='review_batch_max'" 2>/dev/null | tr -d '\r')
+T107BAD='{"fail_streak":3,"backoff_sec":0,"batch_max":15}'
+req3 POST "$T107A" /api/admin/config/review "$T107BAD"
+ck3 T107-reject-zero 400 VALIDATION_ERROR 'backoff_sec'
+T107N1=$(dbq "SELECT value FROM system_config WHERE key='review_fail_streak'" 2>/dev/null | tr -d '\r')
+T107N2=$(dbq "SELECT value FROM system_config WHERE key='review_backoff_sec'" 2>/dev/null | tr -d '\r')
+T107N3=$(dbq "SELECT value FROM system_config WHERE key='review_batch_max'" 2>/dev/null | tr -d '\r')
+ckq T107-zero-no-write-1 "$T107O1" "$T107N1"
+ckq T107-zero-no-write-2 "$T107O2" "$T107N2"
+ckq T107-zero-no-write-3 "$T107O3" "$T107N3"
+
+T107OK='{"fail_streak":3,"backoff_sec":600,"batch_max":8}'
+T107SAVE=$(curl -s --max-time 20 $B/api/admin/config/review -H "$T107A" -H "$J" -d "$T107OK")
+ckF T107-save-ok '"success":true' "$T107SAVE"
+ckF T107-save-echo-batch '"batch_max":8' "$T107SAVE"
+
+# 行为跟随：20 段文件工单（pro）在 batch_max=8 下，批量复核必须 ≤8 段且总和=20。
+t103reset
+T107D=$(mktemp -d)
+python3 - "$T107D/uat_t107.txt" <<'EOF'
+import sys
+with open(sys.argv[1], 'w', encoding='utf-8') as f:
+    for i in range(1, 21):
+        f.write(f'UATBATCH item {i} 线索归因与成交漏斗\n')
+EOF
+T107F=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T107D/uat_t107.txt" -F "target_langs=en" -F "mode=pro" --max-time 60)
+ck T107-file-created '"success":true' "$T107F"
+T107ID=$(echo "$T107F" | pv "['ticket']['id']")
+D107=$(waittk "$T98H" "$T107ID")
+ck T107-file-completed '"status":"completed"' "$D107"
+T107B=$(t103stat batches)
+T107OKB=$(python3 -c '
+import json, sys
+raw = sys.argv[1].strip()
+try:
+    b = [int(x) for x in raw.split(",") if x]
+except Exception:
+    b = []
+print("1" if (sum(b) == 20 and b and max(b) <= 8 and 8 in b) else "0")' "$T107B" 2>/dev/null)
+ck T107-batch-cap-followed '^1$' "${T107OKB:-0}"
+
+# ---------- T103–T107 清场：恢复配置 + 删两条 file 工单 + 反验归 0 ----------
+if [ "${T103_HAS:-0}" = "0" ]; then
+  dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else
+  dbcfg stage_models "$T103_ORIG"
+fi
+# 档位恢复：原来没有行就删行；有行则写回原值（空串与"没有行"是两种形态，按原形态还原）。
+for T107K in review_fail_streak review_backoff_sec review_batch_max; do
+  T107V=$(dbq "SELECT value FROM system_config WHERE key='$T107K'" 2>/dev/null | tr -d '\r')
+  T107HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='$T107K'" 2>/dev/null | tr -d '\r')
+  if [ "${T107HAS:-0}" = "0" ]; then
+    dbq "DELETE FROM system_config WHERE key='$T107K'" >/dev/null 2>&1 || true
+  else
+    case "$T107K" in
+      review_fail_streak) dbcfg review_fail_streak "${T107O1:-}";;
+      review_backoff_sec) dbcfg review_backoff_sec "${T107O2:-}";;
+      review_batch_max)   dbcfg review_batch_max "${T107O3:-}";;
+    esac
+  fi
+done
+T103TIDS="$T103ID,$T107ID"
+dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM tickets WHERE id IN ($T103TIDS)" >/dev/null 2>&1 || true
+rm -rf "$T103D" "$T107D"
+t103reset
+T103LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T103TIDS)" 2>/dev/null | tr -d '\r')
+ckq T103-T107-cleanup-gone 0 "${T103LEFT:-x}"
 
 DUR=$(( $(date +%s) - START ))
 echo "==T-PASS=$PASS FAIL=$FAIL DUR=${DUR}s=="

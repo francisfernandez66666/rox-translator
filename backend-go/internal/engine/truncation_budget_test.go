@@ -211,8 +211,15 @@ func TestFeedbackTruncatedOutputKeptFromOverwritingPrevious(t *testing.T) {
 // TestReviewBudgetScalesWithTranslation B 锁的另一半：审校腿预算必须随待审校译文长度放大，
 // 而不是恒 2048（旧写死值）。用一段长译文读假上游收到的 max_tokens 直接断言。
 func TestReviewBudgetScalesWithTranslation(t *testing.T) {
+	// ★ 2026-12-04 D4：本用例数的是**审校调用次数**与它带的预算，不是传输形态。
+	//   假上游只回 JSON，流式那一枪必然回退非流式（一次逻辑调用＝两次 HTTP 往返）——
+	//   关掉流式优先，等值关系"一次审校＝一次上游调用"才继续成立。
+	t.Setenv("REVIEW_STREAM_FIRST", "0")
 	longTr := strings.Repeat("弊社はスマートハードウェアの研究開発に専念します。", 200)
-	want := translateOutputBudget(longTr)
+	// ★ 2026-12-04 D2：审校腿的预算尺子已从"初翻那把"（translateOutputBudget，按源文/行数）
+	//   换成"按待产出译文定档"（reviewBudget：字符 × 16，夹 [1024, 8192]）。
+	//   本条锁的语义不变——**必须随译文放大、不许写死 2048**——只是期望值换成新尺子。
+	want := reviewBudget(longTr)
 	if want <= 2048 {
 		t.Fatalf("夹具没造出足够长的译文，预算读数 %d 未触发放大", want)
 	}

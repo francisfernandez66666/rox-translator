@@ -216,7 +216,15 @@ func (g *gateCtx) check(source, lang, translated string, retry bool, e *Engine, 
 				//   输入只有原文+诊断（TranslateWithFeedback 天然不带初翻）⇒ 不走初翻链路。
 				//   采纳门槛用 fileTranslationUsable（含 P0 骨架判据），与写入点同一把尺子。
 				//   失败不回落初翻——由上层按"回落原文+md 标注"处理（见 applySegmentGates/review_rescue）。
+				// ★ 2026-12-04 C4（四处采纳点之四）：重译腿也一样要过「结构不许变差」这一道。
+				//   它是**另一条腿**（带诊断从源文重译，不经 ReviewTranslation*），
+				//   漏了这里就等于「结构保真只管润色腿、不管重译腿」——下一份单段件会以另一形态复发。
+				//   ⚠️ 基准传**源文**不是旧稿：这一腿的旧稿刚被闸门判为不合格（现网最常见是数字不一致），
+				//   拿它当基准会得出「修正错的数字＝丢事实」的反结论，等于把重译腿整个废掉。
+				//   新稿在这条合取里本来还要过 `gate.RunWithTerms` 的源文级数字/枚举校验，
+				//   这里的源文级结构判定是同一方向的加严。
 				if fixed := e.TranslateWithFeedback(ctx, source, lang, msg, config.StageReview); strings.TrimSpace(fixed) != "" &&
+					reviewOutputKeepsStructure(source, source, fixed) == "" &&
 					e.fileTranslationUsable(ctx, source, fixed, lang) && gate.RunWithTerms(source, lang, fixed, terms).Pass {
 					tr = fixed
 					gr = gate.RunWithTerms(source, lang, tr, terms) // 采纳后重跑闸门，过闸即止
@@ -314,9 +322,12 @@ func (e *Engine) highfreqConsistencyCheck(ctx context.Context, lc, source string
 // applySegmentGates 文件主路径（HandleFile）：对流式分段译文按语言做质量闸门校验。
 // retry=true 时约束闸门首轮不过则带反馈重翻一次（文件交付物如成本表必须保证数字/格式正确，
 // 整改：原「文件不重翻」会导致硬闸失效、错误直接落入成品文件）。
-func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[string]map[string]string, retry bool, texts []string, header string) []string {
+// applySegmentGatesDetailed 是 applySegmentGates 的**带记账**形态：除警告列表外，
+// 还回传文档门禁"按原文回退"的段（供 HandleFile 并入 untranslated）。见 gates.go 底部 C3 段。
+func (e *Engine) applySegmentGatesDetailed(ctx context.Context, langTranslations map[string]map[string]string, retry bool, texts []string, header string) ([]string, *segGateFallback) {
+	fallback := &segGateFallback{Counts: map[string]int{}, Segments: map[string][]string{}}
 	if len(langTranslations) == 0 {
-		return nil
+		return nil, fallback
 	}
 	gc := e.newGateCtx(ctx)
 	// ★ 2026-11-21 用户令「翻译不出的内容要带上下文进复核模型重新翻译」的**闸门侧落点**：
@@ -403,20 +414,119 @@ func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[str
 				}
 			}
 			docReport := translationqa.RunDocument(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc)
+			// docGateTouched 记录本轮真的发生过修复/回退（供 DOC_GATE_BLOCK 应急档判"该不该补阻断"）。
+			docGateTouched := false
+			// ★ 2026-12-04 C3：文档门禁从「发现即整单拒」改成「先确定性修、再按原文回退、最后才拒」。
+			//   现网工单 T20261202163403KCP 就是被一行 `④ 分发` 丢了 `④` 整单驳回的——那一处
+			//   可以纯字符串补回，没理由让客户一份成品都拿不到。只消化 STR-04；其它 P0（行数/
+			//   管道符…）不是确定性可修形态，继续阻断（硬修会造出更坏的结果）。
+			if docGateRepairEnabled() && translationqa.EnumerationBlocked(docReport) {
+				fixedLines, n, bad := repairEnumerationLines(orderedSrc, orderedTr)
+				changed := false
+				fixedAt := make([]int, 0, n)
+				for i := 0; i < len(fixedLines) && i < len(orderedTr); i++ {
+					if fixedLines[i] == orderedTr[i] {
+						continue
+					}
+					orderedTr[i] = fixedLines[i]
+					m[orderedSrc[i]] = fixedLines[i]
+					fixedAt = append(fixedAt, i+1)
+					changed = true
+				}
+				if n > 0 {
+					// ★ 2026-12-04 E2：客户面只说人话（段号 + 发生了什么），内部检查码只进日志。
+					warnings = append(warnings, fmt.Sprintf("%s 枚举序号已回贴 %d 处（第 %s 段）",
+						langLabel(lc), n, joinInts(fixedAt)))
+				}
+				for _, i := range bad {
+					// 回退行**按原文交付**（不是空行、不是坏候选），并计入未译出清单——
+					// 否则客户看到的是「全都译了」，而正文里夹着一行中文（AGENTS §19 族一最坏形态）。
+					orderedTr[i] = orderedSrc[i]
+					m[orderedSrc[i]] = orderedSrc[i]
+					if fallback != nil {
+						fallback.Counts[lc]++
+						fallback.Segments[lc] = append(fallback.Segments[lc], orderedSrc[i])
+					}
+					changed = true
+					// ★ 2026-12-04 E2：同上，客户面不带检查码。
+					warnings = append(warnings, fmt.Sprintf(
+						"%s 第 %d 段枚举序号缺失且无法自动回贴，已按原文保留", langLabel(lc), i+1))
+				}
+				if changed {
+					docReport = translationqa.RunDocument(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc)
+					docGateTouched = true
+				}
+			}
+			blockedAt := make([]int, 0, 2)
 			for _, h := range docReport.Hits {
 				prefix := "文档门禁警告"
 				if h.Severity == "P0" {
 					prefix = "文档门禁阻断"
+					blockedAt = append(blockedAt, h.Line)
 				}
-				warnings = append(warnings, fmt.Sprintf("%s %s %s@%d：%s", langLabel(lc), prefix, h.ID, h.Line, h.Detail))
+				// ★ 2026-12-04 E2：客户面只留「哪一段 + 发生了什么」，检查码与行内偏移
+				//   一律只进日志（运维要能拿 `STR-04@55` 与代码对账，客户不需要）。
+				//   标记词「文档门禁阻断」**必须保留**：`docGateBlockMessage` 靠它识别硬阻断，
+				//   删掉等于把整单阻断功能一起摘了（C3b 的正向对照就是钉这一条）。
+				warnings = append(warnings, fmt.Sprintf("%s %s（第 %d 段）：%s",
+					langLabel(lc), prefix, h.Line, h.Detail))
+				observability.Warn(ctx, "文档级门禁命中",
+					"lang", lc, "check", h.ID, "line", h.Line,
+					"severity", h.Severity, "detail", h.Detail)
+			}
+			// ★ DOC_GATE_BLOCK=1：即使修好了也阻断（"今天先别改交付口径"的应急档）。
+			//   判据是「本轮真的修复/回退过」，不是「警告里有没有文档门禁字样」——
+			//   修好之后 docReport 已经没有命中，用后者会把应急档判成空转（本批单测真踩）。
+			// ★ 2026-12-04 E2：客户面不出现环境变量名与内部档位；标记词「文档门禁阻断」
+			//   仍必须在（`docGateBlockMessage` 的唯一识别依据）。
+			if docGateBlockForced() && docGateTouched {
+				if len(blockedAt) > 0 {
+					warnings = append(warnings, fmt.Sprintf(
+						"%s 文档门禁阻断（第 %s 段）：文档校验未通过，本次未交付", langLabel(lc), joinInts(blockedAt)))
+				} else {
+					warnings = append(warnings, fmt.Sprintf(
+						"%s 文档门禁阻断：文档校验未通过，本次未交付", langLabel(lc)))
+				}
 			}
 		}
 	}
-	return capWarnings(warnings)
+	return capWarnings(warnings), fallback
+}
+
+// segGateFallback 文档门禁"按原文回退"的记账（语言 → 段数与段清单）。
+// 由 applySegmentGatesDetailed 回给 HandleFile 并入 untranslated/untranslated_segments。
+type segGateFallback struct {
+	Counts   map[string]int
+	Segments map[string][]string
+}
+
+// applySegmentGates 保持原签名的薄壳（测试与旧调用点零改动）。
+func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[string]map[string]string, retry bool, texts []string, header string) []string {
+	w, _ := e.applySegmentGatesDetailed(ctx, langTranslations, retry, texts, header)
+	return w
+}
+
+// docGateRepairEnabled 文档门禁「先修再拒」的 kill-switch（默认开）。
+// `DOC_GATE_REPAIR=0|off|false` ⇒ 跳过修复与回退，退回旧的「整单阻断」行为。
+func docGateRepairEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_REPAIR"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// docGateBlockForced 应急档：`DOC_GATE_BLOCK=1` ⇒ 即使修好了也阻断。
+func docGateBlockForced() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_BLOCK"))) {
+	case "1", "on", "true":
+		return true
+	}
+	return false
 }
 
 // docGateBlockMessage 从警告列表里提取文档级门禁的阻断信息。
-// 文档级 BLOCK 必须阻止交付；只在警告里出现是“假绿”，这里把它升级成硬错误。
+// 文档级 BLOCK 必须阻止交付；只在警告里出现是「假绿」，这里把它升级成硬错误。
 func docGateBlockMessage(warnings []string) string {
 	for _, w := range warnings {
 		if strings.Contains(w, "文档门禁阻断") {
@@ -446,6 +556,19 @@ func langLabel(lc string) string {
 		return n
 	}
 	return lc
+}
+
+// joinInts 把段号列表拼成「55」「55、56」这种客户可读形态。
+// ★ 2026-12-04 E2：客户面不出现 `@55` 这类内部偏移写法。
+func joinInts(ns []int) string {
+	if len(ns) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ns))
+	for _, n := range ns {
+		parts = append(parts, strconv.Itoa(n))
+	}
+	return strings.Join(parts, "、")
 }
 
 // capWarnings 限制警告条数，避免大文件产生海量提示。

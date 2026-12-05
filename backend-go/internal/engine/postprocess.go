@@ -717,6 +717,14 @@ func IsSuspectOutput(text string) bool {
 //	    delta 上不做（做了就等于"用户读到一版、成品是另一版"，那是 DEF-P1-05 的本体）。
 //	⚠️ 改这一族任何一层，另一层的等值锁（stream_contract_gate_test.go 的分层等值锁）必须同步。
 func PostProcessTranslation(text, langCode string) string {
+	// ★ 2026-12-04 D7 第 3 道闸（接线点③）：内联思考标签在**任何清洗之前**剥掉。
+	//   有的网关不守 reasoning_content 字段，直接把 `<thought>…</thought>` 塞进正文；
+	//   这类内容一旦进交付物或译文记忆，客户会在成品里读到模型的自我盘算——
+	//   比"没有译文"坏得多。位置必须在 extractContractTranslation 之前：
+	//   标签可能被包在 <t>…</t> 里面，先取契约会把标签留在正文里。
+	//   剥空 ⇒ 后续链按空串走，调用方的可用性判据把它记成 empty（不是"译文是空串"）。
+	text = stripReasoningTags(text)
+
 	// ★ 输出契约白名单提取（2026-09-09）：prompt 要求模型用 <t>…</t> 包裹最终译文，
 	//   命中契约时只取标签内内容——标签外的注释/术语对照块整体丢弃（结构性根治「译文后
 	//   追加讲解」这一类问题，对 zh/zh_hant/ja/ko 等黑名单无法区分注释与正文的目标语同样有效）。

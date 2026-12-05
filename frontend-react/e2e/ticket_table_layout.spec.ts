@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test'
 
-// 超长工单名用于验证中间省略与移动端展开。
+// 超长工单名用于验证中间省略与移动端展开；超长工单号用于验证整串不隐藏。
 const longTitle = 'ROX LEAD-AI 项目立项与实施方案 0901 副本_' + '超长工单名称'.repeat(12) + '.md'
+const longNo = 'T20261124162536Z2G-' + 'EXTRA-LONG-SEGMENT-0123456789'
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -18,7 +19,7 @@ test.beforeEach(async ({ page }) => {
       await route.fulfill({
         contentType: 'application/json',
         body: JSON.stringify({ success: true, tickets: [{
-          id: 1, ticket_no: 'T20261124162536Z2G', title: longTitle, status: 'completed',
+          id: 1, ticket_no: longNo, points_consumed: 42, usage_source: 'ledger', usage_stages: [{ stage: 'ai_initial', status: 'success', points: 30 }, { stage: 'review', status: 'success', points: 12 }], title: longTitle, status: 'completed',
           target_langs: 'en,ru,ar', created_at: '2026-11-24T16:25:00+08:00',
         }] }),
       })
@@ -57,7 +58,26 @@ test('桌面操作列固定右侧，名称中间省略且悬停可见全文', as
   await expect(name).toContainText('…')
 
   const row = name.locator('xpath=ancestor::tr')
-  const op = row.locator('td').nth(6)
+  const op = row.locator('td').nth(7)
+
+  // 工单号整串渲染、不靠省略号藏尾部；标题与 DOM 文本都必须是完整号
+  const no = page.getByTestId('tk-ticket-no')
+  await expect(no).toHaveText(longNo)
+  await expect(no).toHaveAttribute('title', longNo)
+  const noStyle = await row.locator('td').first().evaluate((td) => {
+    const s = getComputedStyle(td)
+    return { whiteSpace: s.whiteSpace, textOverflow: s.textOverflow, overflow: s.overflow }
+  })
+  expect(noStyle, JSON.stringify(noStyle)).toEqual({ whiteSpace: 'normal', textOverflow: 'clip', overflow: 'visible' })
+  // 积分消耗列读工单账本汇总 points_consumed，点击可展开阶段明细
+  await expect(page.getByTestId('tk-row-points')).toHaveText('42')
+  await page.getByTestId('tk-row-points').click()
+  await expect(page.getByTestId('tk-usage-dialog')).toBeVisible()
+  await expect(page.getByTestId('tk-usage-total')).toHaveText('42')
+  await expect(page.getByTestId('tk-usage-stage')).toHaveCount(2)
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('tk-usage-dialog')).toBeHidden()
+
   const geometry = await page.locator('.tk-table').evaluate((wrap) => {
     const table = wrap.querySelector('table')!
     const opCell = table.querySelector('tbody tr td:last-child') as HTMLElement
@@ -98,7 +118,7 @@ test('移动端点击名称展开全文，操作按钮保持可见', async ({ pa
   await expect(name).toHaveAttribute('aria-expanded', 'true')
   await expect(name).toHaveText(longTitle)
   const row = name.locator('xpath=ancestor::tr')
-  await expect(row.locator('td').nth(6).getByRole('button').first()).toBeVisible()
+  await expect(row.locator('td').nth(7).getByRole('button').first()).toBeVisible()
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   expect(overflow).toBeLessThanOrEqual(1)
 })

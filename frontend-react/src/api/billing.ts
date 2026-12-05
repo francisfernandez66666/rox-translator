@@ -483,3 +483,51 @@ export async function adminChatSegTiersSave(
     method: 'POST', headers: authHeaders(), body: JSON.stringify(data),
   }))
 }
+
+// ============================================================================
+// ★ 2026-12-04「全量译出与复核腿存活」批 D6：复核腿三档的超管配置口
+// （后端＝internal/api/review_config.go，形制照 text-lines／chat-segments）。
+// 三键对应 system_config 的 review_fail_streak（复核模型连续几轮零产出即进冷却）、
+// review_backoff_sec（冷却窗口秒数，窗口内一次都不拨、到期自己再试）、
+// review_batch_max（批量复核单批段数上限）。
+// 为什么必须能配：现网复核腿因上游长响应/限流经常整轮零产出，而"多久之内别再拨"
+// 与"一批多少段"只能由运营按当天上游形态收口；写死在代码里等于调档必须发版。
+// 口径红线：**这一族没有 0 档语义**（0 同时表示"立刻重试"与"永不再试"，必然打架）；
+// 关熔断的唯一出口是独立 env REVIEW_BACKOFF_OFF=1。区间 1~10 / 1~3600 / 5~20 由后端
+// 白名单与读侧钳位共同决定，前端只做同区间预拦、不写第二份判据
+// （跨侧等值＝src/lib/reviewTiers.crossSide.lock.test.ts）。
+// tiers＝读侧钳位后的**生效值**；stored＝库内原值。两者不同必须在界面上看得出来。
+// ============================================================================
+
+// 字段名与合法区间的唯一出处在 src/lib/reviewTiers.ts（那里写了为什么要放纯模块）。
+import { type ReviewTierField } from '@/lib/reviewTiers'
+
+export {
+  REVIEW_TIER_FIELDS,
+  REVIEW_TIER_CONFIG_KEYS,
+  REVIEW_TIER_RANGES,
+  REVIEW_TIER_DEFAULTS,
+  type ReviewTierField,
+} from '@/lib/reviewTiers'
+
+/** 复核档位快照（生效值 / 库内原值 / 代码缺省 / 区间，四态都要有：界面据此区分"配了"与"走缺省"） */
+export interface ReviewTiersCfg {
+  tiers?: Partial<Record<ReviewTierField, number>>
+  stored?: Record<string, string>
+  defaults?: Partial<Record<ReviewTierField, number>>
+  ranges?: Partial<Record<ReviewTierField, [number, number]>>
+}
+
+/** 管理台：回显三档复核配置的生效值（读侧钳位后的可信值）＋库内原值＋代码缺省＋区间 */
+export async function adminReviewTiers(): Promise<AdminResp & ReviewTiersCfg> {
+  return bizResp(() => request('/api/admin/config/review', { headers: authHeaders() }))
+}
+
+/** 管理台：保存三档复核配置（必须一次交齐）；传 { reset: true } 则清空回代码缺省 */
+export async function adminReviewTiersSave(
+  data: Partial<Record<ReviewTierField, number>> & { reset?: boolean },
+): Promise<AdminResp & ReviewTiersCfg> {
+  return bizResp(() => request('/api/admin/config/review', {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify(data),
+  }))
+}

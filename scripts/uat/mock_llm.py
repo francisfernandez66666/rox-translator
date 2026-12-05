@@ -17,7 +17,7 @@
 #   - embeddings：确定性伪向量（1024 维，L2 归一化），用于 KB 检索链路
 # 用法：python3 mock_llm.py [port]   # 默认 8901
 # ============================================================================
-import json, re, hashlib, math, sys
+import json, re, hashlib, math, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NUM = re.compile(r'^(\s*)(\d+)([.、\)])\s*(.*)$')
@@ -44,6 +44,55 @@ UAT_TRIGGER_PAYLOADS = (
     ('UATNUMEQ', 'Price 650,000–1,200,000'),
     ('UATNUMNE', 'Price 650,000–1,300,000'),
 )
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-04 复核腿存活批（T104–T107）的定点触发器
+#
+# 与 UAT_TRIGGER_PAYLOADS 同一纪律：按「提示词锚点 + 源文标记」分派，只影响命中那一条请求，
+# 通用 `TranslatedEN item <md8>` 形态一字不动（矩阵里几十条老锁认的就是它）。
+#   UATREVKEEP —— 初翻保留 `④`，审校腿故意丢掉 `④`。C4 结构闸（reviewOutputKeepsStructure）
+#                 必须拒掉这份审校稿、交付物保留 `④`；若结构闸失守，`④` 会从成品里消失。
+#   UATREASON  —— 两条腿都回正常正文；审校腿另走 SSE 思考帧（见 do_POST / _send_sse），
+#                 思考串绝不许出现在交付物里（D1 隔离），但字符数必须进 /metrics（D1 观测）。
+#   UATBUDGET  —— 仅审校腿，**每次拨号**都回 finish=length + 空正文 + completion≈95% 预算，
+#                 于是 reviewDial 的 2× 加宽重拨也拿不到正文，最终原因码必为 budget_exhausted。
+# ---------------------------------------------------------------------------
+REVKEEP = 'UATREVKEEP'
+REVREASON = 'UATREASON'
+REVBUDGET = 'UATBUDGET'
+#   UATDOCGATE —— 文档门禁（he）的定点夹具：源段带 `④`，桩回的希伯来语**故意不带 `④`**
+#                 且**一个数字都不带**（带数字会先撞 SRC-02a「译文多出原文没有的数字」，
+#                 那样 T103 测到的就不是枚举回贴这条腿了）。修复腿必须把 `④` 回贴到行首。
+DOCGATE = 'UATDOCGATE'
+DOCGATE_HE = 'הפצה של לידים'
+# 思考链正文：**刻意带一个可 grep 的字面**，交付物里出现即 T105 判红。
+REASONING_TEXT = 'REASONING-SHOULD-NOT-APPEAR '
+
+# 拨号/批量段数统计（T106/T107 的观测面）。ThreadingHTTPServer 会并发处理请求，
+# 计数器必须加锁；只记聚合读数，不记源文/译文（与 mock 一贯的"不回抄客户资料"同口径）。
+_STATS_LOCK = threading.Lock()
+_STATS = {'dials': {}, 'batches': []}
+
+
+def _stat_dial(key):
+    with _STATS_LOCK:
+        _STATS['dials'][key] = _STATS['dials'].get(key, 0) + 1
+
+
+def _stat_batch(n):
+    with _STATS_LOCK:
+        _STATS['batches'].append(n)
+
+
+def _stats_snapshot():
+    with _STATS_LOCK:
+        return {'dials': dict(_STATS['dials']), 'batches': list(_STATS['batches'])}
+
+
+def _stats_reset():
+    with _STATS_LOCK:
+        _STATS['dials'] = {}
+        _STATS['batches'] = []
 
 # ---------------------------------------------------------------------------
 # ★ 0AR 第 8 波（㊶）· 译文脚本纯度触发器（UAT T70 段的耗材，别的段一个都不碰）
@@ -184,6 +233,34 @@ def uat_pin(line):
     return None
 
 
+def rev_response(kind, text):
+    """T104/T105 复核腿触发器：命中即**整串**回包（不逐行套载荷）。
+
+    为什么整串：这两档要观测的是「初翻与审校是两份不同的稿」，
+    逐行载荷会把审校腿也折成同一份 md5 形态，C4 结构闸就没有可判的差异。
+    """
+    if REVKEEP in text:
+        if kind == 'review':
+            # 审校稿丢掉 `④`：C4 必须拒掉它，交付物保留初翻那一份。
+            return 'UATREV-BODY Distribution of leads'
+        return 'UATREV-KEPT ④ Distribution of leads'
+    if REVREASON in text:
+        if kind == 'review':
+            return 'UATREASON-REV reviewed body kept'
+        return 'UATREASON-INIT initial body kept'
+    return None
+
+
+def docgate_payload(body):
+    """T103 文档门禁夹具：命中 UATDOCGATE 时回一条**不带 `④`、不带数字**的希伯来语正文。
+
+    为什么必须整串定点回包、且刻意丢掉 `④`：T103 要观测的正是「模型译得可用、但把枚举序号弄丢了」
+    这条现网形态（工单 T20261202163403KCP 的真实成因）。用通用 `TranslatedEN item <md8>` 载荷
+    会在 md5 里随机带数字，先撞 SRC-02a（译文多出原文没有的数字），把判据引到另一条腿上。
+    """
+    return DOCGATE_HE if DOCGATE in body else None
+
+
 def fake_translate(text, prompt_all=''):
     kind = prompt_kind(text)
     pinned = purity_response(kind, text)
@@ -198,6 +275,8 @@ def fake_translate(text, prompt_all=''):
             # 批量腿：标记必须原样保留，只换标记体内的正文（契约见上方 BATCH_MARK 注释）
             body = b.group(3)
             pinned = uat_pin(body)
+            if pinned is None:
+                pinned = docgate_payload(body)
             inner = (pinned if pinned is not None else
                      ('<target>UAT-PSEUDO-CLEANSSED></target>' if 'UATPSEUDO' in body
                       else payload(body)))
@@ -206,6 +285,8 @@ def fake_translate(text, prompt_all=''):
         m = NUM.match(line)
         if m:
             pinned = uat_pin(m.group(4))
+            if pinned is None:
+                pinned = docgate_payload(m.group(4))
             if pinned is not None:
                 # 编号前缀属于源文件骨架，必须逐字保留（否则结构观测会先红在别的维上）
                 out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {pinned}")
@@ -219,6 +300,8 @@ def fake_translate(text, prompt_all=''):
                 out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {payload(m.group(4))}")
         elif line.strip():
             pinned = uat_pin(line)
+            if pinned is None:
+                pinned = docgate_payload(line)
             if pinned is not None:
                 out.append(pinned)
             elif 'UATPSEUDO' in line:
@@ -240,6 +323,20 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    # ★ 2026-12-04 T106/T107 的观测面：GET /uat/stats 出聚合读数，DELETE /uat/stats 清零。
+    #   刻意只暴露计数（拨号次数、批量段数），不含源文/译文/提示词——
+    #   mock 的日志本来就静默，这里也不该成为客户资料的第二个落点。
+    def do_GET(self):
+        if self.path.endswith('/uat/stats'):
+            return self._send(_stats_snapshot())
+        self._send({'error': 'not found'}, 404)
+
+    def do_DELETE(self):
+        if self.path.endswith('/uat/stats'):
+            _stats_reset()
+            return self._send({'ok': True})
+        self._send({'error': 'not found'}, 404)
+
     # _send_sse —— 流式回执（★ 2026-11-01 DEF-P1-04/05 批新增）。
     # 为什么桩必须认 `stream:true`：客户端（llm.Client.StreamChat）在 **Content-Type 不是
     #   text/event-stream 时直接判"端点不支持流式"**，于是引擎走"透明回退非流式"那一档——
@@ -250,7 +347,7 @@ class H(BaseHTTPRequestHandler):
     # 分片形态照客户端的解析口径来（`data:` 前缀 + choices[].delta.content + 尾包 usage +
     #   `data: [DONE]`），**按固定字节宽度切**而不是按词切：客户端要的是"多帧增量"这个形状，
     #   按空格切会在"源文本身是英文"那条回显支上退化成很少的帧。
-    def _send_sse(self, content, pt, ct):
+    def _send_sse(self, content, pt, ct, reasoning='', finish='stop', reasoning_tokens=0):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
@@ -259,16 +356,28 @@ class H(BaseHTTPRequestHandler):
         def frame(obj):
             self.wfile.write(('data: ' + json.dumps(obj, ensure_ascii=False) + '\n\n').encode('utf-8'))
 
+        # ★ 2026-12-04 D1：思考帧按 `delta.reasoning_content` 推下去，客户端只累计长度、
+        #   绝不拼进正文（T105 就是靠这个形态证明隔离生效）。
+        if reasoning:
+            for i in range(0, len(reasoning), 96):
+                frame({'id': 'mock-stream', 'object': 'chat.completion.chunk',
+                       'choices': [{'index': 0,
+                                    'delta': {'reasoning_content': reasoning[i:i + 96]},
+                                    'finish_reason': None}]})
         step = 24
-        chunks = [content[i:i + step] for i in range(0, len(content), step)] or ['']
+        chunks = [content[i:i + step] for i in range(0, len(content), step)]
         for piece in chunks:
             frame({'id': 'mock-stream', 'object': 'chat.completion.chunk',
                    'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})
         frame({'id': 'mock-stream', 'object': 'chat.completion.chunk',
-               'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})
+               'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}]})
         # 尾包 usage（客户端读 prompt/completion/cached；include_usage 在请求里带上了 ⇒ 必须给）
+        usage = {'prompt_tokens': pt, 'completion_tokens': ct, 'total_tokens': pt + ct}
+        if reasoning_tokens:
+            # D8：单列思考 token，客户端按 max(completion, reasoning) 计费。
+            usage['completion_tokens_details'] = {'reasoning_tokens': reasoning_tokens}
         frame({'id': 'mock-stream', 'object': 'chat.completion.chunk', 'choices': [],
-               'usage': {'prompt_tokens': pt, 'completion_tokens': ct, 'total_tokens': pt + ct}})
+               'usage': usage})
         self.wfile.write(b'data: [DONE]\n\n')
         self.wfile.flush()
 
@@ -297,8 +406,42 @@ class H(BaseHTTPRequestHandler):
             #   而 prompt_kind/purity_response 两条判腿逻辑**照旧只看 last**，
             #   免得把分腿锚点的射程悄悄扩进系统提示词、改变定点触发腿的判定结果。
             all_text = '\n'.join(str(m.get('content', '')) for m in msgs if isinstance(m, dict))
+            kind = prompt_kind(last)
+            # ★ 2026-12-04 T107：记录每个**批量审校**请求的段数（锚点是 reviewBatchPrompt 的
+            #   「下面是 N 条…」）。只认 review 腿——初翻/重翻提示词里没有这句，混进来会让
+            #   T107 的 [8,8,4] 读数被别的腿污染。
+            if kind == 'review':
+                # ★ 2026-12-04 T104：每一次**审校腿拨号**各记一次（单段与批量都算）。
+                #   它证明"复核腿真的被拨过"——只看成品保留 `④` 无法区分
+                #   「C4 拒掉了坏润色稿」与「复核腿压根没跑」，那正是假绿的两条出路。
+                _stat_dial('review')
+                mb = re.search(r'下面是 (\d+) 条', last)
+                if mb:
+                    _stat_batch(int(mb.group(1)))
+            # ★ 2026-12-04 T106：预算耗尽。**每一次拨号**都回 finish=length + 空正文 +
+            #   completion≈95% 预算（与 reviewFailureReason 的判据同尺），于是 reviewDial
+            #   的 2× 加宽重拨也拿不到正文，最终原因码必为 budget_exhausted。
+            #   只认审校腿：初翻腿拿到空正文会把整单打成"未译出"，那是另一个缺陷。
+            if REVBUDGET in all_text and kind == 'review':
+                _stat_dial('budget')
+                budget = int(req.get('max_tokens') or 0)
+                used = (budget * 95 // 100) if budget > 0 else 1024
+                if req.get('stream'):
+                    return self._send_sse('', 120, used, reasoning=REASONING_TEXT * 24,
+                                          finish='length', reasoning_tokens=used)
+                return self._send({
+                    'id': 'mock-budget', 'object': 'chat.completion',
+                    'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': ''},
+                                 'finish_reason': 'length'}],
+                    'usage': {'prompt_tokens': 120, 'completion_tokens': used,
+                              'total_tokens': 120 + used,
+                              'completion_tokens_details': {'reasoning_tokens': used}},
+                })
             judge_reply = judge_response(all_text)
-            if judge_reply is not None:
+            rev_reply = rev_response(kind, last)
+            if rev_reply is not None:
+                content = rev_reply
+            elif judge_reply is not None:
                 content = judge_reply
             else:
                 product_reply = product_fact_response(all_text)
@@ -308,10 +451,21 @@ class H(BaseHTTPRequestHandler):
             # ★ 2026-11-01：`stream:true` 必须回 SSE（口径与为什么不回 JSON 那条见 _send_sse 的注释）。
             #   非流式请求**一律保持原形状**——A7/B2/B3/T34/T47 那几十条锁认的就是这个 JSON 体。
             if req.get('stream'):
+                # ★ 2026-12-04 T105：只有审校腿带思考帧；思考串绝不进正文（D1 隔离），
+                #   但字符数要进 /metrics（D1 观测），且尾包带上 reasoning_tokens（D8 计费）。
+                if REVREASON in all_text and kind == 'review':
+                    _stat_dial('reason')
+                    return self._send_sse(content, pt, ct, reasoning=REASONING_TEXT * 200,
+                                          reasoning_tokens=max(1, ct))
                 return self._send_sse(content, pt, ct)
+            msg = {'role': 'assistant', 'content': content}
+            if REVREASON in all_text and kind == 'review':
+                # 非流式回退（REVIEW_STREAM_FIRST=0）也要带思考字段：CallChat 按 D1 只认正文。
+                _stat_dial('reason')
+                msg['reasoning_content'] = REASONING_TEXT * 200
             return self._send({
                 'id': 'mock-1', 'object': 'chat.completion',
-                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': content},
+                'choices': [{'index': 0, 'message': msg,
                              'finish_reason': 'stop'}],
                 'usage': {'prompt_tokens': pt, 'completion_tokens': ct, 'total_tokens': pt + ct},
             })

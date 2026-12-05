@@ -26,8 +26,20 @@ import (
 )
 
 // newTestClient 构建测试用 Client（独立 cfg，互不污染全局）。
+//
+// ★ 2026-12-05 补：测试必须**自钉代理环境**。本机（以及 CI 容器）常带
+// `HTTP_PROXY/HTTPS_PROXY`，而 NewClient 为支持公司内网显式代理会把它们直接装进
+// Transport（`http.ProxyURL` 不认 NO_PROXY）。于是 httptest 的 127.0.0.1 假端点会被
+// 代理走，流式腿收到的 Content-Type 变成代理的 application/json，
+// `TestReasoningBillingBothLegsAgree` 会红成"端点不支持流式"——**这是测试环境漏进来，
+// 不是产品缺陷**。这里用 t.Setenv 在本用例作用域内清空三档代理变量：
+//   - t.Setenv 只影响当前测试及其子测试，结束后自动恢复，不会污染同包其它用例；
+//   - 必须清 PROXY_URL（NewClient 的第一优先档），只清 HTTP(S)_PROXY 不够。
 func newTestClient(t *testing.T, mutate func(*config.Config)) *Client {
 	t.Helper()
+	for _, k := range []string{"PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(k, "")
+	}
 	cfg := config.Default()
 	if mutate != nil {
 		mutate(cfg)

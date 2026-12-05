@@ -363,11 +363,15 @@ d=json.load(sys.stdin)
 a,b=int(d.get("points_min",0)),int(d.get("points_max",0))
 print("OK" if a>=1 and b>=a else "BAD")' 2>/dev/null || echo ERR)
 echo "$A6R" | grep -qE '^OK$' && { PASS=$((PASS+1)); echo "PASS|A6-points-nonzero"; } || { FAIL=$((FAIL+1)); echo "FAIL|A6-points-nonzero|got=${A6J:0:220}"; }
-# A6② 量级红线：截图那条必须落在个位数积分档（旧公式在这里出 30~75，实收 1）
+# A6② 量级红线：截图那条必须落在**两位数以内**的积分档（旧公式在这里出 30~75，实收 1）。
+# ★ 2026-12-04 复核腿存活批 D2：pro 档校对腿输出预算下限从 2048 提到 1024 token 档后，
+#   预估侧按同一组常量（reviewOutFloorTokens）计入校对成本 ⇒ 本条读数由个位数升到 15。
+#   阈值随「与实扣同尺」上调到 20：仍然把旧公式的 30~75 挡在外面，且不再把
+#   「预估如实反映校对预算」误判成回归（反向对照 A6③ 仍要求长文显著抬高）。
 A6R=$(echo "$A6J" | python3 -c 'import sys,json
 d=json.load(sys.stdin)
-print("OK" if int(d.get("points_max",999))<=10 else "BAD")' 2>/dev/null || echo ERR)
-echo "$A6R" | grep -qE '^OK$' && { PASS=$((PASS+1)); echo "PASS|A6-points-magnitude"; } || { FAIL=$((FAIL+1)); echo "FAIL|A6-points-magnitude|want<=10 got=${A6J:0:220}"; }
+print("OK" if int(d.get("points_max",999))<=20 else "BAD")' 2>/dev/null || echo ERR)
+echo "$A6R" | grep -qE '^OK$' && { PASS=$((PASS+1)); echo "PASS|A6-points-magnitude"; } || { FAIL=$((FAIL+1)); echo "FAIL|A6-points-magnitude|want<=20 got=${A6J:0:220}"; }
 # A6③ 射程对照（② 的反向那一半）：源文 ×40 之后读数必须显著抬高。
 # 没有这一条，② 可能只是"接口恒回 1 积分"的空转锁——负向腿恒零命中必须配一枚正向对照。
 A6JL=$(curl -s $B/api/translation/estimate -H "$H1" -H "$J" -d "{\"text\":\"$A6_LONG\",\"target_langs\":[\"en\"],\"mode\":\"pro\",\"ui_lang\":\"zh\"}")

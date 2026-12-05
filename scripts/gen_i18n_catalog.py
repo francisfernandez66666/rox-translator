@@ -27,6 +27,7 @@ T = {
 "权限不足": "Insufficient permission",
 "权限项或角色等级不合法": "Invalid permission item or role level",
 "未登记的维护开关键": "Unregistered maintenance switch key",
+"layer=1 硬闸词条禁止经管理台修改（TM 不同步）；请用清洗 job 或采集自动闸": "layer=1 hard-gate terms cannot be modified in the admin console (TM is not synced); use the cleanup job or the automated scrape gate",
 "开关值只能是 0 或 1": "Switch value must be 0 or 1",
 "仅支持 GET": "GET only",
 "识别接口只支持 POST": "This endpoint only supports POST",

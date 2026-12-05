@@ -126,6 +126,30 @@ else
   FAILN=$((FAILN+1))
 fi
 
+# ★ 2026-12-04 全量译出与复核腿存活批（工单 T20261202163403KCP 复盘）：
+#   按方案 §5 断言清单逐族登记。三条必跑腿（方案 §5 末段点名）：
+#     ① 单标记回贴（T103 的确定性修法）；② 润色丢结构不采纳（C4 四处采纳点）；
+#     ③ 批量复核流式（15 段可解析）。
+run "12-04:枚举严格档+单源" ./internal/gate/ ./internal/translationqa/ -run 'TestEnumeration|TestCheckEnumerationKeepStrict|TestLeadingEnumeration'
+run "12-04:文档门禁修复/回退" ./internal/engine/ -run 'TestRepairEnumerationLines|TestRepairThenDocumentGatePasses|TestApplySegmentGatesRepairsAndAccounts|TestApplySegmentGatesDocGateBlockForced|TestApplySegmentGatesRepairKillSwitch|TestDocGateBlockMessage'
+run "12-04:润色丢结构不采纳" ./internal/engine/ -run 'TestReviewOutputKeepsStructure|TestReviewTranslationDropsStructureLosingPolish|TestReviewTranslationBatchDropsStructureLosingEntry|TestReviewBatchSafeKeepsMarker|TestReviewStructureGuardWiredAtFourAdoptionPoints'
+run "12-04:复核预算/原因码/重拨" ./internal/engine/ -run 'TestReviewBudget|TestReviewFailureReasonOrder|TestReviewDial|TestReviewCooling|TestReviewTierOrder|TestReviewBatchMaxChunking'
+run "12-04:复核流式/健康/熔断" ./internal/engine/ -run 'TestReviewStream|TestReviewHealth|TestReviewBreaker'
+run "12-04:思考隔离与计费" ./internal/llm/ -run 'TestReasoning|TestEffectiveCompletion|TestStreamChat|TestCallChatBills|TestStreamAndCallChatCarrySameExtras'
+run "12-04:复核档位接口" ./internal/api/ -run 'TestReviewCfg'
+run "12-04:段失败落库/账本" ./internal/store/ ./internal/engine/ -run 'TestSegmentFailures|TestSegFail|TestSegRescue|TestSegmentFrag'
+run "12-04:可用性与告警文案" ./internal/engine/ -run 'TestUsability|TestGateWarnings|TestIsTranslationUsable|TestNoIsTranslationUsable'
+
+# 复核档位前端跨侧锁（字段/键/区间/缺省与后端等值）＋管理台渲染序。
+if (cd "$REPO_ROOT/frontend-react" && npx vitest run src/lib/reviewTiers.crossSide.lock.test.ts src/components/admin/PlansP.review.dom.test.tsx >"$TV_COMPARE_LOG" 2>&1); then
+  PASS=$((PASS+1))
+  printf '%s\n' "OK:12-04:复核档位前端跨侧锁"
+else
+  echo "FAIL:12-04:复核档位前端跨侧锁"
+  tail -12 "$TV_COMPARE_LOG"
+  FAILN=$((FAILN+1))
+fi
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

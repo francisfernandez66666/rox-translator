@@ -224,7 +224,7 @@ func RunWithTerms(source, target, translation string, terms []TermRequirement) *
 	//   缺失任一号、或某号在译侧出现次数多于源侧 ⇒ 不通过（现网实证：希伯来语第 66 行
 	//   源 ①–⑥ 被交付成 ①–⑤ 且 ⑤ 重复，⑥ 整条丢失）。译侧多出源侧没有的号只记读数、不判死。
 	//   不适用（源侧无标记/某族不足 2 个）时**不产生 Check 项**，普通文本零影响。
-	if ec := checkEnumerationKeep(source, tr); ec != nil {
+	if ec := checkEnumerationKeep(source, tr, enumerationLooseApplicable); ec != nil {
 		res.Checks = append(res.Checks, *ec)
 		if !ec.Pass {
 			res.Pass = false

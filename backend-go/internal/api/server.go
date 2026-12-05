@@ -576,6 +576,7 @@ func (s *Server) routesBilling() {
 	// ★ 2026-10-26 裁决九-4：逐行翻译两条档位（补译轮数／上游断早停连续数）给运营配的口子。
 	//   形态照 est-tokens（白名单枚举 + 校验先行整批落库），不新造页面、不开第二套 KV 编辑面。
 	s.mux.HandleFunc("/api/admin/config/text-lines", s.handleAdminTextLineConfig)
+	s.mux.HandleFunc("/api/admin/config/review", s.handleAdminReviewConfig)
 	// ★ 2026-11-01 DEF-P1-05 B2：即时翻译分段两条档位（走不走分段／分段形态总积分上限）给运营配的口子。
 	//   同一形态照 text-lines／est-tokens（白名单枚举＋校验先行整批落库），不新造页面；
 	//   与那一族的**唯一判据差异**是这一族 0 是真实档位（关分段＝0，不设上限＝0），见该文件头 ①②③。
@@ -1012,6 +1013,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.Engine != nil {
 		onboardDraftWord = s.Engine.OnboardDraftHealthWord(r.Context())
 	}
+	// ★ 2026-12-04 复核腿状态词（D6）：五档（off/degraded/backoff/ok/unknown）。
+	//   启动早期 Engine 未装配时报 unknown（不判），与"没配"（degraded）必须不同形。
+	reviewWord := "unknown"
+	if s.Engine != nil {
+		reviewWord = s.Engine.ReviewHealth(r.Context())
+	}
 	// 结构腿读数一次取齐（内部有 TTL 缓存，但同一份响应里没必要拨两次）。
 	structureWord, structureEngine := fileproc.StructureHealthWord(r.Context())
 	writeJSON(w, 200, map[string]interface{}{
@@ -1048,6 +1055,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		//   off＝env 主动关（正常态）；degraded＝配了但取不到模型（该有人去修）；两者不许合成一个词。
 		//   同 #42 口径：只出状态词，不出 base/model/Key。
 		"ocr_fix": ocrFixWord,
+		// ★ 2026-12-04 复核腿状态词（off/degraded/backoff/ok/unknown，D6）：
+		//   答的是"这一单的润色会不会真发生"。五档动作各不相同（degraded＝去配第 ② 张卡、
+		//   backoff＝等冷却到期），合成一个词会让排障的人对着没配的档去抬超时。
+		//   同 #42 口径：只出状态词，绝不出 base/model/Key（本端点匿名可达）。
+		"review": reviewWord,
 		// ★ 2026-11-07 引导页「自由描述 → 候选字段」判定腿（ok / degraded，两档动作不同）。
 		"onboard_draft": onboardDraftWord,
 		// ★ 2026-10-28 主方案 L2：轻量语种识别就绪位与引擎名（只服务报表/归因，翻译链零依赖）。

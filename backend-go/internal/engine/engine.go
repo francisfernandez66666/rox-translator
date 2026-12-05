@@ -19,6 +19,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,6 +88,14 @@ type Engine struct {
 	//   状态只留内存（不落库：落库＝运营换了模型，库里那份冷却还继续押着新的不发）。
 	ocrFixBreakMu sync.Mutex
 	ocrFixBreak   *Breaker
+
+	// ★ 2026-12-04 D6：复核/改写腿的**零产出熔断**（与 ocr_fix 同形、彼此独立）。
+	//   现网实证（工单 T20261202163403KCP）：复核档连续 39 轮「改写腿不可用」，
+	//   每一轮都要等满 40–125 秒才收手 ⇒ 同一份文档白烧几十分钟，而客户只看到"被阻断"。
+	//   ⇒ 连续失败后先冷却，窗口内直接走初翻（保上一版），到期自己再试一次。
+	//   与主模型 breaker、ocrFixBreak 三者互不牵连：哪一条腿坏了都不该把别的腿一起熔断。
+	reviewBreakMu sync.Mutex
+	reviewBreak   *Breaker
 
 	// ★ 错误率监控：记录最近 N 次 LLM 调用成败（看门狗/告警用）
 	errMu      sync.Mutex
@@ -1238,32 +1247,48 @@ func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang
 	}
 	messages := []map[string]string{{"role": "user", "content": prompt}}
 	base, key, model := e.resolveModel(ctx)
+	// ★ 2026-12-04 D6：复核腿处于零产出冷却窗口时**不拨阶段模型**，直接用初翻模型改写。
+	//   为什么不是"整条腿都不拨"：这一腿的价值是「带着驳回意见/语境再翻一次」，
+	//   阶段模型只是载体——把它熔断掉不该连救援能力一起停掉（那会把"复核坏了"
+	//   放大成"这一段永远译不出"）。冷却只作用于**阶段模型**这一个上游。
+	dialedStage := false
 	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
-		base, key, model = b2, k2, m2
+		if stage != config.StageAIInitial && e.reviewCooling() {
+			observability.Warn(ctx, "复核腿处于冷却窗口，本轮直接用初翻模型改写", "lang", targetLang, "stage", stage)
+		} else {
+			base, key, model = b2, k2, m2
+			dialedStage = true
+		}
 	}
-	content, finishReason, err := e.LLM.CallChat(ctx, base, key, model, messages, translateOutputBudget(zhText), false, e.Cfg.FallbackTemp)
-	if (err != nil || strings.TrimSpace(content) == "") && stage != config.StageAIInitial {
+	// ★ 2026-12-04 D2：改写腿与复核腿共用同一把「按待产出文本定档」的预算尺子
+	//   （旧形态沿用初翻的 translateOutputBudget，短文本档只有 2048，思考链一烧就没正文）。
+	//   REVIEW_REASONING_ALLOWANCE=0 时回落到该腿改造前的旧预算。
+	budget := reviewBudgetFor(zhText, translateOutputBudget(zhText))
+	// ★ 2026-12-04 D4：这条腿本来没有前端 sink，装上丢弃 sink 走流式，
+	//   绕开 60s 响应头超时（REVIEW_STREAM_FIRST=0 可退回纯非流式）。
+	rctx := reviewStreamCtx(ctx)
+	content, _, err, budget, reason := e.reviewDial(rctx, base, key, model, messages, budget)
+	stageOK := reason == ""
+	if reason != "" && stage != config.StageAIInitial {
 		// ★ 2026-11-21：复核阶段不可用 ⇒ 回落到初翻模型、带着**同一条驳回意见与同一份语境**再试一次。
 		// 取舍：这一腿的全部价值是「带反馈/带语境再翻一次」，阶段模型只是载体；
 		// 而阶段模型是运营配的、可能失效（现网实证：theturbo 返回 401「Incorrect API key provided」，
 		// 高频词判定那条 WARN 是同一根因）——让一个配置项把整条质量腿**静默关掉**，
 		// 比多花一次调用坏得多：屏幕上只有"质量没变好"，没有任何读数指向它（AGENTS §一·12）。
 		// 只回落一次；采纳仍由调用方那一把尺子判（换腿不是换尺子）。
-		observability.Warn(ctx, "复核模型改写腿不可用，回落初翻模型重试", "lang", targetLang, "stage", stage, "err", fmt.Sprint(err))
+		observability.Warn(ctx, "复核模型改写腿不可用，回落初翻模型重试",
+			"lang", targetLang, "stage", stage, "reason", reason, "err", errText(err))
 		base, key, model = e.resolveModel(ctx)
-		content, finishReason, err = e.LLM.CallChat(ctx, base, key, model, messages, translateOutputBudget(zhText), false, e.Cfg.FallbackTemp)
+		content, _, err, budget, reason = e.reviewDial(rctx, base, key, model, messages, budget)
 	}
-	if err != nil {
-		observability.Warn(ctx, "译文改写腿调用失败，保留上一版译文", "lang", targetLang, "stage", stage, "err", fmt.Sprint(err))
-		return ""
+	// ★ 2026-12-04 D6：只有**真拨过阶段模型**才记熔断账（初翻模型那一档不算复核腿的成败）。
+	if dialedStage {
+		e.reviewNoteOutcome(ctx, stageOK, reason)
 	}
-	if strings.TrimSpace(content) == "" {
-		observability.Warn(ctx, "译文改写腿返回空产物，保留上一版译文", "lang", targetLang, "stage", stage)
-		return ""
-	}
-	if finishReason == "length" {
-		observability.Warn(ctx, "译文改写腿产物被上游截断（finish_reason=length），已丢弃改写结果保留上一版",
-			"lang", targetLang, "stage", stage, "out_bytes", len(content), "budget", translateOutputBudget(zhText))
+	if reason != "" {
+		observability.Warn(ctx, "译文改写腿不可用，保留上一版译文",
+			"reason", reason, "lang", targetLang, "stage", stage,
+			"err", errText(err), "budget", budget)
 		return ""
 	}
 	// ★ 0AR 第 8 波（㊶②）：这一腿的产物同样会**覆盖**客户手上那版译文，
@@ -1320,12 +1345,119 @@ func translateOutputBudget(text string) int {
 	return budget
 }
 
+// ============ 复核／改写腿专用输出预算（D2，2026-12-04） ============
+//
+// 为什么复核腿不能沿用初翻那把尺子（translateOutputBudget）：
+// 复核腿的模型会先吐**思考链**再吐正文，而思考与正文共享同一个 max_tokens。现网实测
+// （2026-12-04，deepseek 复核档，250 字输入）：2048 档烧掉 8131 字符思考、finish=length、
+// 正文为空 ⇒ 客户拿到的永远是「这一轮没复核」，而日志里只有一条「返回空产物」。
+// 初翻腿的预算按**输入**定档（源文多长、译文多长），复核腿的预算必须按**待产出译文**定档，
+// 并给思考留 16 倍余量。两者混用会让预估与实扣同时漂（AGENTS §一·11 多把尺子）。
+//
+// 三个常数是**唯一事实源**：reviewBudget（实发）与 reviewOutFloorTokens（预估上界）
+// 共用同一组常量，改一个数两处同时变（等值锁＝TestReviewEstimateUpperBoundUsesReviewBudget）。
+const (
+	reviewBudgetRatio   = 16   // 每 1 个字符给 16 token（含思考链）
+	reviewBudgetFloor   = 1024 // 下限：短文本也不许低于这一档
+	reviewBudgetCeiling = 8192 // 上限：再长也不抬（抬上限＝单次调用更容易被网关掐断）
+)
+
+// reviewBudgetClamp 把「字符数 × 比例」夹进 [floor, ceiling]，供实发与预估共用。
+func reviewBudgetClamp(n int64) int {
+	n *= reviewBudgetRatio
+	if n < reviewBudgetFloor {
+		n = reviewBudgetFloor
+	}
+	if n > reviewBudgetCeiling {
+		n = reviewBudgetCeiling
+	}
+	return int(n)
+}
+
+// reviewReasoningAllowanceEnabled 复核腿「按待产出文本定档」的 kill-switch（默认开）。
+// `REVIEW_REASONING_ALLOWANCE=0|off|false` ⇒ 三条复核腿退回改造前的旧预算
+// （ReviewTranslation/改写腿仍用 translateOutputBudget，批量腿仍用 4096）。
+// 这是回滚开关，不是常规档位：留一个"随时退回旧预算"的口，出事时不必重编译。
+func reviewReasoningAllowanceEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("REVIEW_REASONING_ALLOWANCE"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// reviewBudget 复核/改写腿的输出预算：思考链与正文共享 max_tokens，按**待产出文本**定档。
+// 参数 prevTranslation: 上一版译文（或等长的源文）；返回本次调用的 max_tokens。
+func reviewBudget(prevTranslation string) int {
+	return reviewBudgetClamp(int64(len([]rune(prevTranslation))))
+}
+
+// reviewBudgetFor 按腿取预算：开关开着走 reviewBudget，关掉回落该腿的旧预算 legacy。
+// 把"开关"收在一处，避免三条腿各写一份 if（第二把尺子的典型起点）。
+func reviewBudgetFor(prevTranslation string, legacy int) int {
+	if !reviewReasoningAllowanceEnabled() {
+		return legacy
+	}
+	return reviewBudget(prevTranslation)
+}
+
+// reviewBatchBudgetChars 批量腿的定档字符数：按"这一次要产出多少字"求和。
+//
+// 逐对取 max(源文, 译文) 再相加——救援批里译文可能是空串，那时只有源文可依据
+// （源文与译文长度同量级）。只取最长那一条会严重低估（20 条 × 250 字 ≠ 250 字），
+// 而批量腿的思考链是**整批一次**，正文才是逐条累加，两者必须分开计：
+// 思考开销由 legacy 下限（4096）兜住，正文开销由这里的求和给出。
+func reviewBatchBudgetChars(sources, translations []string) int64 {
+	var n int64
+	for i := range sources {
+		c := int64(len([]rune(sources[i])))
+		if i < len(translations) {
+			if t := int64(len([]rune(translations[i]))); t > c {
+				c = t
+			}
+		}
+		n += c
+	}
+	return n
+}
+
+// reviewBudgetForBatch 批量腿的输出预算：正文按"整批要产出多少字"定档，且不低于旧档 4096。
+//
+// 下限取旧档而不是 reviewBudgetFloor（1024）的理由：批量腿的思考链是整批一次、
+// 与段数无关（实测 20 段一批的思考量与 1 段同量级），1024 会把小批量的正文挤掉。
+func reviewBudgetForBatch(sources, translations []string) int {
+	const legacy = 4096
+	if !reviewReasoningAllowanceEnabled() {
+		return legacy
+	}
+	n := reviewBudgetClamp(reviewBatchBudgetChars(sources, translations))
+	if n < legacy {
+		n = legacy
+	}
+	return n
+}
+
+// reviewOutFloorTokens 预估侧：复核腿**输出** token 的上界。
+// 预估那一刻还没有"上一版译文"，按源文 token 数代入（长度同量级），与 reviewBudget 共用常量。
+func reviewOutFloorTokens(srcTokens int64) int64 {
+	if srcTokens < 1 {
+		srcTokens = 1
+	}
+	return int64(reviewBudgetClamp(srcTokens))
+}
+
 // ReviewTranslation 审校译文（LLM 修正术语/语法/表达，返回修正后译文；失败返回原文）。
 // 参数 stage: 流程阶段（默认 config.StageReview）。
 func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, targetLang, stage string) string {
 	// ★ 2026-11-21：复核链路开关关闭时直接返回空串。调用方一律把 "" 当"这一轮没改"
 	//   （退路是已存在的初翻/原译文），所以这里关掉的只是**复核模型调用**，闸门与警告照旧。
 	if !e.ReviewEnabled(ctx) {
+		return ""
+	}
+	// ★ 2026-12-04 D6：复核腿处于零产出冷却窗口 ⇒ 本轮不拨，调用方保留初翻。
+	//   冷却只作用于**阶段模型**这一条上游；ai_initial 那一档不是复核腿的账（不在这里拦）。
+	if stage != config.StageAIInitial && e.reviewCooling() {
+		observability.Warn(ctx, "复核腿处于冷却窗口，本轮跳过审校保留初翻", "lang", targetLang, "stage", stage)
 		return ""
 	}
 	culture := ""
@@ -1352,8 +1484,10 @@ func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, tar
 	prompt := fmt.Sprintf(reviewPromptFmt, langName, culture, source, translation, contractNoteZh())
 	messages := []map[string]string{{"role": "user", "content": prompt}}
 	base, key, model := e.resolveModel(ctx)
+	dialedStage := false
 	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
 		base, key, model = b2, k2, m2
+		dialedStage = true
 	}
 	// ★ 2026-10-15 截断修复：预算按待产出译文的长度定档（旧形态写死 2048，长译文的审校
 	//   输出被截断），并读回 finish_reason —— 仍被截断就丢弃，让调用方保留完整初翻
@@ -1378,34 +1512,32 @@ func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, tar
 				outer(targetLang, out)
 			}
 		}()
-	}
-	var content string
-	var finishReason string
-	var err error
-	if sink := streamSinkInnerFromCtx(revCtx); sink != nil {
-		c, f, serr := e.LLM.StreamChat(revCtx, base, key, model, messages, translateOutputBudget(translation), e.Cfg.FallbackTemp, sink)
-		if serr == nil {
-			content, finishReason, err = c, f, nil
-		} else {
-			// ★ 流式腿失败 ⇒ **透明回退非流式**（与 tryMainModel 的 D20 取向逐字一致）。
-			//   不把回退写成"这一轮没有审校"：那会把"这一家网关不支持流式"这个传输问题，
-			//   变成客户手上"审校静默失效、成品停在初翻"的功能问题——而日志上一条红都没有。
-			//   ⚠️ 这一档的已知分叉：回退之前可能已经吐出去半截审校稿（收不回），
-			//   而 done 是非流式那一份 ⇒ delta≠done。方向上是"多看了半截"而不是"少看了内容"，
-			//   并且必须出声（下面这条 WARN 就是给排障分得开"不支持流式"与"上游真坏了"用的）。
-			observability.Warn(ctx, "审校流式腿失败，已透明回退非流式（本段 delta 与 done 可能不同一份）",
-				"lang", targetLang, "stage", stage, "err", serr.Error())
-			content, finishReason, err = e.LLM.CallChat(revCtx, base, key, model, messages, translateOutputBudget(translation), false, e.Cfg.FallbackTemp)
-		}
 	} else {
-		content, finishReason, err = e.LLM.CallChat(revCtx, base, key, model, messages, translateOutputBudget(translation), false, e.Cfg.FallbackTemp)
+		// ★ 2026-12-04 D4：没有前端 sink 时也走流式（丢弃增量），只为绕开 60s 响应头超时。
+		revCtx = reviewStreamCtx(ctx)
 	}
-	if err != nil || strings.TrimSpace(content) == "" {
+	// ★ 2026-12-04 D2：复核腿输出预算按**待产出译文**定档（思考链与正文共享 max_tokens）。
+	//   旧形态沿用 translateOutputBudget（短译文档 2048），现网实测 250 字输入会烧掉 8131
+	//   字符思考 ⇒ 正文为空、finish=length，客户永远停在初翻。
+	budget := reviewBudgetFor(translation, translateOutputBudget(translation))
+	content, _, err, budget, reason := e.reviewDial(revCtx, base, key, model, messages, budget)
+	if dialedStage {
+		e.reviewNoteOutcome(ctx, reason == "", reason)
+	}
+	if reason != "" {
+		observability.Warn(ctx, "审校腿不可用，已保留初翻",
+			"reason", reason, "lang", targetLang, "stage", stage,
+			"err", errText(err), "out_bytes", len(content), "budget", budget)
 		return ""
 	}
-	if finishReason == "length" {
-		observability.Warn(ctx, "审校腿产物被上游截断（finish_reason=length），已丢弃审校结果保留初翻",
-			"lang", targetLang, "stage", stage, "out_bytes", len(content), "budget", translateOutputBudget(translation))
+	// ★ 2026-12-04 C4（本批止血点）：润色稿比上一版少了枚举标记/数字/行数 ⇒ 丢弃润色结果。
+	//   现网工单 T20261202163403KCP 的 `④ 分发` 就是在这里被改坏的：初翻带 `④`，审校稿不带，
+	//   旧形态直接采纳 ⇒ 文档门禁 STR-04 整单驳回。判据只看"相对上一版不变差"，
+	//   不看"等于源文"——旧稿也可能不完美，这里只防润色把它改坏。
+	//   顺序：结构（真值层）先于纯度（语言层），日志才分得清"丢字符"与"串语言"。
+	if reason := reviewOutputKeepsStructure(source, translation, content); reason != "" {
+		observability.Warn(ctx, "审校产物丢失了上一版已有的结构事实，已丢弃审校结果保留初翻",
+			"reason", reason, "lang", targetLang, "stage", stage, "bytes", len(content))
 		return ""
 	}
 	// ★ 0AR 第 8 波（㊶ 的本体修法）：审校腿的产物在 text.go 的校对环节会**直接覆盖**初翻，
@@ -3847,6 +3979,32 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 	if len(sources) == 0 || len(sources) != len(translations) {
 		return out
 	}
+	// ★ 2026-12-04 D6：冷却窗口内整批不拨（调用方把"原值"当"这一轮没改"）。
+	if stage != config.StageAIInitial && e.reviewCooling() {
+		observability.Warn(ctx, "复核腿处于冷却窗口，本批跳过审校保留原译文", "lang", targetLang, "stage", stage)
+		return out
+	}
+	// ★ 2026-12-04 D5：单批段数上限（默认 15，旧形态一批最多 20）。
+	//   实测 20 段一批要 125 s——而这一腿是"润色"，硬等不等于必须一次等满两分钟；
+	//   切成两批的总耗时相近，但单批失败只丢一批（爆炸半径从"整篇没润色"缩到"半篇没润色"）。
+	//   档位读点只有 reviewBatchMax() 一处（env > 库内键 > 默认，钳 5–20）。
+	maxN := e.reviewBatchMax()
+	for start := 0; start < len(sources); start += maxN {
+		end := start + maxN
+		if end > len(sources) {
+			end = len(sources)
+		}
+		e.reviewBatchChunk(ctx, sources[start:end], out[start:end], targetLang, stage)
+	}
+	return out
+}
+
+// reviewBatchChunk 审校**一批**（≤ reviewBatchMax 段），结果就地写回 out。
+//
+// 为什么把"一批"单独成函数：D5 的分批与 D3 的条目级重拨都需要"同一套提示词/预算/采纳判据"
+// 在更小的粒度上再跑一次。若把这两件事写进 ReviewTranslationBatch 的循环体，
+// 就会长出第二份 prompt 与第二份采纳判据（AGENTS §一·11 多把尺子）。
+func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, targetLang, stage string) {
 	culture := ""
 	if tid := tenant.FromContext(ctx); tid > 0 {
 		culture = e.cultureBlockFor(ctx, tid, targetLang, strings.Join(sources, "\n"))
@@ -3858,6 +4016,67 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 		}
 		culture += hfBlock
 	}
+	messages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(sources, out, targetLang, culture)}}
+	base, key, model := e.resolveModel(ctx)
+	dialedStage := false
+	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
+		base, key, model = b2, k2, m2
+		dialedStage = true
+	}
+	// ★ 2026-12-04 D2：批量腿的 max_tokens 必须按**待产出译文**定档（旧形态写死 4096）。
+	//   推理档复核模型把思考链与正文共享这一个预算，20 条批量在 4096 档实测会被思考链吃掉正文。
+	budget := reviewBudgetForBatch(sources, out)
+	rctx := reviewStreamCtx(ctx) // ★ D4：丢弃 sink 走流式，绕开 60s 响应头超时
+	content, _, err, budget, reason := e.reviewDial(rctx, base, key, model, messages, budget)
+	if dialedStage {
+		e.reviewNoteOutcome(ctx, reason == "", reason)
+	}
+	if reason != "" {
+		observability.Warn(ctx, "批量审校腿不可用，本批保留原译文",
+			"reason", reason, "lang", targetLang, "stage", stage,
+			"err", errText(err), "budget", budget, "items", len(sources))
+		return
+	}
+	answered := e.reviewBatchApply(ctx, sources, out, content, targetLang)
+	// ★ 2026-12-04 D3：只对**没有解析出编号**的条目做一次 2× 预算重拨。
+	//   为什么不重拨"解析出来但被纯度/结构判据拒掉"的那几条：模型已经答了，再问一次
+	//   大概率还是同一种坏形态，而每多一次调用都是客户的钱（与 B 包"账本 3 次"同向）。
+	missing := make([]int, 0, len(sources))
+	for i := range answered {
+		if !answered[i] {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	subSrc := make([]string, len(missing))
+	subOut := make([]string, len(missing))
+	for k, i := range missing {
+		subSrc[k] = sources[i]
+		subOut[k] = out[i]
+	}
+	nb := reviewRedialBudget(budget)
+	observability.Warn(ctx, "批量审校有编号未解析出，加宽预算重拨一次",
+		"lang", targetLang, "stage", stage, "missing", len(missing), "retry_budget", nb)
+	subMessages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(subSrc, subOut, targetLang, culture)}}
+	subContent, _, serr, _, sreason := e.reviewDial(rctx, base, key, model, subMessages, nb)
+	if sreason != "" {
+		observability.Warn(ctx, "批量审校重拨仍不可用，未解析出的条目保留原译文",
+			"reason", sreason, "lang", targetLang, "stage", stage, "err", errText(serr))
+		return
+	}
+	// 重拨回来的编号是 subSrc 的下标；逐条按原顺序落回 out 的对应位置。
+	tmp := make([]string, len(missing))
+	copy(tmp, subOut)
+	e.reviewBatchApply(ctx, subSrc, tmp, subContent, targetLang)
+	for k, i := range missing {
+		out[i] = tmp[k]
+	}
+}
+
+// reviewBatchPrompt 批量审校提示词（**唯一实现**：首批与条目级重拨共用）。
+func reviewBatchPrompt(sources, translations []string, targetLang, culture string) string {
 	langName := config.LangNames[targetLang]
 	if langName == "" {
 		langName = targetLang
@@ -3865,8 +4084,12 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 	// 拼接编号清单（单段截断 800 字符，防提示词爆炸）
 	var list strings.Builder
 	for i := range sources {
+		tr := ""
+		if i < len(translations) {
+			tr = translations[i]
+		}
 		fmt.Fprintf(&list, "%d.\n【原文】%s\n【译文】%s\n", i+1,
-			truncateStr(sources[i], 800), truncateStr(translations[i], 800))
+			truncateStr(sources[i], 800), truncateStr(tr, 800))
 	}
 	// reviseRules 审校的两条硬要求（★ 2026-10-27 工单 136 复盘，与 reviewBatchSafe 的"空槽也送"配对）：
 	//  ① 空槽＝尚未译出，**直接翻译**而不是"没有译文可审"；
@@ -3878,19 +4101,17 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 		"（如股票交易、财务核算、界面设置），用该语境下的行业术语翻译其中的文字，符号、数字、代码标识原样保留，" +
 		"不要当成乱码或无意义串跳过；除符号、数字与代码标识外，原文每一处文字都必须有对应的译文输出。" +
 		wikiTermNoteZH
-	prompt := fmt.Sprintf(
+	return fmt.Sprintf(
 		"你是资深翻译审校。下面是 %d 条%s译文（已编号），请逐条审校：修正术语准确性、语法错误和语义偏差（如译文与原文意思明显不符，需重写为正确译文），保持原意与风格，不改写结构。%s\n\n%s\n%s\n严格按以下格式输出，共 %d 行，每行一条，不要输出任何其他内容：\n编号. 审校后的完整译文",
 		len(sources), langName, culture, list.String(), reviseRules, len(sources))
-	messages := []map[string]string{{"role": "user", "content": prompt}}
-	base, key, model := e.resolveModel(ctx)
-	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
-		base, key, model = b2, k2, m2
-	}
-	content, _, err := e.LLM.CallChat(ctx, base, key, model, messages, 4096, false, e.Cfg.FallbackTemp)
-	if err != nil {
-		return out // 审校失败：整体回退原值
-	}
-	applied := 0
+}
+
+// reviewBatchApply 把模型回执逐条落回 out；返回每条是否"拿到了编号对应的非空产物"。
+//
+// 三个判据（结构保真 → 纯度 → 后处理）与单段腿**共用同一把尺子**：
+// 某一条丢了 `④` 只丢那一条，其余照旧应用（旧形态"编号解析失败即整段回退"保留在调用方）。
+func (e *Engine) reviewBatchApply(ctx context.Context, sources, out []string, content, targetLang string) []bool {
+	answered := make([]bool, len(out))
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		dot := strings.Index(line, ".")
@@ -3901,25 +4122,35 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 		if perr != nil || idx < 1 || idx > len(out) {
 			continue
 		}
-		if revised := strings.TrimSpace(line[dot+1:]); revised != "" {
-			// ★ 0AR 第 8 波（㊶②）：批量腿与单段腿**共用同一把尺子**（不另立第二道判据）。
-			// 逐条判、逐条丢：某一条带了整句回译只丢那一条，其余照旧应用——
-			// 旧形态"编号解析失败即整段回退"已经有了，这一档补的是"解析成功但内容脏"。
-			if reason := reviewOutputRejectReason(targetLang, revised); reason != "" {
-				recordPurityAction(targetLang, "review_batch_rejected")
-				observability.Warn(ctx, "批量审校某条产物脚本不纯，该条保留原译文",
-					"reason", reason, "lang", targetLang, "index", idx,
-					"latin_words", maxLatinWordRun(revised))
-				continue
-			}
-			out[idx-1] = PostProcessTranslation(revised, targetLang)
-			applied++
+		revised := strings.TrimSpace(line[dot+1:])
+		if revised == "" {
+			continue
 		}
+		// ★ 2026-12-04 D7 第 3 道闸（接线点②）：批量回执是**逐条解析**出来的，
+		//   剥思考必须发生在结构保真/纯度两道判据**之前**——否则思考段里的 `④`／数字
+		//   会被当成"这一条的结构事实"，采纳判据从此对着一段不属于译文的文本作判断。
+		revised = strings.TrimSpace(stripReasoningTags(revised))
+		if revised == "" {
+			continue
+		}
+		answered[idx-1] = true
+		// ★ 2026-12-04 C4：批量腿逐条做结构保真判定——某一条丢了 `④` 只丢那一条。
+		if reason := reviewOutputKeepsStructure(sources[idx-1], out[idx-1], revised); reason != "" {
+			observability.Warn(ctx, "批量审校某条丢失了上一版已有的结构事实，该条保留原译文",
+				"reason", reason, "lang", targetLang, "index", idx)
+			continue
+		}
+		// ★ 0AR 第 8 波（㊶②）：批量腿与单段腿**共用同一把尺子**（不另立第二道判据）。
+		if reason := reviewOutputRejectReason(targetLang, revised); reason != "" {
+			recordPurityAction(targetLang, "review_batch_rejected")
+			observability.Warn(ctx, "批量审校某条产物脚本不纯，该条保留原译文",
+				"reason", reason, "lang", targetLang, "index", idx,
+				"latin_words", maxLatinWordRun(revised))
+			continue
+		}
+		out[idx-1] = PostProcessTranslation(revised, targetLang)
 	}
-	if applied == 0 {
-		return out // 输出格式不符：全部回退原值（不冒险应用）
-	}
-	return out
+	return answered
 }
 
 // truncateStr 按 rune 截断字符串（超长追加省略号）。

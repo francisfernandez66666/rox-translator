@@ -23,36 +23,36 @@ var dataFiles embed.FS
 
 // Glossary 是翻译系统最终定稿的术语表。
 type Glossary struct {
-	Version   string           `json:"version"`   // 术语表版本，随代码一起发布
-	Authority string           `json:"authority"` // 定稿权归属，固定为 translation_system
-	Final     bool             `json:"final"`     // 是否允许运行时改译法，false 表示只读
-	Note      string           `json:"note"`      // 口径说明，写进报告便于排障
-	Entries   []GlossaryEntry  `json:"entries"`   // 源词到唯一译法的映射
+	Version   string          `json:"version"`   // 术语表版本，随代码一起发布
+	Authority string          `json:"authority"` // 定稿权归属，固定为 translation_system
+	Final     bool            `json:"final"`     // 是否允许运行时改译法，false 表示只读
+	Note      string          `json:"note"`      // 口径说明，写进报告便于排障
+	Entries   []GlossaryEntry `json:"entries"`   // 源词到唯一译法的映射
 }
 
 // GlossaryEntry 一条术语定稿。
 type GlossaryEntry struct {
-	Source             string `json:"source"`              // 中文源词
-	Target             string `json:"target"`              // 目标语唯一译法
-	AllowInflection    bool   `json:"allow_inflection"`    // 是否允许词形变化（只影响匹配，不影响定稿写法）
-	Scope              string `json:"scope"`              // global 或 section（section 即 h2 小节）
+	Source              string `json:"source"`                         // 中文源词
+	Target              string `json:"target"`                         // 目标语唯一译法
+	AllowInflection     bool   `json:"allow_inflection"`               // 是否允许词形变化（只影响匹配，不影响定稿写法）
+	Scope               string `json:"scope"`                          // global 或 section（section 即 h2 小节）
 	AllowedAbbreviation string `json:"allowed_abbreviation,omitempty"` // 允许的缩写形态
 }
 
 // BrandKnowledge 是品牌与产品专名的知识库快照；它替代了静态白名单。
 type BrandKnowledge struct {
-	Version           string          `json:"version"`            // 知识库版本
-	SourceOfTruth     string          `json:"source_of_truth"`    // 唯一真源名称
-	WhitelistRequired bool            `json:"whitelist_required"` // 固定 false：不设白名单
-	Note              string          `json:"note"`
-	Entries           []BrandEntry    `json:"entries"`
+	Version           string       `json:"version"`            // 知识库版本
+	SourceOfTruth     string       `json:"source_of_truth"`    // 唯一真源名称
+	WhitelistRequired bool         `json:"whitelist_required"` // 固定 false：不设白名单
+	Note              string       `json:"note"`
+	Entries           []BrandEntry `json:"entries"`
 }
 
 // BrandEntry 一个品牌或产品专名。
 type BrandEntry struct {
-	Name        string `json:"name"`         // 源文写法，如 ROX LEAD-AI
-	Canonical   string `json:"canonical"`    // 知识库规定写法
-	SourceLine  int    `json:"source_line"`  // 原文出现行号，便于回归定位
+	Name        string `json:"name"`                   // 源文写法，如 ROX LEAD-AI
+	Canonical   string `json:"canonical"`              // 知识库规定写法
+	SourceLine  int    `json:"source_line"`            // 原文出现行号，便于回归定位
 	He3Observed string `json:"he3_observed,omitempty"` // he-3 基线中的实际写法
 	Note        string `json:"note,omitempty"`
 }
@@ -69,25 +69,25 @@ type SourceRegistry struct {
 
 // SourceAnomaly 一个已登记的源文/导出异常。
 type SourceAnomaly struct {
-	ID            string `json:"id"`              // 登记表编号，如 SA-04
-	Line          any    `json:"line"`            // 行号或 global/chapter-6
-	SourcePattern string `json:"source_pattern"`  // 源文形态
+	ID             string `json:"id"`              // 登记表编号，如 SA-04
+	Line           any    `json:"line"`            // 行号或 global/chapter-6
+	SourcePattern  string `json:"source_pattern"`  // 源文形态
 	ExpectedTarget string `json:"expected_target"` // 译文必须保留的语义形态说明
-	He3Observed   string `json:"he3_observed,omitempty"`
-	Status        string `json:"status"`          // preserved 或 VIOLATION
-	Assertion     string `json:"assertion,omitempty"`
-	Severity      string `json:"severity,omitempty"`
+	He3Observed    string `json:"he3_observed,omitempty"`
+	Status         string `json:"status"` // preserved 或 VIOLATION
+	Assertion      string `json:"assertion,omitempty"`
+	Severity       string `json:"severity,omitempty"`
 }
 
 // RegressionCases 是 he-3 基线与 he-6 反例的回归标注。
 type RegressionCases struct {
-	Version              string        `json:"version"`
-	Baseline             string        `json:"baseline"`
-	AdversarialSet       string        `json:"adversarial_set"`
-	BaselinePositive     []RegressionCase `json:"baseline_positive_cases"`
-	BaselineManual       []RegressionCase `json:"baseline_manual_cases"`
-	BaselineNegative     []RegressionCase `json:"baseline_negative_cases"`
-	Adversarial          []RegressionCase `json:"adversarial_cases"`
+	Version          string           `json:"version"`
+	Baseline         string           `json:"baseline"`
+	AdversarialSet   string           `json:"adversarial_set"`
+	BaselinePositive []RegressionCase `json:"baseline_positive_cases"`
+	BaselineManual   []RegressionCase `json:"baseline_manual_cases"`
+	BaselineNegative []RegressionCase `json:"baseline_negative_cases"`
+	Adversarial      []RegressionCase `json:"adversarial_cases"`
 }
 
 // RegressionCase 一条回归用例。
@@ -101,10 +101,10 @@ type RegressionCase struct {
 
 // RepairDict 是译后自动修复字典：只做唯一正确解替换。
 type RepairDict struct {
-	Version   string        `json:"version"`
-	Authority string        `json:"authority"`
-	Note      string        `json:"note"`
-	Rules     []RepairRule  `json:"rules"`
+	Version   string       `json:"version"`
+	Authority string       `json:"authority"`
+	Note      string       `json:"note"`
+	Rules     []RepairRule `json:"rules"`
 }
 
 // RepairRule 一条修复规则。mode=auto 才允许自动替换，context 只标记交人工。
@@ -118,13 +118,13 @@ type RepairRule struct {
 
 // GateConfig 是门禁阈值与运行口径的定稿件。
 type GateConfig struct {
-	Version        string         `json:"version"`
-	Baseline       string         `json:"baseline"`
-	AdversarialSet string         `json:"adversarial_set"`
-	AssertionCount int            `json:"assertion_count"`
-	Thresholds     Thresholds     `json:"thresholds"`
+	Version        string               `json:"version"`
+	Baseline       string               `json:"baseline"`
+	AdversarialSet string               `json:"adversarial_set"`
+	AssertionCount int                  `json:"assertion_count"`
+	Thresholds     Thresholds           `json:"thresholds"`
 	GateStates     map[string]GateState `json:"gate_states"`
-	Runtime        RuntimeConfig  `json:"runtime"`
+	Runtime        RuntimeConfig        `json:"runtime"`
 }
 
 // Thresholds 是七项判据口径中的机器可读部分。
@@ -152,14 +152,14 @@ type GateState struct {
 
 // RuntimeConfig 是门禁运行细节。
 type RuntimeConfig struct {
-	SourceClassEffect  string `json:"source_class_effect"`
-	AlignmentFailure   string `json:"alignment_failure"`
-	ManualItemOwner    string `json:"manual_item_owner"`
-	ManualItemSLAHours int    `json:"manual_item_sla_hours"`
-	ManualItemTimeout  string `json:"manual_item_timeout"`
-	RetryLimitPerBlock int    `json:"retry_limit_per_block"`
+	SourceClassEffect   string `json:"source_class_effect"`
+	AlignmentFailure    string `json:"alignment_failure"`
+	ManualItemOwner     string `json:"manual_item_owner"`
+	ManualItemSLAHours  int    `json:"manual_item_sla_hours"`
+	ManualItemTimeout   string `json:"manual_item_timeout"`
+	RetryLimitPerBlock  int    `json:"retry_limit_per_block"`
 	RetryExceededAction string `json:"retry_exceeded_action"`
-	SourceIssuesPolicy string `json:"source_issues_policy"`
+	SourceIssuesPolicy  string `json:"source_issues_policy"`
 }
 
 // Hit 是一条断言命中记录。
@@ -174,8 +174,8 @@ type Hit struct {
 
 // SourceIssue 是一条归档到 source_issues.json 的源文问题。
 type SourceIssue struct {
-	ID       string `json:"id"`    // 登记表编号
-	Line     string `json:"line"`  // 行号或范围描述
+	ID       string `json:"id"`   // 登记表编号
+	Line     string `json:"line"` // 行号或范围描述
 	Pattern  string `json:"pattern"`
 	Owner    string `json:"owner"`
 	Severity string `json:"severity,omitempty"`
@@ -194,29 +194,29 @@ type JobManifest struct {
 
 // Counts 是报告计数。
 type Counts struct {
-	P0Trans     int `json:"P0_TRANS"`     // 翻译侧阻断数
-	P1Trans     int `json:"P1_TRANS"`     // 翻译侧警告数
-	SourceNotes int `json:"SOURCE_NOTES"` // 源文备注数，不影响状态
+	P0Trans      int `json:"P0_TRANS"`     // 翻译侧阻断数
+	P1Trans      int `json:"P1_TRANS"`     // 翻译侧警告数
+	SourceNotes  int `json:"SOURCE_NOTES"` // 源文备注数，不影响状态
 	Undetermined int `json:"UNDETERMINED"` // 无法判定数，终态 BLOCK
 }
 
 // Report 是文档级门禁的完整报告。
 type Report struct {
-	State        string        `json:"state"`         // PASS / WARN / BLOCK
-	ExitCode     int           `json:"exit_code"`     // 0 / 1 / 2
-	Baseline     string        `json:"baseline"`      // 本次基线版本
-	Version      string        `json:"version"`       // 门禁配置版本
-	AssertionTotal int         `json:"assertion_total"`
-	Counts       Counts        `json:"counts"`
-	Hits         []Hit         `json:"hits"`
-	SourceIssues []SourceIssue `json:"source_issues"`
-	Undetermined []string      `json:"undetermined"`
-	Manifest     *JobManifest  `json:"manifest,omitempty"`
+	State          string        `json:"state"`     // PASS / WARN / BLOCK
+	ExitCode       int           `json:"exit_code"` // 0 / 1 / 2
+	Baseline       string        `json:"baseline"`  // 本次基线版本
+	Version        string        `json:"version"`   // 门禁配置版本
+	AssertionTotal int           `json:"assertion_total"`
+	Counts         Counts        `json:"counts"`
+	Hits           []Hit         `json:"hits"`
+	SourceIssues   []SourceIssue `json:"source_issues"`
+	Undetermined   []string      `json:"undetermined"`
+	Manifest       *JobManifest  `json:"manifest,omitempty"`
 }
 
 // 六份产物的缓存：embed 数据只读，解析一次即可，避免每段翻译重复解析 JSON。
 var (
-	loadOnce sync.Once
+	loadOnce     sync.Once
 	glossaryData Glossary
 	brandData    BrandKnowledge
 	registryData SourceRegistry
@@ -230,12 +230,12 @@ var (
 func loadAll() error {
 	loadOnce.Do(func() {
 		for name, dst := range map[string]any{
-			"data/glossary.json":             &glossaryData,
-			"data/brand_knowledge.json":      &brandData,
+			"data/glossary.json":                &glossaryData,
+			"data/brand_knowledge.json":         &brandData,
 			"data/source_anomaly_registry.json": &registryData,
-			"data/regression_cases.json":     &casesData,
-			"data/gate_config.json":          &configData,
-			"data/repair_dict.json":          &repairData,
+			"data/regression_cases.json":        &casesData,
+			"data/gate_config.json":             &configData,
+			"data/repair_dict.json":             &repairData,
 		} {
 			raw, err := dataFiles.ReadFile(name)
 			if err != nil {

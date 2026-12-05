@@ -889,6 +889,12 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		if ctx.Err() != nil || tried >= maxSegs {
 			break
 		}
+		// ★ 2026-12-04 B（接线点 2）：上下文重译是**最后一条腿**，也是现网最贵的一条
+		//   （复核模型、单段、带语境）。它必须与硬闸/定向补译共用同一本账：
+		//   账本用完就不拨（continue 而非 break——同批别的段可能还有机会）。
+		if !e.rescueAllow(ctx, lc, tg.text) {
+			continue
+		}
 		tried++
 		// ★ 把"这一次要修的是什么形态"也带进提示词：只给语境不点名，模型往往照旧犯同一个错
 		//   （现网实测：`65–120 万`→`65–120 מיליון`，语境在旁边也没救回来）。
@@ -914,6 +920,8 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			//   屏幕上只剩"没救回"，分不清是模型没返回还是返回了被判据拒。这里点名成因（不改采纳）。
 			observability.Info(ctx, "文件翻译：救援段复核模型无可用产出", "lang", lc,
 				"src", tg.text, "reason", tg.reason, "mark", ctxRetryMarker)
+			// ★ 2026-12-04 B：真拨了但没拿到可用产物 ⇒ 记一次（成功传空串）。
+			e.rescueMark(ctx, lc, tg.text, "ctx_retry_empty")
 			continue
 		}
 		if reject := e.fileTranslationRejectReason(ctx, tg.text, v, lc); reject != "" {
@@ -922,15 +930,21 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			//   采纳行为一字不改：仍按原判据丢弃、调用方按原文回落+点名（客户可见面不变）。
 			observability.Info(ctx, "文件翻译：救援段译文被判据丢弃", "lang", lc,
 				"src", tg.text, "out", v, "reject", reject, "reason", tg.reason, "mark", ctxRetryMarker)
+			e.rescueMark(ctx, lc, tg.text, reject)
 			continue
 		}
 		if tg.old != "" {
 			// 替换已有译文：内容没变、或新的仍然过不了那条判据 ⇒ 保留原译（见函数头第 3 条）。
 			if v == tg.old || ctxRetryProblem(lc, tg.text, v) != "" {
+				// ★ 2026-12-04 B：这一枪花了钱但没换来更好的译文，同样记一次
+				//   （否则"反复重译同一段、每次都不采纳"可以在账本外无限循环）。
+				e.rescueMark(ctx, lc, tg.text, "ctx_retry_not_improved")
 				continue
 			}
 		}
 		out[tg.text] = v
+		// ★ 2026-12-04 B：救回也算一次真实调用（只记账、不记失败行）。
+		e.rescueMark(ctx, lc, tg.text, "")
 	}
 	return out
 }
@@ -1139,6 +1153,11 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			gateWarnings = append(gateWarnings, fmt.Sprintf("%d 行图片识别置信度偏低，译文可能基于不确定的识别结果", st.Unclear))
 		}
 	}
+
+	// ★ 2026-12-04 A3/B：把「源文→段号」挂进 ctx，供下游救援腿写 `frag=` 与 A2 的 frag_index。
+	//   只挂一次（整份 texts 已定稿：OCR 清洗后的版本才是 STR-04@N 的下标来源），
+	//   下游按键回查，绝不按"第几次调用"猜段号（猜法一变就与工单详情的 @N 对不上）。
+	ctx = withSegmentIndex(ctx, texts)
 
 	// ★ 2026-10-28 P5：表头上下文（默认关）。**一次文件单只抽一次**，缓存到本函数局部变量，
 	//   三个批量调用点共用同一份——每处各抽一次会让同一张表在不同语言下拿到不同的表头
@@ -1606,15 +1625,33 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				}
 				// 本轮第1优先：小批量重译（bs=10）。BatchTranslate 内部含动态批与低解析率二次收编，
 				// 对短段回显的纠正率高于逐段单发。品牌保护同前：源文品牌名先替换为规定译法防音译。
-				protStill, _ := protectSourceByLang(still, brandTermsAll[lc])
+				//
+				// ★ 2026-12-04 B（接线点 1a）：先按救援账本过滤。硬闸每轮都会把**同一批**段整块重发，
+				//   而定向补译 / 上下文重译 / 极简补译各有各的上限——各腿互不知情时，"这一段的总次数"
+				//   是这些上限的乘积（现网 18 次）。账本是总额，两者同时生效时取小。
+				allowed := make([]string, 0, len(still))
+				allowedIdx := make([]int, 0, len(still))
+				for k, m := range still {
+					if e.rescueAllow(ctx, lc, m) {
+						allowed = append(allowed, m)
+						allowedIdx = append(allowedIdx, stillIdx[k])
+					}
+				}
+				if len(allowed) == 0 {
+					observability.Info(ctx, "文件翻译：硬闸段级救援账本已用尽，本轮不再重拨",
+						"lang", lc, "segments", len(still))
+					break
+				}
+				protStill, _ := protectSourceByLang(allowed, brandTermsAll[lc])
 				batch := e.BatchTranslateOpts(ctx, protStill, lc, adaptiveBatchSize(protStill, imgSegCap, 6000),
 					// ★B3：硬闸重译块同样逐段推进度+segment_done（补漏段此前无行，前端据此补行）
-					se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, stillIdx),
+					se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, allowedIdx),
 					// ★ P5：硬闸重译同样带表头语境——补译的那几行正是最容易跑偏术语的一批
 					BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
-				for i, m := range still {
+				for i, m := range allowed {
 					// ★ 硬闸写入点同样走 fileTranslationUsable（原手写 3 个不等式 + 无指令残留判定）：
 					//   仍回显/仍残留指令 ⇒ 不写入，该段留在缺失集合里直至被收尾统计浮出。
+					reject := "hardgate_empty"
 					if i < len(batch) {
 						if e.fileTranslationUsable(ctx, m, batch[i], lc) {
 							addTrans(lc, m, batch[i])
@@ -1624,10 +1661,14 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 							//   写入脱钩，同 addTrans 裸写入器那条注释针对的形态）。补译段不重复计：
 							//   still 只含此刻仍缺失的段，初翻已写入的段进不了这个循环。
 							addModelHit()
+							reject = ""
 						} else {
 							noteRefusal(lc, m, batch[i]) // ★ M1：硬闸这一轮仍是回绝 ⇒ 记账
+							reject = e.fileTranslationRejectReason(ctx, m, batch[i], lc)
 						}
 					}
+					// ★ B：真拨过就记账（成功传空串＝只记账、不记失败行；失败传子原因码）。
+					e.rescueMark(ctx, lc, m, reject)
 				}
 				// 本轮第2优先：批量后仍缺失的段逐段兜底（全新调用，绕过 KB/缓存）。
 				// ★ 段粒度预算检查：每段之间复核剩余预算，保证尾部段落也能分到时间。
@@ -1680,12 +1721,25 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						if ctx.Err() != nil || calls >= maxCalls {
 							break
 						}
-						calls++
-						if v, ok := e.translateSegmentMinimal(ctx, m, lc); ok && e.fileTranslationUsable(ctx, m, v, lc) {
-							addTrans(lc, m, v)
-							addModelHit() // ★ 同上一处：定向补译也是模型译文，计数跟着写入走（still 只含仍缺失段 ⇒ 不重复计）
-							se.done(lc, m, v)
+						// ★ 2026-12-04 B（接线点 1b）：定向补译与硬闸共用同一本账。
+						//   账本用完就**不拨**（这里不是 break——still 里别的段可能还有机会，
+						//   而 calls 记账只算真拨出去的次数，提前 ++ 会把额度白扣掉）。
+						if !e.rescueAllow(ctx, lc, m) {
+							continue
 						}
+						calls++
+						reject := "minimal_empty"
+						if v, ok := e.translateSegmentMinimal(ctx, m, lc); ok {
+							if e.fileTranslationUsable(ctx, m, v, lc) {
+								addTrans(lc, m, v)
+								addModelHit() // ★ 同上一处：定向补译也是模型译文，计数跟着写入走（still 只含仍缺失段 ⇒ 不重复计）
+								se.done(lc, m, v)
+								reject = ""
+							} else {
+								reject = e.fileTranslationRejectReason(ctx, m, v, lc)
+							}
+						}
+						e.rescueMark(ctx, lc, m, reject)
 					}
 				}
 			}
@@ -1811,11 +1865,24 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		result := fmt.Sprintf("[sensitive] 文件通道输出侧兑底替换 %d 段", n)
 		log.Println(result)
 	}
-	gateWarnings = append(gateWarnings, e.applySegmentGates(ctx, langTranslations, true, texts, fileHeaderCtx)...)
+	segWs, docGateFallback := e.applySegmentGatesDetailed(ctx, langTranslations, true, texts, fileHeaderCtx)
+	gateWarnings = append(gateWarnings, segWs...)
+	// ★ 2026-12-04 C3：文档门禁「修不了就按原文交付」的段必须计入未译出——
+	//   否则客户看到的是「全都译了」，而正文里夹着一行中文（AGENTS §19 族一最坏形态）。
+	//   这批计数发生在 gateWarnings 生成之后，因此在这里补账（map 已在上面的硬闸收尾段声明）。
+	if docGateFallback != nil {
+		for lc, n := range docGateFallback.Counts {
+			untranslated[lc] += n
+			untranslatedSegments[lc] = append(untranslatedSegments[lc], docGateFallback.Segments[lc]...)
+			untranslatedSegments[lc] = limitUntranslatedSegments(untranslatedSegments[lc])
+		}
+	}
 	// ★ 2026-11-30：文档级门禁 BLOCK 是硬阻断，不允许带病生成交付文件。
 	if block := docGateBlockMessage(gateWarnings); block != "" {
 		observability.Warn(ctx, "文件交付被文档级门禁阻断", "reason", block)
-		return &FileTranslateResult{Skill: "translation", Error: "文档门禁阻断：" + block}
+		// ★ 2026-12-04 E1：`block` 自己已含「文档门禁阻断」这句，这里再加前缀会让
+		//   客户看到的拒绝串里出现两次同样的词（现网 rejection_reason 就是那个形态）。
+		return &FileTranslateResult{Skill: "translation", Error: block}
 	}
 	gateWarnings = append(gateWarnings, leakWarnings...)
 	// ★ G4（2026-10-19 D5）：品牌名是不可译常量，工单/文件链此前没有挂件那道 guardReplyBrand。
@@ -2691,6 +2758,10 @@ func (e *Engine) reviewBatchSafe(ctx context.Context, sources, translations []st
 	idxs := make([]int, 0, len(sources))
 	var srcs, tgts []string
 	emptyN := 0
+	// ★ 2026-12-04 B（接线点 3）：空槽救援同样受段级账本约束。
+	//   `rescueOK[i]` 记"这一条空槽本轮允许送给审校"；已译出的行不受账本影响
+	//   （它们的审校语义是润色，不是救援，账本管的是"同一段被反复重拨"）。
+	rescueOK := map[int]bool{}
 	for i, tr := range translations {
 		if i >= len(sources) {
 			break // 两张表不等长时只处理有源文的那部分（下标越界会 panic，而这是非关键路径）
@@ -2702,6 +2773,11 @@ func (e *Engine) reviewBatchSafe(ctx context.Context, sources, translations []st
 		}
 		if strings.TrimSpace(tr) == "" {
 			emptyN++
+			// 账本用尽的空槽仍留在批次里（拿掉会改变同批其余条的上下文），
+			// 但**不采纳**它的审校产物——那就是"不再为这一段付费"的落地形态。
+			if e.rescueAllow(ctx, lang, sources[i]) {
+				rescueOK[i] = true
+			}
 		}
 		idxs = append(idxs, i)
 		srcs = append(srcs, sources[i])
@@ -2722,8 +2798,34 @@ func (e *Engine) reviewBatchSafe(ctx context.Context, sources, translations []st
 	out := make([]string, len(translations))
 	copy(out, translations)
 	for j, i := range idxs {
+		// ★ 2026-12-04 B：账本已用尽的空槽不再采纳（批次照发，只为不改变同批其余条的上下文）。
+		wasEmpty := strings.TrimSpace(translations[i]) == "" || translations[i] == translationFailureMark
+		if wasEmpty && !rescueOK[i] {
+			continue
+		}
 		if rev[j] != "" {
+			// ★ 2026-12-04 C4（四处采纳点之三）：覆盖前再判一次「结构不许变差」。
+			//   ReviewTranslationBatch 内部已按条判过（第二处），这里多一道不是重复劳动：
+			//   reviewBatchSafe 是文件链的采纳面，将来若有人把批量腿换成别的复核实现，
+			//   这一道仍然守着「润色稿不许比初翻少枚举标记/数字/行」。空旧稿（占位槽）恒放行。
+			if reason := reviewOutputKeepsStructure(sources[i], translations[i], rev[j]); reason != "" {
+				observability.Warn(ctx, "批量润色某条丢失了上一版已有的结构事实，该条保留原译文",
+					"reason", reason, "lang", lang, "index", i)
+				if wasEmpty {
+					e.rescueMark(ctx, lang, sources[i], reason)
+				}
+				continue
+			}
 			out[i] = rev[j]
+			if wasEmpty {
+				// 空槽被审校模型补出来了：记一次成功（只记账，不记失败行）。
+				e.rescueMark(ctx, lang, sources[i], "")
+			}
+			continue
+		}
+		if wasEmpty {
+			// 送出去了但审校也没补出来：记一次失败，让账本把它算进"这一段试过几次"。
+			e.rescueMark(ctx, lang, sources[i], "review_empty")
 		}
 	}
 	if onDone != nil {

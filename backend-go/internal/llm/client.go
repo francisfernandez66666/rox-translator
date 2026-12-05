@@ -355,6 +355,14 @@ type ChatResponse struct {
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"` // 模型返回的文本内容
+			// ★ 2026-12-04 D1（思考隔离第一道：类型隔离）：
+			//   推理系网关（DeepSeek-R1 / GLM-Z1 / 部分 OpenAI 兼容代理）把思维链放在
+			//   `reasoning_content`，与 `content` 是**两个字段**。
+			//   任何代码路径都不得把两者相加——相加的后果不是报错，而是客户拿到
+			//   "先吐一大段思考再给译文"的产物，且计费与内容双双失真。
+			//   这一字段当前只用于**观测与计费**（见 Usage.CompletionTokensDetails），
+			//   **禁止**把它拼进 Content（锁＝llm_reasoning_isolation_gate_test.go）。
+			ReasoningContent string `json:"reasoning_content"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"` // 结束原因（如 stop / length）
 	} `json:"choices"`
@@ -370,6 +378,28 @@ type Usage struct {
 	PromptTokensDetails struct {
 		CachedTokens int64 `json:"cached_tokens"` // 命中 prompt 缓存的输入 token 数
 	} `json:"prompt_tokens_details"`
+	// ★ 2026-12-04 D8（用户裁决 2「复核思考 token 由客户承担」）：
+	//   OpenAI 系把思维链 token 单列在这里（`completion_tokens_details.reasoning_tokens`）。
+	//   计费口径见 EffectiveCompletion：取 max(completion, reasoning)——
+	//   主流供应商已把思考计入 completion（max 恒等、不会多收），
+	//   若某家单列且不计入，max 正好把它补上。这个取法**只会让账单变多、不会变少**。
+	CompletionTokensDetails struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"` // 思维链消耗的 token 数（供应商不回传时为 0）
+	} `json:"completion_tokens_details"`
+}
+
+// EffectiveCompletion 返回本次调用应计费的输出 token 量。
+//
+// 口径（★ 2026-12-04 D8，用户裁决 2）：`max(completion_tokens, reasoning_tokens)`。
+// 为什么不是相加：主流供应商的 `completion_tokens` **已经包含**思考 token，相加会重复计费；
+// 为什么不是只取 completion：有的网关单列 reasoning 且不计入 completion，
+// 只取 completion 会让"客户资料烧掉的思考"白送（裁决 2 明确由客户承担）。
+// 为什么 max 是安全方向：两条分支下它都不小于真实用量，只会多收、不会少收。
+func (u Usage) EffectiveCompletion() int64 {
+	if u.CompletionTokensDetails.ReasoningTokens > u.CompletionTokens {
+		return u.CompletionTokensDetails.ReasoningTokens
+	}
+	return u.CompletionTokens
 }
 
 // Total 返回输入+输出合计 token 数。
@@ -389,7 +419,20 @@ var (
 	//   阈值判据看的是「这一次调用有多大」，不是「这单累计多大」——文化规则块／术语表膨胀
 	//   这类问题只在单次调用维度现形，累计值会被大量正常小请求摊平。
 	obsPromptLargeCalls atomic.Int64
+	// ★ 2026-12-04 D1：流式思考字符数累计（只记长度，不记内容）。
+	//   它的用途只有一个：回答"复核腿一枪到底烧了多少思考"——现网 39/39 条
+	//   「复核模型改写腿不可用」而日志里看不出是"没吐字"还是"全吐在思考里"。
+	//   **禁止**把这个值写进任何客户可见面（客户资料不进日志，AGENTS §21 同族）。
+	obsReasoningChars atomic.Int64
 )
+
+// recordReviewReasoningChars 归集一次流式调用的思考字符数（只记长度，不记内容）。
+// 参数 n: 本次调用累计的思考字符数（runes）。≤0 时什么都不做。
+func recordReviewReasoningChars(n int64) {
+	if n > 0 {
+		obsReasoningChars.Add(n)
+	}
+}
 
 // DefaultPromptTokenWarnThreshold 单次调用 prompt token 告警阈值默认值（8,000）。
 // 可用 env LLM_PROMPT_TOKEN_WARN_THRESHOLD 覆盖（≤0 视为未配置→默认）。
@@ -410,6 +453,8 @@ type LLMObservability struct {
 	TtftSamples     int64   // TTFT 样本数（子毫秒调用会记 0ms，样本数用于判断均值可信度）
 	// PromptLargeCalls 单次 prompt 超阈值的调用数（N-01 成本失控监控腿；与上面各字段同属内部观测）。
 	PromptLargeCalls int64
+	// ReasoningChars 流式调用累计思考字符数（★ 2026-12-04 D1；只记长度，不含内容）。
+	ReasoningChars int64
 }
 
 // Observability 取进程级 LLM 观测快照（api 层 /metrics 导出用）。
@@ -424,7 +469,7 @@ func Observability() LLMObservability {
 	}
 	return LLMObservability{PromptTokens: p, CachedTokens: c, CacheRate: rate,
 		StreamCalls: obsStreamCalls.Load(), StreamTtftAvgMs: ttft, TtftSamples: n,
-		PromptLargeCalls: obsPromptLargeCalls.Load()}
+		PromptLargeCalls: obsPromptLargeCalls.Load(), ReasoningChars: obsReasoningChars.Load()}
 }
 
 // recordChatUsageObs 归集一次 chat 调用（非流式/流式共用）的输入侧观测：prompt 与缓存命中量。
@@ -560,6 +605,33 @@ func WithUsageCollector(ctx context.Context, uc *UsageCollector) context.Context
 func CollectorFrom(ctx context.Context) *UsageCollector {
 	uc, _ := ctx.Value(usageCollectorKey{}).(*UsageCollector)
 	return uc
+}
+
+// UsageProbe 单次调用的用量观察口（prompt, completion）。
+//
+// ★ 2026-12-04 D3：复核腿要判「这一次是不是被预算掐死」（finish=length 且 completion≈budget），
+// 但 CallChat/StreamChat 的返回值只有 (content, finish, err)——计费归集走的是共享的
+// UsageCollector，它只有累计值，拿不到"这一次"的量（多语言并发时更分不清）。
+//
+// 为什么不改函数签名：CallChat/StreamChat 有几十个调用点，改签名＝把一次观测需求扩散成
+// 全仓改动。为什么不在 Collector 上加 last：那个收集器是跨调用共享的，并发下 last 属于谁
+// 没有定义。⇒ 只加一个 ctx 作用域的观察口，只在**已经算出真实用量**的那一行旁边回调，
+// 与计费归集同源同值（不新增第二把尺子：探针读的就是 uc.Add 同一个变量）。
+type UsageProbe func(prompt, completion int64)
+
+// usageProbeKey ctx 存取键（私有类型防碰撞）。
+type usageProbeKey struct{}
+
+// WithUsageProbe 向 ctx 注入单次调用用量观察口。
+func WithUsageProbe(ctx context.Context, fn UsageProbe) context.Context {
+	return context.WithValue(ctx, usageProbeKey{}, fn)
+}
+
+// probeUsage 回调 ctx 里的观察口；未注入则什么都不做。
+func probeUsage(ctx context.Context, prompt, completion int64) {
+	if fn, _ := ctx.Value(usageProbeKey{}).(UsageProbe); fn != nil {
+		fn(prompt, completion)
+	}
 }
 
 // abortKey ctx 存取键：实时计费钩子在余额不足时取出取消函数，中止整次翻译任务。
@@ -788,14 +860,19 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 		return failChat(ctx, endpoint, model, fmt.Errorf("LLM 无 choices"))
 	}
 	// ★ 真实 token 用量归集：ctx 注入收集器时累加（供按实际费用计费）
+	// ★ 2026-12-04 D8：输出量取 EffectiveCompletion＝max(completion, reasoning)，
+	//   让"复核腿烧掉的思考"也进客户账单（用户裁决 2）。口径解释见 Usage.EffectiveCompletion。
+	outTok := cr.Usage.EffectiveCompletion()
 	if uc := CollectorFrom(ctx); uc != nil {
-		uc.Add(cr.Usage.PromptTokens, cr.Usage.CompletionTokens)
+		uc.Add(cr.Usage.PromptTokens, outTok)
 	}
+	// ★ 2026-12-04 D3：单次用量观察口（与上面归集同源同值，只供复核腿判"预算耗尽"）。
+	probeUsage(ctx, cr.Usage.PromptTokens, outTok)
 	// ★ B1 观测面：输入侧 prompt 与缓存命中量归集（仅 /metrics，计费行为不变）
 	recordChatUsageObs(ctx, model, cr.Usage.PromptTokens, cr.Usage.PromptTokensDetails.CachedTokens)
 	// ★ 实时计费：每次 chat 调用后立即扣减，余额不足则中止翻译（边工作边计费，防白嫖）
 	if c.OnUsage != nil {
-		if err := c.OnUsage(ctx, model, cr.Usage.PromptTokens, cr.Usage.CompletionTokens); err != nil {
+		if err := c.OnUsage(ctx, model, cr.Usage.PromptTokens, outTok); err != nil {
 			return "", "", err
 		}
 	}
@@ -825,6 +902,18 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	// ★ H2：流式路径同样注入术语约束（与 CallChat 同规则）
 	if cs := TermConstraintsFromCtx(ctx); len(cs) > 0 && c.SupportsConstraints {
 		payload["x_term_constraints"] = cs
+	}
+	// ★ 2026-12-04 D4b：厂商私有字段（WithChatExtraParams）必须与 CallChat **同一口径**合并。
+	//   旧形态只有 CallChat 读这里，于是"某条腿走流式就丢了厂商私有字段"——
+	//   这个差异**不会报错**，只会让两家行为不同（AGENTS §一·11 多把尺子）。
+	//   合并顺序与保留键过滤逐字照抄 CallChat：私有字段只能**新增**键，
+	//   改不动 model/messages/max_tokens/temperature/stream。
+	//   锁＝llm_stream_extras_parity_gate_test.go（同一 ctx 分别走两条腿，请求体 extras 逐键相等）。
+	for k, v := range ChatExtraParamsFromCtx(ctx) {
+		if chatReservedPayloadKeys[k] {
+			continue
+		}
+		payload[k] = v
 	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
@@ -877,6 +966,7 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 		finish       string
 		prompt       int64
 		completion   int64
+		reasoning    int64 // ★ 2026-12-04 D1：思考 token 单独累计，**永不写进正文缓冲**
 		cached       int64 // ★ B1：usage.prompt_tokens_details.cached_tokens（内部观测，不参与计费判定）
 		ttftRecorded bool
 	)
@@ -895,12 +985,22 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 			Choices []struct {
 				Delta struct {
 					Content string `json:"content"`
+					// ★ 2026-12-04 D1（思考隔离第二道：流式隔离）：
+					//   推理系网关会把思维链按 delta.reasoning_content 分片推下来。
+					//   这里**只累加到独立计数、禁止写进 full/onDelta**——
+					//   写进去的后果是客户看到"先一大段思考再译文"，且该文本会被当成译文
+					//   入库与计费（锁＝llm_reasoning_isolation_gate_test.go 的流式腿）。
+					ReasoningContent string `json:"reasoning_content"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage *struct {
 				PromptTokens     int64 `json:"prompt_tokens"`
 				CompletionTokens int64 `json:"completion_tokens"`
+				// ★ 2026-12-04 D8：思考 token 读在这里，计费取 max(completion, reasoning)。
+				CompletionTokensDetails struct {
+					ReasoningTokens int64 `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
 				// ★ B1：部分兼容端点在尾包 usage 里回传缓存命中明细（无则为 0，不影响计费）
 				PromptTokensDetails struct {
 					CachedTokens int64 `json:"cached_tokens"`
@@ -911,6 +1011,10 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 			continue // 心跳/非 JSON 分片
 		}
 		for _, ch := range chunk.Choices {
+			// ★ 2026-12-04 D1：思考增量只累加长度计数，绝不进正文、绝不回调 onDelta。
+			if ch.Delta.ReasoningContent != "" {
+				reasoning += int64(len([]rune(ch.Delta.ReasoningContent)))
+			}
 			if ch.Delta.Content != "" {
 				// ★ B1：首个非空 delta 即 TTFT 样本（每调用只记 1 个）
 				if !ttftRecorded {
@@ -931,6 +1035,11 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 			prompt = chunk.Usage.PromptTokens
 			completion = chunk.Usage.CompletionTokens
 			cached = chunk.Usage.PromptTokensDetails.CachedTokens
+			// 尾包若单列思考 token，按 D8 口径并入计费输出量
+			// （max(completion, reasoning)，与 Usage.EffectiveCompletion 同一把尺子）。
+			if rt := chunk.Usage.CompletionTokensDetails.ReasoningTokens; rt > completion {
+				completion = rt
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -942,9 +1051,16 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	// ★ B1 观测面：流式调用完成后归集（走到这里即 usage 可信）
 	recordChatUsageObs(ctx, model, prompt, cached)
 	obsStreamCalls.Add(1)
+	// ★ 2026-12-04 D1：思考字符数只进观测，用于回答"这条腿到底一枪烧了多少"；
+	//   不进正文、不进客户日志（客户资料不许落日志，AGENTS §21 同族）。
+	if reasoning > 0 {
+		recordReviewReasoningChars(reasoning)
+	}
 	if uc := CollectorFrom(ctx); uc != nil {
 		uc.Add(prompt, completion)
 	}
+	// ★ 2026-12-04 D3：单次用量观察口（与上面归集同源同值，只供复核腿判"预算耗尽"）。
+	probeUsage(ctx, prompt, completion)
 	if c.OnUsage != nil {
 		if err := c.OnUsage(ctx, model, prompt, completion); err != nil {
 			return "", "", err

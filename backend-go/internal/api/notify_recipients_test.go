@@ -136,8 +136,10 @@ func TestNotifySuperAdminsRefTypeSingleList(t *testing.T) {
 	if got := countRef(t, st, super.ID, "not_in_list_yet"); got != 1 {
 		t.Fatalf("名单外类型落库条数 = %d，期望 1", got)
 	}
-	// 六个字面量逐个钉死：改任一个＝存量行的 ref_type 与前端落点表错位（跨语言锁读的就是这份）
-	want := []string{"ticket", "feedback", "quota", "tenant", "kb_scrape", "pay_manual"}
+	// 七个字面量逐个钉死：改任一个＝存量行的 ref_type 与前端落点表错位（跨语言锁读的就是这份）
+	// ★ 2026-12-05 补：model_error 是 2026-11-29 S5 批新增的上游模型失败类目，
+	//   本断言当时漏跟（名单已 7 条、期望仍写 6），属于「实现改了、判据没跟」的陈旧锁。
+	want := []string{"ticket", "feedback", "quota", "tenant", "kb_scrape", "pay_manual", "model_error"}
 	if len(store.NotifyRefTypes) != len(want) {
 		t.Fatalf("NotifyRefTypes 长度 = %d，期望 %d", len(store.NotifyRefTypes), len(want))
 	}
@@ -154,6 +156,7 @@ func TestNotifySuperAdminsRefTypeSingleList(t *testing.T) {
 		{store.NotifyRefTenant, "tenant"},
 		{store.NotifyRefKbScrape, "kb_scrape"},
 		{store.NotifyRefPayManual, "pay_manual"},
+		{store.NotifyRefModelError, "model_error"},
 	} {
 		if p[0] != p[1] {
 			t.Errorf("ref_type 常量被改成 %q，历史行仍是 %q ⇒ 铃铛落点认不到", p[0], p[1])

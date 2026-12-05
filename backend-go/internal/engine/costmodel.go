@@ -143,7 +143,13 @@ func EstimateChatTokens(sourceText string, targetLangs []string, mode, sourceLan
 			maxTok += leg1 // 快速档不做校对 ⇒ 上限就是初翻那一腿
 			continue
 		}
-		leg2 := review + src + out + out // 校对腿输入＝原文＋上一版译文，输出＝本版译文
+		// ★ 2026-12-04 D8：第二个 out 换成 reviewOutFloorTokens(src)。
+		//   旧形态 leg2 = review + src + out + out，其中第二个 out 就是"本版译文的产出量"、
+		//   恒等于 src（纯 1:1 折中）——而实发预算自 D2 起是 reviewBudget(上一版译文)；
+		//   预估此刻还没有上一版，取 src 作上界代入，与 reviewBudget 共用同一组常量
+		//   （ratio 16／floor 1024／ceiling 8192，等值锁＝TestReviewEstimateUpperBoundUsesReviewBudget）。
+		//   ⚠️ 只换这一个 out：前一个 out 是"上一版译文"这一侧的输入量，仍按 1:1 折中。
+		leg2 := review + src + out + reviewOutFloorTokens(src) // 校对腿输入＝原文＋上一版译文，输出＝本版译文
 		maxTok += leg1 + leg2
 	}
 	if maxTok < minTok {

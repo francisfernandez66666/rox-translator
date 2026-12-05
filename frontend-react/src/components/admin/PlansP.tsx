@@ -38,6 +38,14 @@ import {
   CHAT_SEG_TIER_RANGES,
   type ChatSegTierField,
 } from '@/lib/chatSegTiers'
+// ★ 2026-12-04 D6：复核腿三档（熔断轮数/冷却秒数/批量段数）的字段名与区间同样只走纯模块。
+//   ⚠️ 这一族也没有 0 档语义（0 同时表示"立刻重试"与"永不再试"），别照抄分段那族的 0 合法。
+import {
+  REVIEW_TIER_CONFIG_KEYS,
+  REVIEW_TIER_FIELDS,
+  REVIEW_TIER_RANGES,
+  type ReviewTierField,
+} from '@/lib/reviewTiers'
 import { fmtPoints } from '@/utils/points' // ★ S1 积分展示
 import type { ChangeEvent } from 'react'
 import { Button, DataTable, Dialog, Switch, StatusPill, Badge, Link, type StatusTone } from '@/ui/langcross/src'
@@ -60,6 +68,8 @@ import {
   adminTextLineTiers, adminTextLineTiersSave,
     // ★ 2026-11-01 DEF-P1-05 B2：即时翻译分段两条档位（走不走分段／分段总积分上限）的运营配置口。
     adminChatSegTiers, adminChatSegTiersSave,
+    // ★ 2026-12-04 D6：复核腿三档（熔断轮数／冷却秒数／批量段数）的运营配置口。
+    adminReviewTiers, adminReviewTiersSave,
     // ★ 2026-11-23 tier3 采集语义闸回译模型的超管配置口（白名单由后端唯一声明）。
     adminScrapeBacktranslate, adminScrapeBacktranslateSave,
   adminGrowthFunnel, // ★ F-64②（批 I-10）：漏斗看板原先裸调 request()，后端已改诚实状态码 ⇒ 收进接口层（内部包 bizResp）
@@ -292,6 +302,15 @@ export function PlansP() {
   const [csMeta, setCsMeta] = useState<{
     ready: boolean
     rows: Partial<Record<ChatSegTierField, { stored: string; dirty: boolean; def: number }>>
+  }>({ ready: false, rows: {} })
+  // ★ 2026-12-04「全量译出与复核腿存活」批 D6：复核腿三档（熔断轮数／冷却秒数／批量段数）。
+  //   与 tlForm 同一口径，两条判据都不许省：① 表单填**生效值**（读侧钳位后的那一档），
+  //   库里脏字面量另存 rows.stored 只做标注；② ready 为假 ⇒ 禁提交（回显没成功不许写）。
+  //   ⚠️ 这一族也没有 0 档语义（与分段那族相反），0 不许当合法档收进来。
+  const [rvForm, setRvForm] = useState<Record<ReviewTierField, string>>({ fail_streak: '', backoff_sec: '', batch_max: '' })
+  const [rvMeta, setRvMeta] = useState<{
+    ready: boolean
+    rows: Partial<Record<ReviewTierField, { stored: string; dirty: boolean; def: number }>>
   }>({ ready: false, rows: {} })
   // ★ #75 C 端报价口径：/api/me/package 透出的 quote_currency + fx_rates_snapshot，
   //   收银台据此把人民币实收金额折算成本币展示值（仅展示，实扣仍是 CNY）。
@@ -546,13 +565,41 @@ function stopPolling() { if (payTimer.current) { clearInterval(payTimer.current)
     setCsMeta({ ready: true, rows })
   }, [isSuper, guardRead])
 
+  // loadRvTiers 回显复核腿三档（★ 2026-12-04 D6）。与 loadTlTiers 同一口径：
+  // 输入框填 tiers（读侧钳位后的生效值），库里原值另存 rows.stored 只做标注——
+  // 绝不把脏字面量塞进输入框（原样点保存＝把"系统从没在用过的数"钉成正式配置）。
+  // 区间预拦不在这里，在 saveRvTiers 里读 REVIEW_TIER_RANGES 那一份唯一出处
+  //（本组件不写第二份 1~10 / 1~3600 / 5~20；跨侧等值由 reviewTiers.crossSide 那条锁钉）。
+  const loadRvTiers = useCallback(async () => {
+    if (!isSuper) return
+    const r: Any = await guardRead(adminReviewTiers)
+    if (!r.success) {
+      setRvMeta((m) => ({ ...m, ready: false }))
+      return
+    }
+    const eff = (r.tiers as Record<string, number>) || {}
+    const stored = (r.stored as Record<string, string>) || {}
+    const defs = (r.defaults as Record<string, number>) || {}
+    const form = {} as Record<ReviewTierField, string>
+    const rows: Record<string, { stored: string; dirty: boolean; def: number }> = {}
+    for (const k of REVIEW_TIER_FIELDS) {
+      const e = Number(eff[k] ?? 0)
+      form[k] = String(e)
+      const st = String(stored[REVIEW_TIER_CONFIG_KEYS[k]] ?? '').trim()
+      // 库内原值与生效值不等 ⇒ 标脏（越界被钳位、或脏值回落缺省），界面上必须看得出来
+      rows[k] = { stored: st, dirty: st !== '' && !(Number.isFinite(Number(st)) && Number(st) === e), def: Number(defs[k] ?? 0) }
+    }
+    setRvForm(form)
+    setRvMeta({ ready: true, rows })
+  }, [isSuper, guardRead])
+
   // loadAll 计费面板整体刷新：租户先取套餐，再并行拉订单/发票/配额/商业包
   // ★ F-55（批 I-3）时序半：切换器一改就整盘重取。旧实现只在挂载时拉一次，
   //   超管从租户 A 切到 B 后屏上仍是 A 的配额，此时点保存＝把 A 的数写进 B（读写同源的另一半）。
   const loadAll = useCallback(async () => {
     if (!isSuper) await loadPackage()
-    await Promise.all([loadOrders(), loadInvoices(), loadQuota(), loadPkgs(), loadTlTiers(), loadCsTiers()])
-  }, [isSuper, ad.activeTenantId, loadPackage, loadOrders, loadInvoices, loadQuota, loadPkgs, loadTlTiers, loadCsTiers])
+    await Promise.all([loadOrders(), loadInvoices(), loadQuota(), loadPkgs(), loadTlTiers(), loadCsTiers(), loadRvTiers()])
+  }, [isSuper, ad.activeTenantId, loadPackage, loadOrders, loadInvoices, loadQuota, loadPkgs, loadTlTiers, loadCsTiers, loadRvTiers])
   useEffect(() => { void loadAll() }, [loadAll])
 
     // subscribe 订阅套餐：建单→弹收款台（券码非空时一并提交，服务端按折后金额出码）
@@ -1120,6 +1167,41 @@ async function savePayChannels() {
     try {
       const r: Any = await adminChatSegTiersSave({ reset: true })
       if (toastResp(r, t('common.save'))) await loadCsTiers()
+    } catch (e: any) { void toastError(e?.message || t('common.saveFail')) }
+  }
+
+  // saveRvTiers 保存复核腿三档（★ 2026-12-04 D6）。客户端先把与服务端同区间的三道门挡住
+  // （三项齐全、是整数、落在 ranges 内），脏输入不进请求：这三条改的是**所有租户每一单**的
+  // 复核腿存活形态（多久放弃、冷却多久、一批多少段），报一句后端天书不如当场说明该填什么。
+  // ★ 区间一律取 REVIEW_TIER_RANGES 现值（与后端 reviewCfgFields 同源，别在这里写死数字）。
+  // ⚠️ 本族**没有 0 档语义**：下界都是 1（或 5），0 会被下面的预拦挡住——那是设计，
+  //    关熔断的唯一出口是部署级 env REVIEW_BACKOFF_OFF=1，不是在这里填 0。
+  async function saveRvTiers() {
+    const nums: Partial<Record<ReviewTierField, number>> = {}
+    for (const k of REVIEW_TIER_FIELDS) {
+      const raw = String(rvForm[k] ?? '').trim()
+      const n = Number(raw)
+      const [lo, hi] = REVIEW_TIER_RANGES[k]
+      if (raw === '' || !Number.isInteger(n) || n < lo || n > hi) {
+        void toastWarn(t('billing.rvNeedAll'))
+        return
+      }
+      nums[k] = n
+    }
+    try {
+      const r: Any = await adminReviewTiersSave(nums)
+      // 保存成功后**用响应体回显生效值**（不自己拼入参）：钳位/脏值时两者不同，
+      // 界面上留下的必须是"链路此刻真正在用的那一档"。
+      if (toastResp(r, t('common.save'))) await loadRvTiers()
+    } catch (e: any) { void toastError(e?.message || t('common.saveFail')) }
+  }
+
+  // resetRvTiers 清空三档回代码缺省（批量清空动作 ⇒ 二次确认，只在动作函数内部弹一次）
+  async function resetRvTiers() {
+    if (!(await confirmDialog({ body: t('billing.rvConfirmReset'), danger: true }))) return
+    try {
+      const r: Any = await adminReviewTiersSave({ reset: true })
+      if (toastResp(r, t('common.save'))) await loadRvTiers()
     } catch (e: any) { void toastError(e?.message || t('common.saveFail')) }
   }
 
@@ -1716,6 +1798,50 @@ async function savePayChannels() {
                 seg: String(csForm.per_paragraph ?? ''), cap: String(csForm.max_points ?? ''),
                 storedSeg: String(csMeta.rows.per_paragraph?.stored ?? ''),
                 storedCap: String(csMeta.rows.max_points?.stored ?? ''),
+              })}
+            </div>
+          </div>
+
+          {/* ★ 2026-12-04（D6）复核腿三档：与上面两族同一面板同一形态（同为"影响每一单
+              等待与成功率"的平台级运营档位），不新造页面、不开第二套 KV 编辑面。
+              ⚠️ 判据方向与分段那族相反、与逐行翻译那族相同：**没有 0 档语义**，
+              所以输入框 min 取 ranges 下界、预拦不许把下界以下放行；关熔断走部署级
+              env REVIEW_BACKOFF_OFF=1。每个字段右侧标注**库内原值 vs 生效值**的差异。 */}
+          <div style={{ marginTop: 12, borderTop: '1px dashed var(--adm-line)', paddingTop: 10 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <span style={{ fontWeight: 600, fontSize: 16 }}>{t('billing.rvSection')}</span>
+              <Button onClick={saveRvTiers} disabled={!rvMeta.ready}>{t('common.save')}</Button>
+              <Button onClick={resetRvTiers} disabled={!rvMeta.ready}>{t('billing.estReset')}</Button>
+            </div>
+            <div style={{ fontSize: 15, color: 'var(--adm-faint)', margin: '4px 0 8px' }}>{t('billing.rvHint')}</div>
+            {([
+              ['fail_streak', t('billing.rvFailStreak')],
+              ['backoff_sec', t('billing.rvBackoff')],
+              ['batch_max', t('billing.rvBatchMax')],
+            ] as Array<[ReviewTierField, string]>).map(([f, label]) => {
+              const m = rvMeta.rows[f]
+              const [lo, hi] = REVIEW_TIER_RANGES[f]
+              return (
+                <div key={f} style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 15, color: 'var(--adm-hint)', width: 300 }}>{label}</span>
+                  <input className="lc-input" type="number" step="1" min={lo} max={hi} style={{ width: 140 }}
+                         value={rvForm[f]} disabled={!rvMeta.ready}
+                         onChange={(e) => setRvForm((c) => ({ ...c, [f]: e.target.value }))} />
+                  {!m || m.stored === '' ? (
+                    <span style={{ fontSize: 14, color: 'var(--adm-faint)' }}>{tpl('billing.estDefault', { v: String(m?.def ?? '') })}</span>
+                  ) : m.dirty ? (
+                    <span style={{ fontSize: 14, color: 'var(--adm-amber-tx)' }}>{tpl('billing.estDirty', { v: m.stored, d: String(m.def) })}</span>
+                  ) : null}
+                </div>
+              )
+            })}
+            <div style={{ fontSize: 14, color: 'var(--adm-faint)', marginTop: 8 }}>
+              {tpl('billing.rvRange', {
+                streak: String(rvForm.fail_streak ?? ''), backoff: String(rvForm.backoff_sec ?? ''),
+                batch: String(rvForm.batch_max ?? ''),
+                storedStreak: String(rvMeta.rows.fail_streak?.stored ?? ''),
+                storedBackoff: String(rvMeta.rows.backoff_sec?.stored ?? ''),
+                storedBatch: String(rvMeta.rows.batch_max?.stored ?? ''),
               })}
             </div>
           </div>

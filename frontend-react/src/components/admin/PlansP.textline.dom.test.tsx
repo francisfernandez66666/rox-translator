@@ -89,6 +89,10 @@ vi.mock('@/api', () => ({
   //   但缺这两个导出会让整块面板在渲染期撞 undefined 调用（AGENTS 那条「夹具必须补齐全部导出」）。
   adminChatSegTiers: vi.fn(async () => ({ success: true, tiers: { per_paragraph: 1, max_points: 60 }, stored: { text_chat_per_paragraph: '', chat_segment_max_points: '' }, defaults: { per_paragraph: 1, max_points: 60 }, ranges: { per_paragraph: [0, 1], max_points: [0, 100000] } })),
   adminChatSegTiersSave: vi.fn(async () => ({ success: true })),
+  // ★ 2026-12-04 D6：复核腿三档的运营配置口（PlansP 现在会读它）。
+  //   桩给代码缺省态（连续 3 轮进冷却／冷却 300 秒／单批 15 段／库里没表态）。
+  adminReviewTiers: vi.fn(async () => ({ success: true, tiers: { fail_streak: 3, backoff_sec: 300, batch_max: 15 }, stored: { review_fail_streak: '', review_backoff_sec: '', review_batch_max: '' }, defaults: { fail_streak: 3, backoff_sec: 300, batch_max: 15 }, ranges: { fail_streak: [1, 10], backoff_sec: [1, 3600], batch_max: [5, 20] } })),
+  adminReviewTiersSave: vi.fn(async () => ({ success: true })),
   adminTextLineTiers: vi.fn(async () => {
     if (S.getFail === '403') {
       // 后端读面对非平台超管回 403（bizResp 会把 403 照抛以触发重登录），这里造同一形态

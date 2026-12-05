@@ -18,8 +18,14 @@ import (
 
 // f38Harness 复用 fwpGate 假上游装配并补齐 singleLangRaw 需要的熔断器
 // （applySegmentGates 路径不经过 breaker，直接驱动 singleLangRaw 时必须显式初始化）。
+//
+// ★ 2026-12-04 D4：改写腿默认走"流式优先"（绕开 60s 响应头超时），而本组用例数的是
+// **重译轮次**、不是 HTTP 往返（假上游只回 JSON，流式那一枪必然回退非流式 ⇒ 一次轮次两次请求）。
+// ⇒ 这里显式关掉流式优先，让"1 轮 = 1 次上游调用"这个等值关系继续成立；
+// 流式优先本身另有 llm 包的专门判据，不靠本文件。
 func f38Harness(t *testing.T, replies ...string) *fwpGateHarness {
 	t.Helper()
+	t.Setenv("REVIEW_STREAM_FIRST", "0")
 	h := fwpGateEngine(t, replies...)
 	h.eng.breaker = NewBreaker(3, time.Minute)
 	return h

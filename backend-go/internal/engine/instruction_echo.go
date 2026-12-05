@@ -251,8 +251,11 @@ func (e *Engine) echoGuardOff() bool {
 //
 //	采纳判据与诊断读数必须读同一组纯函数，否则诊断会说"骨架拒的"而实际是"回显拒的"。
 func (e *Engine) fileTranslationRejectReason(ctx context.Context, src, out, targetLang string) string {
-	if !IsTranslationUsable(src, out) {
-		return "IsTranslationUsable"
+	// ★ 2026-12-04 A1：直接透出可用性判据的**子原因码**（empty／same_as_source／…），
+	// 不再返回 "IsTranslationUsable" 这个黑箱名——下游据此分类记账（A2 表）与收手（B 账本）。
+	// 源码锁 usability_reason_gate_test.go 会扫全仓，禁止任何 `=="IsTranslationUsable"` 分支长回来。
+	if issue := translationUsabilityIssue(src, out); issue != "" {
+		return issue
 	}
 	// ★ P0 骨架判据补强（2026-11-20，Q5 定案）：带品牌英文的骨架（旧判据靠 hasLetterRun
 	//   会放行）在此拦下。放在 echoGuardOff() 之前——骨架是交付正确性问题，不受 echo 应急档控制。
@@ -384,18 +387,27 @@ func (e *Engine) retryLineUntilUsableDiag(ctx context.Context, src, targetLang s
 		if ctx.Err() != nil {
 			break
 		}
+		// ★ 2026-12-04 B（接线点 4）：补译梯与文件链各救援腿共用同一本账。
+		//   即时链没有工单上下文，账本走进程内 LRU（同一条源文被反复补译同样要封顶）。
+		if !e.rescueAllow(ctx, targetLang, src) {
+			break
+		}
 		diag.MainRounds++
 		v, ok := e.translateSegmentMinimal(ctx, src, targetLang)
 		if !ok || strings.TrimSpace(v) == "" {
 			diag.LastCandLen = 0
 			diag.LastCandKind = "empty"
+			e.rescueMark(ctx, targetLang, src, "empty")
 			continue
 		}
 		diag.LastCandLen = len([]rune(strings.TrimSpace(v)))
 		if e.fileTranslationUsable(ctx, src, v, targetLang) {
+			e.rescueMark(ctx, targetLang, src, "")
 			return v, true, diag
 		}
 		diag.LastCandKind = e.candidateKind(ctx, src, v, targetLang)
+		// ★ 2026-12-04 B：这一次真拨了上游、产物被判据拒 ⇒ 记一次（失败行只在首失败时打）。
+		e.rescueMark(ctx, targetLang, src, diag.LastCandKind)
 		if v == last {
 			break
 		}
@@ -404,17 +416,21 @@ func (e *Engine) retryLineUntilUsableDiag(ctx context.Context, src, targetLang s
 	// ★ 换模型档（取向 4）：主模型的 N 轮已经全部落空，改用校对模型单独翻这一段。
 	// 只在主模型腿真的没救时才走到这里，所以对正常单的成本影响为零；
 	// 判据仍然只用 fileTranslationUsable——换模型不是换尺子。
-	if ctx.Err() == nil {
+	// ★ 2026-12-04 B：换模型这一枪同样受账本约束（它比主模型更贵，更需要封顶）。
+	if ctx.Err() == nil && e.rescueAllow(ctx, targetLang, src) {
 		diag.ReviewTried = true
 		if v, ok := e.translateSegmentByReviewModel(ctx, src, targetLang); ok {
 			diag.LastCandLen = len([]rune(strings.TrimSpace(v)))
 			if e.fileTranslationUsable(ctx, src, v, targetLang) {
+				e.rescueMark(ctx, targetLang, src, "")
 				return v, true, diag
 			}
 			diag.LastCandKind = e.candidateKind(ctx, src, v, targetLang)
+			e.rescueMark(ctx, targetLang, src, diag.LastCandKind)
 		} else {
 			diag.LastCandLen = 0
 			diag.LastCandKind = "empty"
+			e.rescueMark(ctx, targetLang, src, "review_empty")
 		}
 	}
 	return "", false, diag

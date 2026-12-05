@@ -36,8 +36,15 @@ type reviewCaptureStub struct {
 }
 
 // reviewEngine 装配一个只回固定内容的假上游，并保留收到的每一段 prompt。
+//
+// ★ 2026-12-05 补：每个用例开头清空**进程级**段级救援账本（segRescueLedger）。
+// 该账本按 (ticketID|lang|srcHash) 记账，本组用例都在无工单上下文（ticketID=0）下跑，
+// 同一个源文会共用同一个键；整包跑时前面的用例把额度（默认 3 次）用尽，
+// 后面那条就会"拨了但不采纳"（`rescueOK[i]=false`），单独跑却恒绿——
+// 这是测试隔离问题，不是产品缺陷。resetSegRescueLedger 是产品代码零调用的单测专用口。
 func reviewEngine(t *testing.T, reply string) (*Engine, *reviewCaptureStub, *imgStub) {
 	t.Helper()
+	resetSegRescueLedger()
 	cap := &reviewCaptureStub{}
 	e, stub := imgEngine(t, func(user string) string {
 		cap.mu.Lock()

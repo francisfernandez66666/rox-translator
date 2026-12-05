@@ -91,22 +91,38 @@ func (e *Engine) repairChatTranslations(ctx context.Context, src, srcLang string
 			continue
 		}
 		// 1) 极简指令兜底：与文件链同一个实现，不在这里重复拼 TranslateOne 参数。
-		if v, ok := e.translateSegmentMinimal(ctx, src, lc); ok {
-			if e.chatUsabilityIssue(ctx, src, srcLang, lc, v) == "" {
-				allTr[lc] = v
-				observability.Warn(ctx, "即时翻译首翻不可用，极简指令兜底成功", "lang", lc, "reason", reason)
-				continue
-			}
-		}
-		// 2) 强制 fallback 模型：避开正在退化的纯翻译模型；未配置则跳过。
-		if e.Cfg != nil && strings.TrimSpace(e.Cfg.HunyuanFallbackModel) != "" {
-			if v, ok := e.translateSegmentMinimal(withForcedFallbackModel(ctx), src, lc); ok {
+		// ★ 2026-12-04 B（接线点 5a）：即时链与文件链共用同一本救援账本。
+		//   即时链没有工单上下文，账本按 (0, lang, sha256(src)) 走进程内 LRU——
+		//   同一条源文被反复补译同样要封顶，否则"即时翻译可以无限打"这一条从没被约束过。
+		if e.rescueAllow(ctx, lc, src) {
+			v, ok := e.translateSegmentMinimal(ctx, src, lc)
+			reject := "empty"
+			if ok {
 				if e.chatUsabilityIssue(ctx, src, srcLang, lc, v) == "" {
 					allTr[lc] = v
+					e.rescueMark(ctx, lc, src, "")
+					observability.Warn(ctx, "即时翻译首翻不可用，极简指令兜底成功", "lang", lc, "reason", reason)
+					continue
+				}
+				reject = e.chatUsabilityIssue(ctx, src, srcLang, lc, v)
+			}
+			e.rescueMark(ctx, lc, src, reject)
+		}
+		// 2) 强制 fallback 模型：避开正在退化的纯翻译模型；未配置则跳过。
+		// ★ 2026-12-04 B（接线点 5b）：fallback 模型这一枪同样受账本约束（它最贵，最需要封顶）。
+		if e.Cfg != nil && strings.TrimSpace(e.Cfg.HunyuanFallbackModel) != "" && e.rescueAllow(ctx, lc, src) {
+			v, ok := e.translateSegmentMinimal(withForcedFallbackModel(ctx), src, lc)
+			reject := "empty"
+			if ok {
+				if e.chatUsabilityIssue(ctx, src, srcLang, lc, v) == "" {
+					allTr[lc] = v
+					e.rescueMark(ctx, lc, src, "")
 					observability.Warn(ctx, "即时翻译极简腿仍不可用，fallback 模型兜底成功", "lang", lc, "reason", reason)
 					continue
 				}
+				reject = e.chatUsabilityIssue(ctx, src, srcLang, lc, v)
 			}
+			e.rescueMark(ctx, lc, src, reject)
 		}
 		// 3) 仍不可用：清空并出声。清空后若所有语种都为空，HandleText 的
 		//    convergeEmptyResult 会把结果收敛成 upstream_failed，客户看到的是诚实失败。

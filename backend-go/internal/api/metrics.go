@@ -284,6 +284,12 @@ func (s *Server) metricsText() string {
 	//   只有计数能在「成本开始失控」那天被看板看见；同样只出监控侧，不进客户面。
 	sb.WriteString("# HELP translator_llm_prompt_over_threshold_total 单次 prompt token 超阈值（默认 8000，env LLM_PROMPT_TOKEN_WARN_THRESHOLD 可调）的调用数\n# TYPE translator_llm_prompt_over_threshold_total counter\n")
 	sb.WriteString(fmt.Sprintf("translator_llm_prompt_over_threshold_total %d\n", obs.PromptLargeCalls))
+	// ★ 2026-12-04 D1：流式调用累计思考字符数（只记长度，不含内容）。
+	//   这条序列存在的理由：思考段（reasoning_content）绝不进正文与 delta，但"它到底有多长"
+	//   是判断「预算是不是被思考吃掉」的唯一读数——没有它，`finish_reason=length` 那一族
+	//   只能靠猜（现网实测 2048 预算下 4567 字符思考 → 正文只剩 156）。只出监控侧，不进客户面。
+	sb.WriteString("# HELP translator_llm_reasoning_chars_total 流式调用累计思考字符数（只记长度，不含内容；D1）\n# TYPE translator_llm_reasoning_chars_total counter\n")
+	sb.WriteString(fmt.Sprintf("translator_llm_reasoning_chars_total %d\n", obs.ReasoningChars))
 
 	// 子进程监控指标（fileproc 包收集）
 	procSnap := fileproc.GetProcMetrics().Snapshot()

@@ -111,6 +111,10 @@ vi.mock('@/api', () => ({
     S.csSaves.push(data)
     return { success: true, ...(S.csCfg as Record<string, unknown>) }
   }),
+  // ★ 2026-12-04 D6：复核腿三档的运营配置口（PlansP 现在会读它）。
+  //   桩给代码缺省态（连续 3 轮进冷却／冷却 300 秒／单批 15 段／库里没表态）。
+  adminReviewTiers: vi.fn(async () => ({ success: true, tiers: { fail_streak: 3, backoff_sec: 300, batch_max: 15 }, stored: { review_fail_streak: '', review_backoff_sec: '', review_batch_max: '' }, defaults: { fail_streak: 3, backoff_sec: 300, batch_max: 15 }, ranges: { fail_streak: [1, 10], backoff_sec: [1, 3600], batch_max: [5, 20] } })),
+  adminReviewTiersSave: vi.fn(async () => ({ success: true })),
   adminGrowthFunnel: vi.fn(async () => ({ success: true, rows: [] })),
   request: vi.fn(async () => ({ success: true })),
   authHeaders: vi.fn(() => ({})),
