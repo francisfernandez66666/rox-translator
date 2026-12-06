@@ -434,6 +434,22 @@ func recordReviewReasoningChars(n int64) {
 	}
 }
 
+// recordReviewReasoningReadout 每次带思考的调用打**一行**观测（方案 D1 的第三件：排障可读）。
+//
+// 为什么必须单独一行：`/metrics` 只有累计字符数，回答不了"这一枪烧了多少思考、正文剩多少、
+// finish 是哪档、预算多大"——复核腿空产物时这四项缺一不可，否则排障又回到 `err="<nil>"`。
+// 口径红线：只记**长度与档位**（reason_chars/out_chars/finish/budget/stream），
+// 思考内容与译文内容一概不进日志（客户资料不落日志，AGENTS §19 族一）。
+// 两路调用点（CallChat / StreamChat）共用这一个函数，禁止各写一行——两行口径迟早漂。
+func recordReviewReasoningReadout(ctx context.Context, reasonChars, outChars int, finish string, budget int, stream bool) {
+	if reasonChars <= 0 {
+		return
+	}
+	observability.Info(ctx, "复核腿思考读数",
+		"reason_chars", reasonChars, "out_chars", outChars,
+		"finish", finish, "budget", budget, "stream", stream)
+}
+
 // DefaultPromptTokenWarnThreshold 单次调用 prompt token 告警阈值默认值（8,000）。
 // 可用 env LLM_PROMPT_TOKEN_WARN_THRESHOLD 覆盖（≤0 视为未配置→默认）。
 const DefaultPromptTokenWarnThreshold = 8000
@@ -876,7 +892,14 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 			return "", "", err
 		}
 	}
-	return strings.TrimSpace(cr.Choices[0].Message.Content), cr.Choices[0].FinishReason, nil
+	// ★ 2026-12-04 D1：非流式那一支的排障读数（两路共用同一个函数，口径不漂）。
+	//   ReasoningContent 只在这里量长度，绝不并进下面的 content。
+	content := strings.TrimSpace(cr.Choices[0].Message.Content)
+	// doChat 的预算从 payload 现读（本函数没有 maxTokens 形参，别再造第二个入参）。
+	budget, _ := payload["max_tokens"].(int)
+	recordReviewReasoningReadout(ctx, len([]rune(cr.Choices[0].Message.ReasoningContent)),
+		len([]rune(content)), cr.Choices[0].FinishReason, budget, false)
+	return content, cr.Choices[0].FinishReason, nil
 }
 
 // ★ D20（2026-09-12）：token 级流式调用（chat 路径）。
@@ -1055,6 +1078,8 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	//   不进正文、不进客户日志（客户资料不许落日志，AGENTS §21 同族）。
 	if reasoning > 0 {
 		recordReviewReasoningChars(reasoning)
+		// ★ 2026-12-04 D1：与上面非流式支同一把尺子（只记长度与档位，思考内容零落盘）。
+		recordReviewReasoningReadout(ctx, int(reasoning), len([]rune(full.String())), finish, maxTokens, true)
 	}
 	if uc := CollectorFrom(ctx); uc != nil {
 		uc.Add(prompt, completion)

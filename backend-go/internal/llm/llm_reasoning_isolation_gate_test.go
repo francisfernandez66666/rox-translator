@@ -193,3 +193,39 @@ func TestStreamChatReasoningIsolationSourceWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewReasoningReadoutWiredBothLegs 方案 D1 的观测腿：每次带思考的调用都要有一行可读读数。
+//
+// 为什么必须按源码形态数调用点：`/metrics` 的累计计数只能回答"总共烧了多少"，
+// 回答不了"这一枪的 reason_chars/out_chars/finish/budget 各是多少"。后者正是
+// 复核腿空产物时把 `err="<nil>"` 翻译成 actionable 读数的唯一现场证据。
+// 两路（CallChat/StreamChat）必须共用同一个函数；各写一行迟早口径漂开。
+func TestReviewReasoningReadoutWiredBothLegs(t *testing.T) {
+	raw, err := os.ReadFile("client.go")
+	if err != nil {
+		t.Fatalf("读 client.go 失败，守卫腿无对象：%v", err)
+	}
+	src := stripGoComments(string(raw))
+	// 正向：唯一函数里必须点名这四个长度/档位字段，且两路各调用一次。
+	for _, want := range []string{
+		`observability.Info(ctx, "复核腿思考读数"`,
+		`"reason_chars", reasonChars`, `"out_chars", outChars`,
+		`"finish", finish`, `"budget", budget`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("client.go 缺形态 %q ⇒ 排障读数不完整", want)
+		}
+	}
+	calls := strings.Count(src, "recordReviewReasoningReadout(ctx,")
+	if calls != 2 {
+		t.Fatalf("两路调用点应恰好 2 个，实得 %d ⇒ 有一路复核调用没有思考读数", calls)
+	}
+	// 负向：读数里不许带思考/译文正文（只记长度与档位）。
+	for _, bad := range []string{
+		`"reason", ReasoningContent`, `"content", content`,
+	} {
+		if strings.Contains(src, bad) {
+			t.Errorf("client.go 出现 %q ⇒ 客户资料进了日志", bad)
+		}
+	}
+}

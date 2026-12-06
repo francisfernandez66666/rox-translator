@@ -6399,8 +6399,73 @@ ckn T102-health-model-errors-hidden-from-tenant '"model_errors"' "$T102HUSER"
 if [ "${T102_HAS:-0}" = "0" ]; then dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
 else dbcfg stage_models "$T102_ORIG"; fi
 
+# ---------- T98–T102 单标记行首扩展（方案 §5「扩 T98–T102」） ----------
+# 口径：C1 的严格档只用于**文档门禁/修复**（CheckEnumerationKeepStrict / EnumerationAudit）；
+# 段级即时链按现码形状仍走宽松档（同族 ≥2），所以 S 变体不要求即时链为单个 `④` 报警，
+# 而是钉住「`④ 分发` 这种行首单标记前缀**不改变**各用例原有判据」——
+# 既不误触发重译，也不让数字/语义/模型报错三条腿失明。
+T98SBODY='{"message":"④ 分发 普通句子，没有编号标记。","options":{"target_langs":["en"],"mode":"fast"}}'
+T98SR=$(post "$T98H" "$T98SBODY" /api/chat)
+ckF T98S-single-marker-not-false-positive '"skill":"translation"' "$T98SR"
+ckn T98S-no-loose-gate-warning '枚举标记守恒' "$T98SR"
+
+T99SEQ=$(post "$T98H" '{"title":"UAT-T99S-EQ","source_text":"④ 分发 UATNUMEQ 报价 65–120 万","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T99SEQID=$(echo "$T99SEQ" | pv '.get("ticket",{}).get("id") or 0')
+D99SEQ=$(waittk "$T98H" "$T99SEQID")
+ck T99S-eq-completed '"status":"completed"' "$D99SEQ"
+T99SEQE=$(mny_norm "$(dbq "SELECT COALESCE(qa_errors,0) FROM tickets WHERE id=$T99SEQID" 2>/dev/null | tr -d '\r')")
+# ★ 与 T99EQ（无前缀）相反：行首单个 `④` 被通用载荷丢掉后，严格档**就应**把它记成 qa_error
+# （这正是 C1 把单标记纳入判据的产品行为；若无前缀的 EQ 腿也变正才是回归）。
+ck T99S-eq-qa-errors-positive '^[1-9][0-9]*$' "${T99SEQE:-0}"
+T99SNE=$(post "$T98H" '{"title":"UAT-T99S-NE","source_text":"④ 分发 UATNUMNE 报价 65–120 万","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T99SNEID=$(echo "$T99SNE" | pv '.get("ticket",{}).get("id") or 0')
+D99SNE=$(waittk "$T98H" "$T99SNEID")
+ck T99S-ne-completed '"status":"completed"' "$D99SNE"
+T99SNEE=$(mny_norm "$(dbq "SELECT COALESCE(qa_errors,0) FROM tickets WHERE id=$T99SNEID" 2>/dev/null | tr -d '\r')")
+ck T99S-ne-qa-errors-positive '^[1-9][0-9]*$' "${T99SNEE:-0}"
+
+printf '%s\n' '④ 分发 UATNUMDROP 12 order 34 amount total line one' '④ 分发 UATNUMDROP 12 order 34 amount total line two' > "$T100D/uat_t100s.txt"
+T100SR=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t100s.txt" -F "target_langs=en" -F "mode=fast")
+ck T100S-file-created '"success":true' "$T100SR"
+T100SID=$(echo "$T100SR" | pv "['ticket']['id']")
+D100S=$(waittk "$T98H" "$T100SID")
+ck T100S-file-completed '"status":"completed"' "$D100S"
+ckF T100S-structure-num-drop '产物数字个数少于原文' "$D100S"
+
+T101S_STAGE=$(python3 -c '
+import json, sys
+raw = sys.argv[1]
+try:
+    d = json.loads(raw) if raw.strip() else {}
+except Exception:
+    d = {}
+d["initial_evals"] = {"api_base": sys.argv[2], "api_key": "", "model": "mock-llm"}
+print(json.dumps(d, ensure_ascii=False))' "$T102_ORIG" "$T98MOCK" 2>/dev/null || printf '{"initial_evals":{"api_base":"%s","api_key":"","model":"mock-llm"}}' "$T98MOCK")
+dbcfg stage_models "$T101S_STAGE"
+printf '%s\n' '④ 分发 UATSEMOK 线索成交欧美 第一段' > "$T100D/uat_t101s_pass.txt"
+printf '%s\n' '④ 分发 UATSEMLOW 线索成交欧美 第一段' > "$T100D/uat_t101s_fail.txt"
+T101SP=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t101s_pass.txt" -F "target_langs=en" -F "mode=fast")
+T101SPID=$(echo "$T101SP" | pv "['ticket']['id']")
+D101SP=$(waittk "$T98H" "$T101SPID")
+ck T101S-pass-completed '"status":"completed"' "$D101SP"
+ckn T101S-pass-no-flag '语义抽检未通过' "$D101SP"
+T101SF=$(curl -s $B/api/tickets/create-file -H "$T98H" -F "files=@$T100D/uat_t101s_fail.txt" -F "target_langs=en" -F "mode=fast")
+T101SFID=$(echo "$T101SF" | pv "['ticket']['id']")
+D101SF=$(waittk "$T98H" "$T101SFID")
+ck T101S-fail-completed '"status":"completed"' "$D101SF"
+ckF T101S-fail-semantic-flag '语义抽检未通过' "$D101SF"
+
+dbcfg stage_models "$T102_NEW"
+# 不重复判站内信：同一 model+status 在 60s 去重窗内（modelErrorDedupWindow），T102 刚发过同键。
+# 本 S 变体只钉「带 `④ 分发` 前缀仍能走同一条模型报错链」——超管 health 的 model_errors 键在场。
+post "$T98H" '{"message":"④ 分发 UAT401 触发模型报错观测","options":{"target_langs":["en"],"mode":"fast"}}' /api/chat >/dev/null 2>&1
+T102SH=$(curl -s $B/api/system/health -H "Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)")
+ckF T102S-health-model-errors-superadmin '"model_errors"' "$T102SH"
+if [ "${T102_HAS:-0}" = "0" ]; then dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else dbcfg stage_models "$T102_ORIG"; fi
+
 # ---------- T98–T102 清场（显式 id + 反验归 0） ----------
-T98TIDS="$T99EQID,$T99NEID,$T100ID,$T101PID,$T101FID"
+T98TIDS="$T99EQID,$T99NEID,$T100ID,$T101PID,$T101FID,$T99SEQID,$T99SNEID,$T100SID,$T101SPID,$T101SFID"
 dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
@@ -6503,6 +6568,9 @@ ck T104-review-dialed '^[1-9][0-9]*$' "${T104DIALS:-0}"
 
 # ---------- T105 思考隔离：SSE 思考帧不许进正文 ----------
 t103reset
+T105L="${UAT_SERVER_LOG:-}"
+T105N0=0
+if [ -n "$T105L" ] && [ -f "$T105L" ]; then T105N0=$(wc -l < "$T105L" | tr -d ' '); fi
 T105BODY='{"message":"UATREASON 这是一段用于验收的原文","options":{"target_langs":["en"],"mode":"pro"}}'
 T105R=$(post "$T98H" "$T105BODY" /api/chat)
 ckF T105-chat-ok '"skill":"translation"' "$T105R"
@@ -6510,14 +6578,22 @@ ckF T105-review-adopted 'UATREASON-REV' "$T105R"
 ckn T105-no-reasoning-leak 'REASONING-SHOULD-NOT-APPEAR' "$T105R"
 T105RDIALS=$(t103stat reason)
 ck T105-reason-frames-dialed '^[1-9][0-9]*$' "${T105RDIALS:-0}"
+# D1 观测腿：每次带思考的调用必须留一行「复核腿思考读数」（只记长度与档位）。
+# 这是方案 §5-T105 的 reason_chars>0 判据；/metrics 在该实例可能未开放，故以服务端日志为准。
+if [ -n "$T105L" ] && [ -f "$T105L" ]; then
+  T105RC=$(tail -n +$((T105N0 + 1)) "$T105L" 2>/dev/null | grep '复核腿思考读数' | grep -oE '"reason_chars":[0-9]+' | awk -F: '{print $2}' | sort -n | tail -1)
+  ck T105-reason-chars-log '^[1-9][0-9]*$' "${T105RC:-0}"
+else
+  PASS=$((PASS+1)); echo "PASS|T105-reason-chars-log-skip(未提供 UAT_SERVER_LOG)"
+fi
 T105H=$(curl -s --max-time 10 $B/api/health)
 ckF T105-health-review-ok '"review":"ok"' "$T105H"
 # 观测面：/metrics 未开放时只跳过"字符数"这一维（隔离本身已由上面两条钉住），
 # 不做成恒绿——端点开放时必须读到 >0。
 T105M=$(curl -s --max-time 10 $B/metrics)
-T105RC=$(printf '%s' "$T105M" | awk '/^translator_llm_reasoning_chars_total /{print $2; exit}')
-if [ -n "${T105RC:-}" ]; then
-  ck T105-reason-chars-positive '^[1-9][0-9]*$' "$T105RC"
+T105RCM=$(printf '%s' "$T105M" | awk '/^translator_llm_reasoning_chars_total /{print $2; exit}')
+if [ -n "${T105RCM:-}" ]; then
+  ck T105-reason-chars-positive '^[1-9][0-9]*$' "$T105RCM"
 else
   PASS=$((PASS+1)); echo "PASS|T105-reason-chars-skip(metrics 未开放，隔离判据已由正文/拨号两条覆盖)"
 fi
