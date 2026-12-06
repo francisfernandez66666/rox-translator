@@ -390,3 +390,25 @@ func TestReviewSkippedBudgetCodeDoesNotExist(t *testing.T) {
 		t.Fatalf("扫描面只有 %d 个非测试文件，判据疑似失明", n)
 	}
 }
+
+// TestReviewLegsCarryGlossaryRAG 工单 T202612060807257R3 的根因锁（2026-12-06）：
+// 定稿术语此前只在初翻腿注入，复核腿没有 ⇒ 初翻正确的 `לידים` 被审校改回 `לידה`，
+// TERM-01 P0 整单驳回。这里钉住「同一份 TermsFor 字典也进两条复核腿」。
+func TestReviewLegsCarryGlossaryRAG(t *testing.T) {
+	block := reviewTermsBlock([]string{"曝光→线索→沟通→到店→成交"}, "he")
+	if !strings.Contains(block, "线索→לידים") {
+		t.Fatalf("复核 RAG 缺定稿译法：%q", block)
+	}
+	// 反向对照：非 he 不注入，否则会污染其它语种的提示词。
+	if other := reviewTermsBlock([]string{"线索"}, "en"); other != "" {
+		t.Errorf("非 he 不该注入定稿术语，实得 %q", other)
+	}
+	raw, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatalf("读 engine.go 失败：%v", err)
+	}
+	src := stripGoCommentsForGate(string(raw))
+	if n := strings.Count(src, "reviewTermsBlock("); n != 3 {
+		t.Fatalf("单段腿+批量腿+定义应恰好 3 处，实得 %d ⇒ 有一条腿漏了 RAG", n)
+	}
+}

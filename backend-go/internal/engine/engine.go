@@ -1464,6 +1464,13 @@ func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, tar
 	if tid := tenant.FromContext(ctx); tid > 0 {
 		culture = e.cultureBlockFor(ctx, tid, targetLang, source)
 	}
+	// ★ 2026-12-06：定稿术语 RAG 与初翻同源，复核腿必须也拿到（工单 137 的「线索→לידה」根因）。
+	if tb := reviewTermsBlock([]string{source}, targetLang); tb != "" {
+		if culture != "" {
+			culture += "\n"
+		}
+		culture += tb
+	}
 	// ★ 2026-11-20 P3：把本批高频词统一译法表拼进 culture 段（不改 reviewPromptFmt 模板，
 	//   从而不动 costmodel 固定开销锁）。策略是"建议统一"，与 KB 强制译法分离。
 	if hfBlock := highfreqTermsFromCtx(ctx).PromptBlock(); hfBlock != "" {
@@ -4009,6 +4016,13 @@ func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, ta
 	if tid := tenant.FromContext(ctx); tid > 0 {
 		culture = e.cultureBlockFor(ctx, tid, targetLang, strings.Join(sources, "\n"))
 	}
+	// ★ 2026-12-06：定稿术语 RAG 与初翻同源（单段腿已接，批量腿不能漏——工单 137 的 268 段走批量）。
+	if tb := reviewTermsBlock(sources, targetLang); tb != "" {
+		if culture != "" {
+			culture += "\n"
+		}
+		culture += tb
+	}
 	// ★ 2026-11-20 P3：高频词统一译法表注入（与 ReviewTranslation 同一口径，文件链走这条）。
 	if hfBlock := highfreqTermsFromCtx(ctx).PromptBlock(); hfBlock != "" {
 		if culture != "" {
@@ -4076,6 +4090,32 @@ func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, ta
 }
 
 // reviewBatchPrompt 批量审校提示词（**唯一实现**：首批与条目级重拨共用）。
+// reviewTermsBlock 把**与初翻腿同源**的定稿术语注入复核提示词（2026-12-06 工单 137 复盘）。
+//
+// 为什么必须有：现码只在初翻腿注入 translationqa.TermsFor（file.go 的 qaTerms 前置），
+// 复核腿只有高频词与文化块。工单 T202612060807257R3 初翻拿到 `线索→לידים`，
+// 复核却把它改回 `לידה`（分娩），TERM-01 P0 整单驳回——"RAG 有正解但审校没看到"。
+// 这里直接复用 TermsFor 的同一份字典（禁止在复核侧抄第二张表），上限 12 条与文件链
+// FileLimits.MaxTerms 同档；`线索` 在字典首位，长文也不会被截掉。
+func reviewTermsBlock(sources []string, lang string) string {
+	pairs := translationqa.TermsFor(strings.Join(sources, "\n"), lang)
+	if len(pairs) == 0 {
+		return ""
+	}
+	if len(pairs) > 12 {
+		pairs = pairs[:12]
+	}
+	var b strings.Builder
+	b.WriteString("定稿术语（复核不得改成近义词或原样回吐源文）：")
+	for i, p := range pairs {
+		if i > 0 {
+			b.WriteString("；")
+		}
+		fmt.Fprintf(&b, "%s→%s", p.Source, p.Target)
+	}
+	return b.String()
+}
+
 func reviewBatchPrompt(sources, translations []string, targetLang, culture string) string {
 	langName := config.LangNames[targetLang]
 	if langName == "" {
