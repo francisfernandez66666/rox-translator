@@ -206,9 +206,12 @@ func TestReviewDialRedialsBudgetOnce(t *testing.T) {
 	if calls[1].maxTokens != 2000 {
 		t.Fatalf("第二次请求的 max_tokens 应为 2000，实得 %d", calls[1].maxTokens)
 	}
-	// 加宽上限：再大也不超过 16384。
-	if got := reviewRedialBudget(20000); got != 16384 {
-		t.Fatalf("加宽上限应为 16384，实得 %d", got)
+	// 加宽先按 2×；只有越过 reviewBudgetCeiling×2 才钳到新上限（2026-12-06）。
+	if got := reviewRedialBudget(20000); got != 40000 {
+		t.Fatalf("2× 档应为 40000，实得 %d", got)
+	}
+	if got, want := reviewRedialBudget(50000), reviewBudgetCeiling*2; got != want {
+		t.Fatalf("加宽上限应为 %d，实得 %d", want, got)
 	}
 }
 
@@ -410,5 +413,31 @@ func TestReviewLegsCarryGlossaryRAG(t *testing.T) {
 	src := stripGoCommentsForGate(string(raw))
 	if n := strings.Count(src, "reviewTermsBlock("); n != 3 {
 		t.Fatalf("单段腿+批量腿+定义应恰好 3 处，实得 %d ⇒ 有一条腿漏了 RAG", n)
+	}
+}
+
+// TestReviewBatchSplitsAfterOutputFailure 2026-12-06：整批复核吐不出正文时拆半重跑。
+// 8 段一批发 1 次 → 拆 4+4 发 2 次 → 再拆 2+2+2+2 发 4 次，共 7 次；
+// 限流/鉴权/取消不在 reviewReasonAllowsSplit 里，拆半判据不能变成无条件重试。
+func TestReviewBatchSplitsAfterOutputFailure(t *testing.T) {
+	t.Setenv("REVIEW_BATCH_MAX", "20")
+	e, up := rrEngine(t, func(idx int) (int, string, string, int) {
+		return 200, "", "length", 1 // 空 + length 但用量没顶预算 ⇒ truncated（可拆族）
+	})
+	src := make([]string, 8)
+	tr := make([]string, 8)
+	for i := range src {
+		src[i] = "源文"
+		tr[i] = "译文"
+	}
+	out := e.ReviewTranslationBatch(context.Background(), src, tr, "ja", config.StageReview)
+	if len(out) != 8 {
+		t.Fatalf("拆半不许改变返回长度，实得 %d", len(out))
+	}
+	if n := len(up.snapshot()); n < 7 {
+		t.Fatalf("8 段整批失败应拆成 1+2+4 共 7 次调用，实得 %d ⇒ 拆半没接上", n)
+	}
+	if reviewReasonAllowsSplit(reviewRateLimited) || reviewReasonAllowsSplit(reviewCancelled) {
+		t.Error("限流/取消不许拆半重跑（那是白拨，不是预算问题）")
 	}
 }

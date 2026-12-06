@@ -1357,9 +1357,10 @@ func translateOutputBudget(text string) int {
 // 三个常数是**唯一事实源**：reviewBudget（实发）与 reviewOutFloorTokens（预估上界）
 // 共用同一组常量，改一个数两处同时变（等值锁＝TestReviewEstimateUpperBoundUsesReviewBudget）。
 const (
-	reviewBudgetRatio   = 16   // 每 1 个字符给 16 token（含思考链）
-	reviewBudgetFloor   = 1024 // 下限：短文本也不许低于这一档
-	reviewBudgetCeiling = 8192 // 上限：再长也不抬（抬上限＝单次调用更容易被网关掐断）
+	reviewBudgetRatio   = 16    // 每 1 个字符给 16 token（含思考链）
+	reviewBudgetFloor   = 1024  // 下限：短文本也不许低于这一档
+	reviewBudgetCeiling = 32768 // 上限：2026-12-06 现网工单 137 实测 2 万字符思考仍吐不出正文，8192 太紧；抬到 32768 后超长批靠拆半兜底
+	reviewSplitMaxDepth = 2     // 批量复核整批失败后的最大拆半层数（1→2→4 段，避免无限细分把客户账单打爆）
 )
 
 // reviewBudgetClamp 把「字符数 × 比例」夹进 [floor, ceiling]，供实发与预估共用。
@@ -4008,10 +4009,16 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 
 // reviewBatchChunk 审校**一批**（≤ reviewBatchMax 段），结果就地写回 out。
 //
-// 为什么把"一批"单独成函数：D5 的分批与 D3 的条目级重拨都需要"同一套提示词/预算/采纳判据"
-// 在更小的粒度上再跑一次。若把这两件事写进 ReviewTranslationBatch 的循环体，
-// 就会长出第二份 prompt 与第二份采纳判据（AGENTS §一·11 多把尺子）。
+// 为什么把"一批"单独成函数：D5 的分批、D3 的条目级重拨、以及 2026-12-06 新增的
+// **整批失败拆半重跑**，都需要"同一套提示词/预算/采纳判据"在更小的粒度上再跑一次。
+// 若把这三件事写进 ReviewTranslationBatch 的循环体，就会长出第二份 prompt 与第二份采纳判据
+// （AGENTS §一·11 多把尺子）。
 func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, targetLang, stage string) {
+	e.reviewBatchChunkDepth(ctx, sources, out, targetLang, stage, 0)
+}
+
+// reviewBatchChunkDepth 是拆半递归的本体；depth 只用来封顶，不改变判据。
+func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out []string, targetLang, stage string, depth int) {
 	culture := ""
 	if tid := tenant.FromContext(ctx); tid > 0 {
 		culture = e.cultureBlockFor(ctx, tid, targetLang, strings.Join(sources, "\n"))
@@ -4046,6 +4053,18 @@ func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, ta
 		e.reviewNoteOutcome(ctx, reason == "", reason)
 	}
 	if reason != "" {
+		// ★ 2026-12-06：整批因"吐不出正文"失败 ⇒ 拆半重跑（限流/鉴权/超时/取消不拆，白拨）。
+		// 实测现网工单 137：268 段一批的思考链烧到 2 万字符、finish=length，正文为 0；
+		// 预算抬到 32768 也不该把一次调用无限堆大，拆成 2/4 小批更容易在预算内吐完。
+		if depth < reviewSplitMaxDepth && len(sources) > 1 && reviewReasonAllowsSplit(reason) {
+			mid := len(sources) / 2
+			observability.Warn(ctx, "批量审校整批失败，拆半重跑",
+				"reason", reason, "lang", targetLang, "stage", stage,
+				"items", len(sources), "left", mid, "right", len(sources)-mid, "depth", depth+1)
+			e.reviewBatchChunkDepth(ctx, sources[:mid], out[:mid], targetLang, stage, depth+1)
+			e.reviewBatchChunkDepth(ctx, sources[mid:], out[mid:], targetLang, stage, depth+1)
+			return
+		}
 		observability.Warn(ctx, "批量审校腿不可用，本批保留原译文",
 			"reason", reason, "lang", targetLang, "stage", stage,
 			"err", errText(err), "budget", budget, "items", len(sources))

@@ -187,7 +187,7 @@ func TestStageModelResolutionHasSingleThroat(t *testing.T) {
 		"ReviewTranslation":       "审校族：同上",
 		// ★ 2026-12-04 D5：批量腿按段数上限拆成多个小批（reviewBatchMax），
 		//   拆批体与 ReviewTranslationBatch 用的是**同一张复核卡**——不是第二把尺子。
-		"reviewBatchChunk": "审校族：批量腿的分批体，与 ReviewTranslationBatch 同一张复核卡（D5 拆批）",
+		"reviewBatchChunkDepth": "审校族：批量腿的分批/拆半递归体，与 ReviewTranslationBatch 同一张复核卡（D5 拆批 + 2026-12-06 失败拆半）",
 		// ★ 2026-12-04 D6：健康面只回答"这张卡配没配、这一腿还能不能用"，不发起任何调用。
 		"ReviewHealth":       "健康面：只读复核卡与熔断状态，不发起调用、不参与翻译取模",
 		"screenEntryBatch":   "kb_screen：企业包行业化筛查的判分模型，自带专属阶段键，不是翻译腿",

@@ -148,7 +148,7 @@ func TestReviewStreamWiringAllThreeLegs(t *testing.T) {
 	}{
 		{"func (e *Engine) translateWithFeedbackEx(", "改写腿（translateWithFeedbackEx）"},
 		{"func (e *Engine) ReviewTranslation(", "单段审校腿（ReviewTranslation）"},
-		{"func (e *Engine) reviewBatchChunk(", "批量审校腿（reviewBatchChunk）"},
+		{"func (e *Engine) reviewBatchChunkDepth(", "批量审校腿（reviewBatchChunkDepth）"},
 	}
 	src := dropGoComments(readEngineSource(t, "engine.go"))
 	for _, c := range cases {

@@ -200,14 +200,26 @@ func reviewStreamCtx(ctx context.Context) context.Context {
 	return withStreamSinkInner(ctx, func(string) {})
 }
 
-// reviewRedialBudget 「预算被思考吃光」那一档的加宽：×2，上限 16384
-// （与 translateOutputBudget 的天花板同档——再大就是拿一次调用去赌网关超时）。
+// reviewRedialBudget 「预算被思考吃光」那一档的加宽：×2，上限 reviewBudgetCeiling×2。
+// 2026-12-06：现网工单 137 的 2 万字符思考在 8192 档吐不出正文，上限随主预算抬到 32768；
+// 重拨仍空时由批量腿的拆半重试兜底，不在这里无限加码。
 func reviewRedialBudget(budget int) int {
 	n := budget * 2
-	if n > 16384 {
-		n = 16384
+	const cap = reviewBudgetCeiling * 2
+	if n > cap {
+		n = cap
 	}
 	return n
+}
+
+// reviewReasonAllowsSplit 只有「模型答了但没给可用正文」这一族才拆半重试。
+// 限流/鉴权/超时/取消拆批只会重复白拨（尤其同一把 Key 正在被限），一律不拆。
+func reviewReasonAllowsSplit(reason string) bool {
+	switch reason {
+	case reviewBudgetDead, reviewTruncated, reviewEmpty:
+		return true
+	}
+	return false
 }
 
 // reviewDial 执行一次复核调用；若判成「预算被思考吃光」则做**一次** 2× 加宽重拨。

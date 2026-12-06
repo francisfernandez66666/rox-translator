@@ -86,8 +86,9 @@ func TestReviewBudgetForBatchFloorAndCeiling(t *testing.T) {
 	for i := range src {
 		src[i] = strings.Repeat("א", 100)
 	}
-	if got := reviewBudgetForBatch(src, tr); got != reviewBudgetCeiling {
-		t.Fatalf("20×100 字救援批应顶到上限 %d，实得 %d", reviewBudgetCeiling, got)
+	// 2026-12-06 上限抬到 32768 后，20×100 字 = 32000 token 仍落在比例档（不再顶上限）。
+	if got, want := reviewBudgetForBatch(src, tr), 20*100*reviewBudgetRatio; got != want {
+		t.Fatalf("20×100 字救援批应按比例定档 %d，实得 %d（上限 %d）", want, got, reviewBudgetCeiling)
 	}
 	// 逐对取 max：译文比源文长时按译文算。
 	if got, want := reviewBudgetForBatch([]string{"短"}, []string{strings.Repeat("א", 300)}), 300*reviewBudgetRatio; got != want {
@@ -123,11 +124,26 @@ func TestReviewBudgetWiring(t *testing.T) {
 	if body := bodyOf("(e *Engine) ReviewTranslation("); !strings.Contains(body, "reviewBudgetFor(") {
 		t.Fatalf("单段复核腿必须走 reviewBudgetFor")
 	}
-	batch := bodyOf("(e *Engine) reviewBatchChunk(")
+	batch := bodyOf("(e *Engine) reviewBatchChunkDepth(")
 	if !strings.Contains(batch, "reviewBudgetForBatch(") {
 		t.Fatalf("批量复核腿必须走 reviewBudgetForBatch")
 	}
 	if strings.Contains(batch, `reviewBudgetFor(strings.Join(`) {
 		t.Fatalf("批量腿不许退回 strings.Join(translations) 定档（救援批译文为空 ⇒ 定档 1024）")
+	}
+}
+
+// TestReviewBudgetCeilingRaised 2026-12-06 现网工单 137 的读数锁：
+// 2 万字符思考在 8192 档仍吐不出正文；主预算上限抬到 32768，重拨上限同步翻倍。
+// 超长批不再靠无限堆单枪预算解决，而是由 reviewBatchChunkDepth 拆半兜底。
+func TestReviewBudgetCeilingRaised(t *testing.T) {
+	if reviewBudgetCeiling < 32768 {
+		t.Fatalf("复核预算上限应至少 32768，实得 %d（工单 137 的 2 万字符思考在 8192 档必空）", reviewBudgetCeiling)
+	}
+	if got := reviewBudgetClamp(100000); got != reviewBudgetCeiling {
+		t.Errorf("长文本应夹到上限 %d，实得 %d", reviewBudgetCeiling, got)
+	}
+	if got := reviewRedialBudget(reviewBudgetCeiling); got != reviewBudgetCeiling*2 {
+		t.Errorf("重拨上限应为主预算 2 倍，实得 %d", got)
 	}
 }
