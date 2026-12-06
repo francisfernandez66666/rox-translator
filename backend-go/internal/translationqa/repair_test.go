@@ -30,6 +30,25 @@ func TestRepairOnlyAutoRules(t *testing.T) {
 	}
 }
 
+// TestRepairLeadsNotBirth 演示站工单 T202612060807257R3 的终因锁（2026-12-06）：
+// 第 52/182 段把「线索」译成 `לידה`（分娩），TERM-01 P0 整单驳回；术语表有 לידים，
+// 但修复字典漏了这一错译形态 ⇒ 门禁报得出、修不掉。本锁同时钉正向修复与反向不越界。
+func TestRepairLeadsNotBirth(t *testing.T) {
+	src := "曝光→线索→沟通→到店→成交漏斗可视化，线索/到店/订单成本精确计算。"
+	tr := "חשיפה→לידה→תקשורת→ביקור→עסקה; עלות לידה/ביקור/הזמנה."
+	fixed, n := Repair(src, tr, "he")
+	if n < 2 || strings.Contains(fixed, "לידה") || !strings.Contains(fixed, "לידים") {
+		t.Fatalf("源段含「线索」时所有 לידה 必须修成 לידים（n=%d）：%s", n, fixed)
+	}
+	// 反向对照：源段没有「线索」时，合法的分娩语境不许被误改（判据不是恒真）。
+	src2 := "产假与分娩流程说明。"
+	tr2 := "הסבר על חופשת לידה ותהליך הלידה."
+	out2, n2 := Repair(src2, tr2, "he")
+	if n2 != 0 || out2 != tr2 {
+		t.Errorf("无「线索」的源段不许动分娩词：n=%d out=%s", n2, out2)
+	}
+}
+
 // TestMarkdownHeadingNumberEquivalence 验证 Markdown 转义标题号与目标语普通写法视为同一数字。
 func TestMarkdownHeadingNumberEquivalence(t *testing.T) {
 	for _, tc := range []struct{ src, tr string }{
