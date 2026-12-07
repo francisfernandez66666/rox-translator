@@ -135,9 +135,11 @@ type Engine struct {
 	retrySleep       time.Duration
 
 	// ★ 2026-10-28 计价与成本批：译文记忆两级缓存（A=进程内 LRU，B=store.translation_memory）。
-	//   tm 由 tmOnce 惰性建一次（Engine 是进程级单例）；tmWrites 用于按条数节流清理。
-	tmOnce   sync.Once
+	//   ★ 2026-12-07 改：旧的惰性 Once → tmMu + tmEpoch（指纹侦测，清库即失效 A 层）。
+	//   tm 由 tmGetCache 在 tmMu 保护下惰性建/重建；tmWrites 用于按条数节流清理。
+	tmMu     sync.Mutex
 	tm       *tmLRU
+	tmEpoch  string // 最近一次观察到的 tm_epoch 指纹；空串=尚未初始化
 	tmWrites atomic.Int64
 }
 
@@ -3166,11 +3168,12 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 				final := PostProcessTranslation(tr, targetLang)
 				result[idx[i]] = final
 				hit++
-				// ★ 只把**通过可用性判据**的译文写回记忆：回填原文/失败占位/指令回显一律不写，
+				// ★ 只把**通过写回判据**的译文写回记忆：回填原文/失败占位/指令回显一律不写，
 				//   否则下一次命中就把"没翻"当成"翻好了"直出（比漏翻更难发现）。
-				//   判据必须是 fileTranslationUsable（＝九类 + 指令回显 + 长文爆炸），
-				//   只过 IsTranslationUsable 会让"提示词回显"被存进记忆、下一单直出给客户。
-				if tmOn && e.fileTranslationUsable(ctx, chunk[i], final, targetLang) {
+				//   判据必须是 tmWriteUsable（＝九类 + 指令回显 + 长文爆炸 + 段级数字等价），
+				//   只过 IsTranslationUsable 会让"提示词回显"被存进记忆、下一单直出给客户；
+				//   只过 fileTranslationUsable 会让数字错的译法入库、下一单命中即整单驳回（12-07 工单 138）。
+				if tmOn && e.tmWriteUsable(ctx, chunk[i], final, targetLang) {
 					e.tmStore(ctx, sc, chunk[i], final)
 				}
 			}
@@ -3274,8 +3277,8 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			if err == nil && strings.TrimSpace(s2) != "" {
 				out = s2
 				// ★ 2026-10-28：逐段兜底拿到的译文同样值得记忆（它已经花了一次上游调用）。
-				//   判据与批量腿**同一条**（fileTranslationUsable），作用域也用同一份（sc）。
-				if tmOn && e.fileTranslationUsable(ctx, texts[i], out, targetLang) {
+				//   判据与批量腿**同一条**（tmWriteUsable，含段级数字等价），作用域也用同一份（sc）。
+				if tmOn && e.tmWriteUsable(ctx, texts[i], out, targetLang) {
 					e.tmStore(ctx, sc, texts[i], out)
 				}
 			}

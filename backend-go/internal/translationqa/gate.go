@@ -136,10 +136,21 @@ var numberEquivalentPairs = []struct {
 	{Source: "五级", Target: "5"},
 }
 
-// RunDocument 执行文档级门禁。
+// NumberPairUsable 段级数字等价判据：供译文记忆写回前自锁、全库审计复用。
+// 与 RunDocument 的 FID-01/SRC-02a 共用 normalizeNumberPair + gate.NumberAudit 同一把尺子，
+// 禁止在此另写归一/换算逻辑（AGENTS §一·11）。
+// miss 对应 FID-01（源有译无，上文 gate.go:277/282）；extra 对应 SRC-02a（译有源无，
+// gate.go:401-411）——文档级 FID-01 与 SRC-02a 都是 P0、无 WARN 分流，所以这里两侧都拒，
+// 不许"放宽 extra 只留 miss"，否则译文新增数字会被写进库再复现。
 //
-// source 与 translation 必须是同一篇文档的整篇文本；lang 为目标语言码。
-// 返回的 Report 已算好三态、退出码与计数，调用方只负责落盘/展示/触发重试。
+// ★ 2026-12-07 工单 T202612070001337KY：写库判据只查"可用性"不查数字等价，
+// 差 10 倍的译法（万→千）被写进库，下一单命中即整单驳回。写库必须与交付同一把尺子。
+func NumberPairUsable(src, tr string) bool {
+	a, b := normalizeNumberPair(src, tr)
+	miss, extra := segGate.NumberAudit(a, b)
+	return len(miss) == 0 && len(extra) == 0
+}
+
 // EnumerationBlocked 判断报告里是否还有未消化的枚举序号阻断（STR-04 的 P0）。
 //
 // 用途：文档门禁的"先修再拒"逻辑（engine/docgate_repair.go）只消化 STR-04 这一类，
@@ -157,6 +168,16 @@ func EnumerationBlocked(r *Report) bool {
 	return false
 }
 
+// RunDocument 执行文档级门禁（23 条断言）。
+//
+// source 与 translation 必须是同一篇文档的整篇文本；lang 为目标语言码。
+// 返回的 Report 已算好三态、退出码与计数，调用方只负责落盘/展示/触发重试。
+// 所有命中先分 TRANS（翻译系统责任）与 SOURCE（源文/导出责任）：SOURCE 只归档不改状态，
+// P0 只由 TRANS 类触发；语义判断（SRC-02b）只做 P1 人工抽检。
+//
+// ★ 与 NumberPairUsable 的关系：本函数的 FID-01/SRC-02a 与它共用
+// normalizeNumberPair + gate.NumberAudit 同一把尺子；写库前自锁与全库审计都走那条薄委托，
+// 不许在别处另写数字归一/换算（否则"写库放行、交付驳回"的裂口会重新长出来）。
 func RunDocument(source, translation, lang string) *Report {
 	_ = loadAll()
 	r := &Report{

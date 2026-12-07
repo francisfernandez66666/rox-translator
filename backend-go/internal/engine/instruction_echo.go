@@ -23,6 +23,7 @@ import (
 
 	"translator/internal/config"
 	"translator/internal/llm"
+	"translator/internal/translationqa"
 )
 
 // instructionCorpusCache 指令语料缓存（key=targetLang|uiLang），只生成一次。
@@ -285,6 +286,20 @@ func (e *Engine) fileTranslationRejectReason(ctx context.Context, src, out, targ
 // ★ 2026-11-22：薄委托到 fileTranslationRejectReason（判据逻辑只有一份，原因名给诊断用）。
 func (e *Engine) fileTranslationUsable(ctx context.Context, src, out, targetLang string) bool {
 	return e.fileTranslationRejectReason(ctx, src, out, targetLang) == ""
+}
+
+// tmWriteUsable 译文记忆写回判据 = 采纳判据 + 段级数字等价。
+//
+// 为什么比采纳判据严：写回的译文会在下一单直出，数字错不会被交付门禁以外的任何环节拦住；
+// 采纳判据只保证"这次能用"，写回判据必须保证"下次还能用"。
+// ★ 2026-12-07 工单 138：写库判据只查可用性，差 10 倍的译法入库后反复命中、整单驳回；
+// 数字判据与文档门禁 FID-01/SRC-02a 同源（translationqa.NumberPairUsable），不许另写一套。
+// 与 fileTranslationUsable 刻意分开：文本逐行链/采纳链仍走旧判据，本条只管记忆写回两处。
+func (e *Engine) tmWriteUsable(ctx context.Context, src, out, targetLang string) bool {
+	if !e.fileTranslationUsable(ctx, src, out, targetLang) {
+		return false
+	}
+	return translationqa.NumberPairUsable(src, out)
 }
 
 // TextTranslationUsable 文本链路（逐行翻译/重发）可用的导出判据：

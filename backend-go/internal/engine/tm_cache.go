@@ -163,9 +163,39 @@ const (
 	tmHitB                   // 库表命中
 )
 
-// tmGetCache 惰性初始化进程内 LRU（Engine 为进程级单例，首次使用时建一次即可）。
+// tmGetCache 取进程内 LRU，并侦测库表指纹 tm_epoch：
+// 指纹变化（人工清库脚本 tm_purge.sh bump）⇒ 丢弃旧 LRU，防止清库后仍命中旧译文。
+// ★ 2026-12-07 工单 138：清 translation_memory 后 job 仍 hits_a=268 全命中内存缓存，
+// 清洗完全空转——A 层无 TTL、无失效接口，这是根因之一。
+//
+// 为什么不用 TTL：长过程里热段反复重读库违背两级缓存初衷；且 TTL 窗口内清库仍无效。
+// 用配置指纹（复用 store.GetConfig 的 5s TTL，与 llmsource 懒探同档）替代，
+// 只在指纹真的变化时重建。库读失败沿用上次指纹与旧缓存（fail-open，与 llmsource 同档）。
+//
+// 并发：tmMu 保护"读指纹 + 比对 + 建/清缓存"整段。绝不能回到 sync.Once——
+// 裸写 e.tm 在多 goroutine 下 data race + 双写（见 TestTMEpochFirstInitConcurrent）。
 func (e *Engine) tmGetCache() *tmLRU {
-	e.tmOnce.Do(func() { e.tm = newTMLRU(tmCacheMax()) })
+	e.tmMu.Lock()
+	defer e.tmMu.Unlock()
+	// 起点是"本进程上次观察到的指纹"：读库失败时停在它上面 ⇒ 不清缓存（fail-open）。
+	// ★ 这一行是 fail-open 的关键：若起点写死 "0"，一次库抖动就会把 A 层整层清掉，
+	//   与 llmsource「库读不到沿用旧快照」的方向相反（那是拿抖动当"配置被删"）。
+	ep := e.tmEpoch
+	if ep == "" {
+		ep = "0" // 首次调用（尚未观察过任何指纹）按缺省档起步
+	}
+	if e.St != nil {
+		if v, err := e.St.GetConfig("tm_epoch"); err == nil {
+			if s := strings.TrimSpace(v); s != "" {
+				ep = s
+			}
+		}
+		// err != nil ⇒ ep 保持 e.tmEpoch（上次指纹），下面比对不出差异 ⇒ 不清缓存。
+	}
+	if e.tm == nil || e.tmEpoch != ep {
+		e.tm = newTMLRU(tmCacheMax())
+		e.tmEpoch = ep
+	}
 	return e.tm
 }
 

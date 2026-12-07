@@ -107,6 +107,14 @@ run "12-02:首翻保真接线" ./internal/engine/ -run 'TestPromptConstraintReac
 run "12-06:线索误译修复" ./internal/translationqa/ -run 'TestRepairLeadsNotBirth'
 run "12-06:复核腿定稿术语RAG" ./internal/engine/ -run 'TestReviewLegsCarryGlossaryRAG'
 
+# ★ 2026-12-07：工单 T202612070001337KY 脏数据根因——写库判据与缓存失效。
+#   写库只查可用性不查数字等价 ⇒ 差 10 倍译法入库反复命中；清库不失效 A 层 LRU ⇒ 清洗空转。
+run "12-07:写库数字门禁" ./internal/engine/ -run 'TestTMWriteBackRejectsNumberMismatch|TestTMWriteBackRejectsNumberTamper|TestTMWriteBackAcceptsEquivalentNumber|TestTMWriteBackBothCallSitesGuarded|TestTMWriteBackGateUsesDocGateRuler'
+run "12-07:缓存指纹失效" ./internal/engine/ -run 'TestTMEpochBumpClearsLRU|TestTMEpochScriptPathRespectsTTL|TestTMEpochUnchangedKeepsLRU|TestTMEpochFirstInitConcurrent|TestTMEpochReadFailKeepsLRU|TestTMNoTmOnceLeftBehind|TestTMPurgeScriptBumpsEpoch|TestNoRawTMDeleteOutsidePurge'
+# 并发那条必须真跑 race，否则 data race 回归测不到：
+run "12-07:缓存并发race" ./internal/engine/ -run 'TestTMEpochFirstInitConcurrent' -race
+run "12-07:审计判据单尺" ./internal/translationqa/ -run 'TestNumberPairUsableMatchesDocGate|TestNumberPairUsableChildExemptions'
+
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后
 #   必须同时保证 65–120 מיליון / 300 מיליון+ 这类真量级错仍判红（反向对照在自锁里）。
