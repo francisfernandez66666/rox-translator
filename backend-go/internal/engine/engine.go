@@ -4043,8 +4043,18 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 			end = len(sources)
 		}
 		wg.Add(1)
-		go func(s, e2 int) {
+		go func(s, e2, idx int) {
 			defer wg.Done()
+			// ★ 2026-12-07 补腿：起步**错峰**。现网 job124 实测：并发化后 18 个批在 6 秒内齐发，
+			//   同一把 Key 被 RPM 限流，13 个批瞬间 429、整篇润色归零。按批序号错开
+			//   `REVIEW_BATCH_STAGGER_MS`（默认 300ms，按并发路数取模，最多错开 ≈conc×300ms），
+			//   既保留并发收益，又不把上游打进 429。0 = 关闭（回滚档）。
+			if step := reviewBatchStagger(); step > 0 {
+				wait := time.Duration(idx%reviewBatchConcurrency()) * step
+				if !sleepCtx(ctx, wait) {
+					return
+				}
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -4052,7 +4062,7 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 				return // 请求取消：不再开新批，已开的批自己收尾
 			}
 			e.reviewBatchChunk(ctx, sources[s:e2], out[s:e2], targetLang, stage)
-		}(start, end)
+		}(start, end, start/maxN)
 	}
 	wg.Wait()
 	return out
@@ -4074,6 +4084,21 @@ func reviewBatchConcurrency() int {
 		n = 8
 	}
 	return n
+}
+
+// reviewBatchStagger 批间起步错峰步长：env `REVIEW_BATCH_STAGGER_MS`，默认 300ms，钳 0–2000。
+// 0 是合法回滚档（并发齐发），故不能走 envPositiveInt。实测见 ReviewTranslationBatch 的注释。
+func reviewBatchStagger() time.Duration {
+	n := 300
+	if v := strings.TrimSpace(os.Getenv("REVIEW_BATCH_STAGGER_MS")); v != "" {
+		if x, err := strconv.Atoi(v); err == nil && x >= 0 {
+			n = x
+		}
+	}
+	if n > 2000 {
+		n = 2000
+	}
+	return time.Duration(n) * time.Millisecond
 }
 
 // reviewBatchChunk 审校**一批**（≤ reviewBatchMax 段），结果就地写回 out。

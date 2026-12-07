@@ -240,7 +240,40 @@ func (e *Engine) reviewDial(ctx context.Context, base, key, model string,
 		budget = nb
 		reason = reviewFailureReason(ctx, err, content, finish, budget, completion)
 	}
+	// ★ 2026-12-07 补腿：**限流**也做一次"同尺寸"延迟重拨。
+	//   背景（现网 job124 实测）：复核批并发化后 18 个批在 6 秒内齐发，同一把 Key 被 RPM 限流，
+	//   13 个批瞬间 rate_limited，而 12-06 的口径是"限流不拆、保留原译文" ⇒ 整篇润色直接归零。
+	//   这里刻意**不拆半**（拆分只会更密集地撞限流），只是等一个退避窗口后用**同样的 messages 与预算**
+	//   再打一枪；`REVIEW_RATE_LIMIT_BACKOFF_MS=0` 可关闭（回滚到"限流即放弃"）。
+	if reason == reviewRateLimited && len(messages) > 0 {
+		if wait := reviewRateLimitBackoff(); wait > 0 {
+			observability.Warn(ctx, "复核腿被限流，退避后同尺寸重拨一次",
+				"wait_ms", wait.Milliseconds(), "budget", budget)
+			if !sleepCtx(ctx, wait) {
+				return content, finish, err, budget, reason // ctx 已取消：如实返回限流原因
+			}
+			content, finish, err, completion = e.reviewChatOnce(ctx, base, key, model, messages, budget)
+			reason = reviewFailureReason(ctx, err, content, finish, budget, completion)
+		}
+	}
 	return content, finish, err, budget, reason
+}
+
+// reviewRateLimitBackoff 限流退避窗口：env `REVIEW_RATE_LIMIT_BACKOFF_MS`，默认 3000ms，钳 0–15000。
+// 0 = 关闭该重拨（回滚档，行为与 12-06 的"限流即保留原译文"完全一致）。
+// 为什么默认 3s：现网 429 是 RPM 型突发，等一个窗口就能过；等太久会把"整单 40 分钟"重新拉长。
+// ⚠️ 这里**不能**用 envPositiveInt：0 是合法的"关闭"档，而 envPositiveInt 会把 0 当非法回默认。
+func reviewRateLimitBackoff() time.Duration {
+	n := 3000
+	if v := strings.TrimSpace(os.Getenv("REVIEW_RATE_LIMIT_BACKOFF_MS")); v != "" {
+		if x, err := strconv.Atoi(v); err == nil && x >= 0 {
+			n = x
+		}
+	}
+	if n > 15000 {
+		n = 15000
+	}
+	return time.Duration(n) * time.Millisecond
 }
 
 // reviewStreamFirst 流式优先的应急回滚开关：`REVIEW_STREAM_FIRST=0|off|false` ⇒ 退回纯非流式。

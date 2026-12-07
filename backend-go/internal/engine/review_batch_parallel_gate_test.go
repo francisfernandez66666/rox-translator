@@ -30,16 +30,22 @@ import (
 // reviewParStub 复核批假上游：每次调用睡 delay，记录"同时在飞的峰值"。
 // 回执按 `N. 译文` 逐行给出，让 reviewBatchApply 能解析成功（不触发重拨）。
 type reviewParStub struct {
-	delay     time.Duration
-	inflight  atomic.Int32
-	peak      atomic.Int32
-	calls     atomic.Int32
+	delay        time.Duration
+	inflight     atomic.Int32
+	peak         atomic.Int32
+	calls        atomic.Int32
+	failFirst429 int32 // >0：前 N 次直接回 429（测限流退避重拨）
 }
 
 func (u *reviewParStub) handler(w http.ResponseWriter, r *http.Request) {
 	cur := u.inflight.Add(1)
 	defer u.inflight.Add(-1)
-	u.calls.Add(1)
+	callNo := u.calls.Add(1)
+	if callNo <= u.failFirst429 {
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
+		return
+	}
 	for {
 		old := u.peak.Load()
 		if cur <= old || u.peak.CompareAndSwap(old, cur) {
@@ -126,7 +132,8 @@ func TestReviewBatchRunsChunksInParallel(t *testing.T) {
 	t.Setenv("REVIEW_STREAM_FIRST", "0")
 	// llmsource 快照是进程级单例：本包前面的测试可能已灌入真实基址，TTL 内不会重读。
 	// 设 0 ⇒ 每次现查库内配置（下面已把库内 online_api_base 指回假上游）。
-	t.Setenv("LLM_CONFIG_RELOAD_TTL_SEC", "0") // 关流式首拨：否则每次批会多一次回退调用，干扰并发读数
+	t.Setenv("LLM_CONFIG_RELOAD_TTL_SEC", "0")
+	t.Setenv("REVIEW_BATCH_STAGGER_MS", "0") // 本条只测"能不能并行"，错峰另有用例 // 关流式首拨：否则每次批会多一次回退调用，干扰并发读数
 
 	u := &reviewParStub{delay: 150 * time.Millisecond}
 	e := reviewParEngine(t, u)
@@ -179,5 +186,56 @@ func TestReviewBudgetCeilingTiersByChars(t *testing.T) {
 	// 现网形态：15 段 × 250 字 = 3750 字，旧上限 32768 会撞顶；分档后必须拿到 49152。
 	if got := reviewBudgetClamp(3750); got <= reviewBudgetCeilingTier1 {
 		t.Fatalf("15 段/批（3750 字）应拿到高于旧上限 %d 的预算，实得 %d（分档没生效）", reviewBudgetCeilingTier1, got)
+	}
+}
+
+
+// TestReviewBatchStaggerKnob 错峰档位：0 合法（回滚）、默认 300、超限钳 2000、非法走默认。
+func TestReviewBatchStaggerKnob(t *testing.T) {
+	cases := []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 300 * time.Millisecond}, {"0", 0}, {"500", 500 * time.Millisecond},
+		{"9999", 2000 * time.Millisecond}, {"abc", 300 * time.Millisecond},
+	}
+	for _, c := range cases {
+		t.Setenv("REVIEW_BATCH_STAGGER_MS", c.env)
+		if got := reviewBatchStagger(); got != c.want {
+			t.Errorf("REVIEW_BATCH_STAGGER_MS=%q ⇒ %v，期望 %v", c.env, got, c.want)
+		}
+	}
+}
+
+// TestReviewDialRetriesOnceOnRateLimit 429 必须做**一次同尺寸**延迟重拨（不拆半），
+// 成功后正常采纳；反证：把退避设 0（关闭）⇒ 首拨 429 直接放弃、回执保留原译文。
+func TestReviewDialRetriesOnceOnRateLimit(t *testing.T) {
+	t.Setenv("REVIEW_STREAM_FIRST", "0")
+	t.Setenv("REVIEW_BATCH_STAGGER_MS", "0")
+	t.Setenv("REVIEW_BATCH_CONCURRENCY", "1")
+	t.Setenv("REVIEW_RATE_LIMIT_BACKOFF_MS", "10") // 测试用短退避
+	t.Setenv("LLM_CONFIG_RELOAD_TTL_SEC", "0")
+	t.Setenv("REVIEW_REASONING_ALLOWANCE", "1")
+
+	u := &reviewParStub{delay: 0, failFirst429: 1}
+	e := reviewParEngine(t, u)
+	ctx := tenant.WithTenant(context.Background(), 1)
+	src := []string{"Source paragraph with enough characters for batching purposes."}
+	tr := []string{"Old translation sentence for this item."}
+	out := e.ReviewTranslationBatch(ctx, src, tr, "en", config.StageAIInitial)
+	if !strings.Contains(out[0], "New translation") {
+		t.Fatalf("首拨 429 后应退避重拨并采纳，实得 %q（退避没生效）", out[0])
+	}
+	if n := u.calls.Load(); n < 2 {
+		t.Fatalf("应至少两次调用（首拨 429 + 重拨），实得 %d", n)
+	}
+
+	// 反向：退避 0（关闭）⇒ 首拨 429 后放弃，保留原译文
+	t.Setenv("REVIEW_RATE_LIMIT_BACKOFF_MS", "0")
+	u2 := &reviewParStub{delay: 0, failFirst429: 1}
+	e2 := reviewParEngine(t, u2)
+	out2 := e2.ReviewTranslationBatch(ctx, src, tr, "en", config.StageAIInitial)
+	if strings.Contains(out2[0], "New translation") {
+		t.Fatalf("退避关闭时不应重拨，实得 %q", out2[0])
 	}
 }
