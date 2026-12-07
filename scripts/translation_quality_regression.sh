@@ -114,6 +114,8 @@ run "12-07:缓存指纹失效" ./internal/engine/ -run 'TestTMEpochBumpClearsLRU
 # 并发那条必须真跑 race，否则 data race 回归测不到：
 run "12-07:缓存并发race" ./internal/engine/ -run 'TestTMEpochFirstInitConcurrent' -race
 run "12-07:审计判据单尺" ./internal/translationqa/ -run 'TestNumberPairUsableMatchesDocGate|TestNumberPairUsableChildExemptions'
+# ★ 2026-12-07 追加：复核批并发化 + 预算按待产出字符分档（工单 138 的复核腿吃掉 83 分钟）。
+run "12-07:复核批并发与分档" ./internal/engine/ -run 'TestReviewBatchConcurrencyClamp|TestReviewBatchRunsChunksInParallel|TestReviewBudgetCeilingTiersByChars'
 
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后

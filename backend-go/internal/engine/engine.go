@@ -1361,18 +1361,47 @@ func translateOutputBudget(text string) int {
 const (
 	reviewBudgetRatio   = 16    // 每 1 个字符给 16 token（含思考链）
 	reviewBudgetFloor   = 1024  // 下限：短文本也不许低于这一档
-	reviewBudgetCeiling = 32768 // 上限：2026-12-06 现网工单 137 实测 2 万字符思考仍吐不出正文，8192 太紧；抬到 32768 后超长批靠拆半兜底
-	reviewSplitMaxDepth = 2     // 批量复核整批失败后的最大拆半层数（1→2→4 段，避免无限细分把客户账单打爆）
+	reviewBudgetCeiling = 65536 // 顶层上限（超长批）：★ 2026-12-07 由 32768 抬到此值，见 reviewBudgetCeilingFor 的分档理由
+	// reviewBudgetCeilingTier1 短批档上限（≤2000 待产出字符）。保持 2026-12-06 定下的 32768：
+	// 短批的思考量本来就小，给太高的上限只会让模型"多想想"，不减少失败也不省钱。
+	reviewBudgetCeilingTier1 = 32768
+	// reviewBudgetTier2 中批档上限（2001–6000 字符）。夹在中间的档，避免一刀切跳到顶层。
+	reviewBudgetTier2   = 49152
+	reviewSplitMaxDepth = 2 // 批量复核整批失败后的最大拆半层数（1→2→4 段，避免无限细分把客户账单打爆）
 )
 
-// reviewBudgetClamp 把「字符数 × 比例」夹进 [floor, ceiling]，供实发与预估共用。
+// reviewBudgetCeilingFor 按"这一次要产出多少字"给出预算上限档（★ 2026-12-07 分档）。
+//
+// 为什么必须分档（现网实证）：工单 138 的 job120 里 15 段/批 ≈ 3750 待产出字符，
+// 比例档算出 60000 token，但旧上限写死 32768 ⇒ 每批必撞上限；推理档模型的思考链
+// 一旦吃满 32768 就 finish=length、正文为 0，触发拆半重跑（15→7→3），单窗口实测
+// **9 次 budget_exhausted、152 次调用**，复核腿吃掉 83 分钟。分档后长批拿到 49152/65536，
+// 能在一次调用里吐完，拆半次数显著下降。
+//
+// 三档边界取 2000/6000 字符：2000 与旧测试"20×100 字落在比例档"对齐（32000 < 32768）；
+// 6000 是 268 段按 15 段/批的典型批大小上界（约 10 段 × 600 字），再长就进顶层档。
+func reviewBudgetCeilingFor(chars int64) int {
+	switch {
+	case chars <= 2000:
+		return reviewBudgetCeilingTier1
+	case chars <= 6000:
+		return reviewBudgetTier2
+	default:
+		return reviewBudgetCeiling
+	}
+}
+
+// reviewBudgetClamp 把「字符数 × 比例」夹进 [floor, reviewBudgetCeilingFor(chars)]，供实发与预估共用。
+// ⚠️ 上限是**按字符数分档**的（不是常量）：实发与预估必须走这同一个函数，
+// 各写一份分档边界就是第二把尺子（AGENTS §一·11）。
 func reviewBudgetClamp(n int64) int {
+	ceiling := int64(reviewBudgetCeilingFor(n))
 	n *= reviewBudgetRatio
 	if n < reviewBudgetFloor {
 		n = reviewBudgetFloor
 	}
-	if n > reviewBudgetCeiling {
-		n = reviewBudgetCeiling
+	if n > ceiling {
+		n = ceiling
 	}
 	return int(n)
 }
@@ -4000,14 +4029,51 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 	//   切成两批的总耗时相近，但单批失败只丢一批（爆炸半径从"整篇没润色"缩到"半篇没润色"）。
 	//   档位读点只有 reviewBatchMax() 一处（env > 库内键 > 默认，钳 5–20）。
 	maxN := e.reviewBatchMax()
+	// ★ 2026-12-07 并发化（工单 138 的 job120 实测）：复核批原来是**严格串行**循环，
+	//   268 段 / 15 段一批 = 18 批；叠加"预算耗尽拆半"后单窗口 152 次调用、中位间隔 20s，
+	//   复核腿独占 83 分钟（初翻只花 7ms）。初翻批早就是并发的（LLM_BATCH_CONCURRENCY），
+	//   复核批没有理由更慢——这里照同一形态加信号量，默认 3 路。
+	//   安全性：每个 goroutine 只写 out[start:end] 这一段**互不重叠**的切片，无共享写竞争。
+	conc := reviewBatchConcurrency()
+	sem := make(chan struct{}, conc)
+	var wg sync.WaitGroup
 	for start := 0; start < len(sources); start += maxN {
 		end := start + maxN
 		if end > len(sources) {
 			end = len(sources)
 		}
-		e.reviewBatchChunk(ctx, sources[start:end], out[start:end], targetLang, stage)
+		wg.Add(1)
+		go func(s, e2 int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return // 请求取消：不再开新批，已开的批自己收尾
+			}
+			e.reviewBatchChunk(ctx, sources[s:e2], out[s:e2], targetLang, stage)
+		}(start, end)
 	}
+	wg.Wait()
 	return out
+}
+
+// reviewBatchConcurrency 复核批量腿的并发档：env `REVIEW_BATCH_CONCURRENCY` ＞ 默认 3，钳 1–8。
+//
+// 为什么默认 3（不是初翻的 4）：复核是**思考型**调用，单枪 token 与耗时都远高于初翻，
+// 同时开太多会把同一把 Key 推到 429（现网已见 `rate_limited: HTTP 429`），
+// 而 429 在复核腿是"不拆半"的失败族 ⇒ 白拨、整批保留原译文。3 路是"够快且不炸限流"的折中；
+// 需要更快可用环境变量调到 6–8，遇到限流会由冷却窗口自动兜底。
+// 钳 1 是显式串行档（排障/回滚用），钳 8 防"配错成 100 把上游打挂"。
+func reviewBatchConcurrency() int {
+	n := envPositiveInt("REVIEW_BATCH_CONCURRENCY", 3)
+	if n < 1 {
+		n = 1
+	}
+	if n > 8 {
+		n = 8
+	}
+	return n
 }
 
 // reviewBatchChunk 审校**一批**（≤ reviewBatchMax 段），结果就地写回 out。

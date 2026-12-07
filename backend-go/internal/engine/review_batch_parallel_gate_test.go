@@ -1,0 +1,183 @@
+// ============ review_batch_parallel_gate_test.go · 职责说明 ============
+// 复核批量腿「并发化 + 预算分档」的闸门锁（★ 2026-12-07，工单 T202612070001337KY）。
+//
+// 病灶（现网实测）：job120 的 83 分钟里初翻只花 7ms（268 段全命中记忆），
+// 复核腿却发生 152 次调用、中位间隔 20s——因为 `ReviewTranslationBatch` 是**串行 for 循环**，
+// 且 15 段/批 ≈ 3750 字必撞旧上限 32768，思考链吃满后 `budget_exhausted` 拆半（9 次），
+// 调用数翻几倍。两处修法各有一条锁：
+//   M1 并发：批与批之间可真并行（不是"看起来并行了但仍串行"）
+//   M2 分档：待产出字符越长，预算上限档越高（32768 → 49152 → 65536）
+//
+// 方言口径（AGENTS §一·4）：本族固定内存 SQLite + 假上游，不碰外网。
+// ============================================
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"translator/internal/config"
+	"translator/internal/tenant"
+)
+
+// reviewParStub 复核批假上游：每次调用睡 delay，记录"同时在飞的峰值"。
+// 回执按 `N. 译文` 逐行给出，让 reviewBatchApply 能解析成功（不触发重拨）。
+type reviewParStub struct {
+	delay     time.Duration
+	inflight  atomic.Int32
+	peak      atomic.Int32
+	calls     atomic.Int32
+}
+
+func (u *reviewParStub) handler(w http.ResponseWriter, r *http.Request) {
+	cur := u.inflight.Add(1)
+	defer u.inflight.Add(-1)
+	u.calls.Add(1)
+	for {
+		old := u.peak.Load()
+		if cur <= old || u.peak.CompareAndSwap(old, cur) {
+			break
+		}
+	}
+	// 解析请求里有多少条编号（"1.\n【原文】..."），按条回执
+	var body struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	user := ""
+	for _, m := range body.Messages {
+		if m.Role == "user" {
+			user = m.Content
+		}
+	}
+	n := strings.Count(user, "\n【原文】")
+	if n == 0 {
+		n = 1
+	}
+	time.Sleep(u.delay)
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sb, "%d. New translation sentence for this item.\n", i)
+	}
+	raw, _ := json.Marshal(sb.String())
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"choices":[{"message":{"content":%s},"finish_reason":"stop"}]}`, raw)
+}
+
+// reviewParEngine 装配：内存 SQLite + 假上游 + 标准方言。
+func reviewParEngine(t *testing.T, u *reviewParStub) *Engine {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(u.handler))
+	t.Cleanup(srv.Close)
+
+	old := config.C
+	cfg := config.Default()
+	cfg.DatabaseDriver = "sqlite"
+	cfg.OnlineAPIBase = srv.URL + "/v1"
+	cfg.OnlineAPIKey = "test-key"
+	cfg.OnlineModel = "test-model"
+	cfg.ModelRoutes = nil // 阶段路由置空：否则 resolveStageModel 会用真实供应商基址（测试打 401）
+	config.C = cfg
+	t.Cleanup(func() { config.C = old })
+
+	e := NewEngine(cfg, nil, nil, nil)
+	e.St = newTestStore(t)
+	// 测试库可能种了 stage_models / online_api_base（真实供应商基址）⇒ 复核会绕过假上游打 401。
+	// 阶段路由置空 + 库内全局 LLM 配置指回假上游（llmsource 懒探会读库，不能只改 cfg）。
+	_ = e.St.SetConfig("stage_models", "")
+	_ = e.St.SetConfig("online_api_base", srv.URL+"/v1")
+	_ = e.St.SetConfig("online_api_key", "test-key")
+	_ = e.St.SetConfig("online_model", "test-model")
+	return e
+}
+
+// TestReviewBatchConcurrencyClamp 档位钳位逐条现读（0/非法走默认 3；1 保留；99 钳 8）。
+func TestReviewBatchConcurrencyClamp(t *testing.T) {
+	cases := []struct {
+		env  string
+		want int
+	}{
+		{"", 3}, {"0", 3}, {"abc", 3}, {"1", 1}, {"3", 3}, {"6", 6}, {"99", 8},
+	}
+	for _, c := range cases {
+		t.Setenv("REVIEW_BATCH_CONCURRENCY", c.env)
+		if got := reviewBatchConcurrency(); got != c.want {
+			t.Errorf("REVIEW_BATCH_CONCURRENCY=%q ⇒ %d，期望 %d", c.env, got, c.want)
+		}
+	}
+}
+
+// TestReviewBatchRunsChunksInParallel 真并发：2 段/批 → 4 批、并发 4，峰值必须在飞 ≥2。
+// 反证：把循环改回串行（M0419），峰值恒为 1，本条必须红。
+func TestReviewBatchRunsChunksInParallel(t *testing.T) {
+	t.Setenv("REVIEW_BATCH_CONCURRENCY", "4")
+	t.Setenv("REVIEW_BATCH_MAX", "2")
+	t.Setenv("REVIEW_REASONING_ALLOWANCE", "1")
+	t.Setenv("REVIEW_STREAM_FIRST", "0")
+	// llmsource 快照是进程级单例：本包前面的测试可能已灌入真实基址，TTL 内不会重读。
+	// 设 0 ⇒ 每次现查库内配置（下面已把库内 online_api_base 指回假上游）。
+	t.Setenv("LLM_CONFIG_RELOAD_TTL_SEC", "0") // 关流式首拨：否则每次批会多一次回退调用，干扰并发读数
+
+	u := &reviewParStub{delay: 150 * time.Millisecond}
+	e := reviewParEngine(t, u)
+	ctx := tenant.WithTenant(context.Background(), 1)
+
+	src := make([]string, 8)
+	tr := make([]string, 8)
+	for i := range src {
+		src[i] = "Source paragraph with enough characters for batching purposes."
+		tr[i] = "Old translation sentence for this item."
+	}
+	start := time.Now()
+	out := e.ReviewTranslationBatch(ctx, src, tr, "en", config.StageAIInitial)
+	elapsed := time.Since(start)
+
+	if len(out) != len(tr) {
+		t.Fatalf("回执长度应为 %d，实得 %d", len(tr), len(out))
+	}
+	for i, v := range out {
+		if !strings.Contains(v, "New translation") {
+			t.Fatalf("第 %d 段未被复核回执覆盖（%q）⇒ 并发分批漏批", i+1, v)
+		}
+	}
+	if peak := u.peak.Load(); peak < 2 {
+		t.Fatalf("复核批的峰值在飞调用只有 %d ⇒ 仍是串行（并发化没生效）；耗时 %s，调用次数 %d，out=%v", peak, elapsed, u.calls.Load(), out)
+	}
+}
+
+// TestReviewBudgetCeilingTiersByChars 预算上限按待产出字符数分三档。
+func TestReviewBudgetCeilingTiersByChars(t *testing.T) {
+	cases := []struct {
+		name  string
+		chars int64
+		want  int
+	}{
+		{"短批守 32768", 1500, reviewBudgetCeilingTier1},
+		{"中批抬到 49152", 3750, reviewBudgetTier2},
+		{"长批抬到 65536", 9000, reviewBudgetCeiling},
+	}
+	for _, c := range cases {
+		if got := reviewBudgetCeilingFor(c.chars); got != c.want {
+			t.Errorf("%s：reviewBudgetCeilingFor(%d)=%d，期望 %d", c.name, c.chars, got, c.want)
+		}
+		// 夹出来的实发预算不得超过该档上限，且长批必须**高于**旧上限（分档有实际收益）
+		got := reviewBudgetClamp(c.chars)
+		if got > c.want {
+			t.Errorf("%s：reviewBudgetClamp(%d)=%d 超过档上限 %d", c.name, c.chars, got, c.want)
+		}
+	}
+	// 现网形态：15 段 × 250 字 = 3750 字，旧上限 32768 会撞顶；分档后必须拿到 49152。
+	if got := reviewBudgetClamp(3750); got <= reviewBudgetCeilingTier1 {
+		t.Fatalf("15 段/批（3750 字）应拿到高于旧上限 %d 的预算，实得 %d（分档没生效）", reviewBudgetCeilingTier1, got)
+	}
+}

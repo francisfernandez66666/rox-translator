@@ -210,8 +210,13 @@ func TestReviewDialRedialsBudgetOnce(t *testing.T) {
 	if got := reviewRedialBudget(20000); got != 40000 {
 		t.Fatalf("2× 档应为 40000，实得 %d", got)
 	}
-	if got, want := reviewRedialBudget(50000), reviewBudgetCeiling*2; got != want {
-		t.Fatalf("加宽上限应为 %d，实得 %d", want, got)
+	// ★ 2026-12-07 预算分档后顶层上限抬到 65536：50000 的 2× 已不再撞顶（100000 < 131072），
+	//   所以"撞顶"要用顶档本身来验，而不是拿 50000 当替身。
+	if got, want := reviewRedialBudget(reviewBudgetCeiling), reviewBudgetCeiling*2; got != want {
+		t.Fatalf("加宽上限应为主预算 2 倍（%d），实得 %d", want, got)
+	}
+	if got := reviewRedialBudget(50000); got != 100000 {
+		t.Fatalf("50000 的 2× 应为 100000（新上限下不再钳顶），实得 %d", got)
 	}
 }
 
