@@ -62,8 +62,10 @@ func TestImportLogRatchetBaselineUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LG3 读棘轮本体失败: %v", err)
 	}
+	// ★ 2026-12-08：cmd 基线已在 2026-11-29 合法下调 69→68（observability 本体实测），
+	//   本锁同步跟到 68；internal 仍 170。迁入不许上调基线，合法下调必须同步本锁。
 	if !regexp.MustCompile(`"internal":\s*170`).Match(raw) ||
-		!regexp.MustCompile(`"cmd":\s*69`).Match(raw) {
-		t.Fatal("LG3：棘轮基线不再是 170／69；迁入不许上调基线，合法下调必须同步本锁")
+		!regexp.MustCompile(`"cmd":\s*68`).Match(raw) {
+		t.Fatal("LG3：棘轮基线不再是 170／68；迁入不许上调基线，合法下调必须同步本锁")
 	}
 }

@@ -79,6 +79,8 @@ var internalLeakPhrases = []string{"未译出内容", "上游未返回", "模型
 // 翻译引入的标记：源文没有而译文有的才判 STR-05 P0；<br> 属源文自带，不在此列。
 var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t>"}
 
+// 文档门禁用到的正则集合：标题编号、URL、中文残留、以及「6月/2个月」这类
+// 与希伯来语本地化表达等价的数字形态（normalizeNumberPair 用后三条做等价消解）。
 var (
 	reHeadingNumber = regexp.MustCompile(`^(\d+(?:\\?\.\d+)*)`)
 	// ★ 2026-12-04 C2：`reCircled` 已删除——枚举标记的 rune 区间唯一事实源在 gate 包，
@@ -179,6 +181,25 @@ func EnumerationBlocked(r *Report) bool {
 // normalizeNumberPair + gate.NumberAudit 同一把尺子；写库前自锁与全库审计都走那条薄委托，
 // 不许在别处另写数字归一/换算（否则"写库放行、交付驳回"的裂口会重新长出来）。
 func RunDocument(source, translation, lang string) *Report {
+	return RunDocumentAck(source, translation, lang, nil)
+}
+
+// RunDocumentAck 同 RunDocument，但允许调用方声明「这些行已经按原文保留、不必再判行级项」。
+//
+// 用途：engine 的 C3 修复腿与文档门禁兜底腿都会把不可救的行写成**中文源文**并按原文交付；
+// 若不 ack，同一道门禁下一跳就会用 FID-02（中文残留）/ FID-03（字符占比）把这一行再判死，
+// 「先修再拒」等于没生效（工单 T202612070001337KY 的第 89 段就是这个形态）。
+//
+// 边界（三条，缺一条就会把真问题一起放走）：
+//  1. 只跳过行级项：STR-02 / STR-04 / STR-05 / FID-01..05 / DEL-01 / DEL-02 / TERM-01 /
+//     SRC-01 / SRC-02a 的行内判定（这些 Hit 的 Line 就是该行；SRC-01/DEL-02/标题保真都在
+//     主循环里由 checkSourceAnomalies / checkTitleFidelity 产出）；
+//  2. 整篇项不变：TERM-02 汇总、TERM-03/04/05、STR-03、SRC-02a 的整篇 URL/专名腿、
+//     FID-06 一律照跑 —— 它们不是"某一行的事"，ack 一行不能把它们带走；
+//  3. STR-01 行对齐不变：ack 不参与行数比较，行数不齐照旧 P0。
+//
+// ack 的键是**源文行号（1 基）**，与 orderedSrc 的 1 基下标同源。
+func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report {
 	_ = loadAll()
 	r := &Report{
 		State:          "PASS",
@@ -227,6 +248,12 @@ func RunDocument(source, translation, lang string) *Report {
 	for i := range srcLines {
 		src, tr := srcLines[i], trLines[i]
 		line := i + 1
+
+		// ★ 2026-12-08 ③：已按原文保留的行跳过全部**行级**项（整篇项在循环外，不受影响）。
+		//   继续用循环而不是抽 checkLine：行级断言全部内联在这里，抽函数等于把 130 行搬一次。
+		if ack[line] {
+			continue
+		}
 
 		// STR-02：表格列数守恒。
 		if strings.Count(src, "|") != strings.Count(tr, "|") {
@@ -836,5 +863,34 @@ func missingHeadingNumbers(source, translation string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// LineHits 只跑第 line 行（1 基）的行级断言；整篇项不计。
+//
+// 实现是"把其余行全部 ack 掉再走同一条 RunDocumentAck"——判据与整篇**完全同源**，
+// 不存在第二份行级实现（同一件事只许有一把尺子）。
+// 供 engine 的定点重译腿判断"这一枪有没有真把这一行修好"（文档门禁 ② 的采纳判据）。
+//
+// line <= 0 或 line > 源文行数 ⇒ 返回 nil（整篇项/越界都不可按行判）。
+// 注意：被 ack 的行不参与 TERM-02 的跨行累积，所以这里只对"这一行自己的断言"负责。
+func LineHits(source, translation, lang string, line int) []Hit {
+	srcLines := strings.Split(source, "\n")
+	if line <= 0 || line > len(srcLines) {
+		return nil
+	}
+	ack := make(map[int]bool, len(srcLines)-1)
+	for i := 1; i <= len(srcLines); i++ {
+		if i != line {
+			ack[i] = true
+		}
+	}
+	r := RunDocumentAck(source, translation, lang, ack)
+	out := make([]Hit, 0, 4)
+	for _, h := range r.Hits {
+		if h.Line == line {
+			out = append(out, h)
+		}
+	}
 	return out
 }

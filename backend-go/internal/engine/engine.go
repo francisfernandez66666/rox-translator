@@ -279,8 +279,11 @@ func segmentHintFromCtx(ctx context.Context) string {
 // segmentHintNote 把"要修的形态"拼成英文硬要求（英文理由同 segmentContextNote：
 // 纯翻译模型会把中文指令当待译内容一起翻）。
 //
-// 只认两个已知档：数字保持、目标语脚本一致。其余值返回空串——
-// 这条腿的候选集只由这两条判据产生，凭空多出来的档位只会让下一个人以为还有别的触发条件。
+// 只认三个已知档：数字保持、目标语脚本一致、文档门禁。其余值返回空串——
+// 这条腿的候选集只由这几条判据产生，凭空多出来的档位只会让下一个人以为还有别的触发条件。
+// ★ 2026-12-08：新增「文档门禁」档（engine/gates.go 的 ② 定点重译腿用），
+//
+//	与「目标语言脚本一致」同向但更硬（禁止残留源语言、禁止照抄源文、专名按对照表）。
 func segmentHintNote(hint string) string {
 	switch hint {
 	case "数字保持":
@@ -293,6 +296,12 @@ func segmentHintNote(hint string) string {
 	case "目标语言脚本一致":
 		return " Hard requirement: write ONLY in the target language and its native script." +
 			" Do not mix in characters, words or sentences from any other script or language."
+	case "文档门禁":
+		// 文档门禁 P0（FID-02 中文残留 / FID-03 未译行 / FID-05 专名）：比脚本档更硬——
+		// 明确点名"不许照抄源文"，并把专名按对照表的责任也交回给模型。
+		return " Hard requirement: write ONLY in the target language and its native script." +
+			" Do not leave any Chinese characters or Chinese sentences in the output," +
+			" do not copy the source text, and keep proper nouns exactly as the reference table spells them."
 	default:
 		return ""
 	}
@@ -4229,6 +4238,8 @@ func reviewTermsBlock(sources []string, lang string) string {
 	return b.String()
 }
 
+// reviewBatchPrompt 拼「批量复核润色」的提示词：逐段给源文/译文对照，并附目标语言与文化段要求。
+// 只用于复核批（StageReview），不改动任何判据；返回的字符串直接作为单条 user 消息发给模型。
 func reviewBatchPrompt(sources, translations []string, targetLang, culture string) string {
 	langName := config.LangNames[targetLang]
 	if langName == "" {

@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     --package) PACKAGE_ID="${2:?--package 需要数值}"; shift 2 ;;
     -h|--help)
       sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) echo "未知参数：$1（支持 --apply/--tenant/--package）" >&2; exit 2 ;;
+    *) echo "未知参数：${1}（支持 --apply/--tenant/--package）" >&2; exit 2 ;;
   esac
 done
 

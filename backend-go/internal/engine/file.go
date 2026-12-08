@@ -247,6 +247,28 @@ func untranslatedNotesFromSegments(texts []string, tr map[string]string, lineMap
 	return out
 }
 
+// segmentLineOf 与 untranslatedNotesFromSegments 的序号口径完全一致：
+// 有物理行号映射且命中 ⇒ (物理行号, "行")；否则 (1 基段号, "段")。
+// 两处各算一份就会出现"文末说第 12 行、警告说第 89 段"（同一段落两个口径）。
+// 供文档门禁兜底行（docGateFallback.DocP0）并入「未译出内容」时沿用同一套编号。
+func segmentLineOf(src string, texts []string, lineMap ...map[string]int) (int, string) {
+	var lm map[string]int
+	if len(lineMap) > 0 {
+		lm = lineMap[0]
+	}
+	if lm != nil {
+		if physLine, ok := lm[src]; ok && physLine > 0 {
+			return physLine, "行"
+		}
+	}
+	for i, t := range texts {
+		if t == src {
+			return i + 1, "段"
+		}
+	}
+	return 0, "段" // 理论上不可达：src 来自 texts
+}
+
 // retryImageSegments 把图片件里「多轮补译仍不合格」的行单独再打一枪，并交出仍未译出的清单。
 // 为什么图片侧要自己再走一遍：图片的交付面是「原位回填的那张图」，一行留白在图上是一片空白，
 // 比正文里少一句更难被发现，所以先把未译项充分重试（用户令⑤），实在不行才回落原文并在 .md 里点名。
@@ -750,6 +772,10 @@ func (e *Engine) recordRescueReviewEval(ctx context.Context, src, tr, lc string)
 // 只进日志与分档计数，不进提示词（提示词侧由 segmentHintNote 按形态决定）。
 const ctxRetryReasonMissing = "缺失"
 
+// ctxRetryReasonDocP0 「文档门禁判死」这一档的成因名（★ 2026-12-08 ② 定点重译腿）。
+// 字面量必须与 segmentHintNote 的 case 串逐字一致（提示词档按它路由）。
+const ctxRetryReasonDocP0 = "文档门禁"
+
 // formatNumberExpectations 把 gate 的换算结果拼成提示词里的短句。
 // 最多 6 条：长表格一格里可能挤着十几个数，全列出来会把提示词撑到盖过待译内容
 // （同 buildSegmentContext 的限长理由）；超出部分不提示也不会更坏——判据仍照旧判。
@@ -776,6 +802,9 @@ type ctxRetryTarget struct {
 	text   string // 源段
 	old    string // 已有译文；空串＝该段仍缺失
 	reason string // 触发原因（只进日志与读数，不进提示词）
+	// allowFallback 本段重译失败后，是否允许「按原文保留 + 门禁 ack」（★ 2026-12-08 ② 兜底腿）。
+	// 零值=false ⇒ 既有构造点语义不变；只有 docGateRescueTargets 会显式置 true（数字类恒 false）。
+	allowFallback bool
 }
 
 // ctxRetryProblem 判一段「已译但形态不过」的成因：数字保持／目标语言脚本一致（两条）。
@@ -1865,7 +1894,47 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		result := fmt.Sprintf("[sensitive] 文件通道输出侧兑底替换 %d 段", n)
 		log.Println(result)
 	}
-	segWs, docGateFallback := e.applySegmentGatesDetailed(ctx, langTranslations, true, texts, fileHeaderCtx)
+	// ★ 2026-12-08 ②：文档门禁 P0 定点重译的注入点（两段式）。
+	//   fetch 只拨模型取候选（受 token 预算 + rescue 账本约束）；commit 只在 gates.go
+	//   用同一道文档门禁确认"该行 P0 已消失"之后落 TM/模型命中/救回账本——
+	//   把 commit 放进 fetch 会给没被采纳的候选也落账（下一单会把它当命中直出，比不救更坏）。
+	docGateHooks := &docGateRescueHooks{
+		fetch: func(rctx context.Context, lc string, targets []ctxRetryTarget) map[string]string {
+			limit := e.fileCtxRetryMax()
+			if limit <= 0 || stopForTokenBudget(lc, len(targets)) || rctx.Err() != nil {
+				return nil
+			}
+			got := e.retranslateWithContextTargets(rctx, lc, texts, fileHeaderCtx, limit, targets)
+			out := make(map[string]string, len(got))
+			for src, cand := range got {
+				if cand == "" || cand == src {
+					continue
+				}
+				if !e.fileTranslationUsable(rctx, src, cand, lc) { // 必要不充分：骨架/回显/数字格垃圾先挡
+					continue
+				}
+				out[src] = cand
+			}
+			if len(out) > 0 {
+				observability.Info(rctx, "文档门禁定点重译候选", "lang", lc,
+					"candidates", len(targets), "kept", len(out), "mark", ctxRetryMarker)
+			}
+			return out
+		},
+		commit: func(rctx context.Context, lc, src, cand string) {
+			// 写入点守护：与其余写入点同一把尺子（换腿不是换尺子）。fetch 已判过一次，
+			// 这里再判一次不是重复——静态闸门按"写入前有没有被判据拦下"判，绕过它等于
+			// 给下一个人留一个"照抄这处就不必判"的坏样板。
+			if !e.fileTranslationUsable(rctx, src, cand, lc) {
+				return
+			}
+			addTrans(lc, src, cand)
+			addModelHit()
+			se.done(lc, src, cand)
+			e.recordRescueReviewEval(rctx, src, cand, lc) // 签名 (ctx, src, tr, lc)
+		},
+	}
+	segWs, docGateFallback := e.applySegmentGatesDetailedRetry(ctx, langTranslations, true, texts, fileHeaderCtx, docGateHooks)
 	gateWarnings = append(gateWarnings, segWs...)
 	// ★ 2026-12-04 C3：文档门禁「修不了就按原文交付」的段必须计入未译出——
 	//   否则客户看到的是「全都译了」，而正文里夹着一行中文（AGENTS §19 族一最坏形态）。
@@ -1876,6 +1945,27 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			untranslatedSegments[lc] = append(untranslatedSegments[lc], docGateFallback.Segments[lc]...)
 			untranslatedSegments[lc] = limitUntranslatedSegments(untranslatedSegments[lc])
 		}
+	}
+	// ★ 2026-12-08 ②：文末点名的**唯一合并口**。
+	//   兜底腿写的是 m[src]=src（中文原文），untranslatedNotesFromSegments 会把它当"已译出"
+	//   ⇒ 只靠那份输入，交付文档文末一个字都不会写（"悄悄交付残品"）。所以这里把
+	//   docGateFallback.DocP0 显式并进「未译出内容」一节，六处调用统一走这个闭包，
+	//   序号口径与既有 notes 完全一致（有物理行号写行号，否则写段号）。
+	notesFor := func(lc string, tr map[string]string, lineMap ...map[string]int) []fileproc.UntranslatedItem {
+		items := untranslatedNotesFromSegments(texts, tr, lineMap...)
+		if docGateFallback == nil {
+			return items
+		}
+		for _, src := range docGateFallback.DocP0[lc] {
+			line, unit := segmentLineOf(src, texts, lineMap...)
+			items = append(items, fileproc.UntranslatedItem{
+				Line:   line,
+				Source: src,
+				Reason: "文档门禁三次复核重译仍未通过，已按原文交付（未改动内容，仅供对照）",
+				Unit:   unit,
+			})
+		}
+		return items
 	}
 	// ★ 2026-11-30：文档级门禁 BLOCK 是硬阻断，不允许带病生成交付文件。
 	if block := docGateBlockMessage(gateWarnings); block != "" {
@@ -2092,7 +2182,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			// ★ 2026-10-26 裁决 7（「交付文档只记录未翻译的内容」）在**第二个交付口**的同一把尺子：
 			//   纯文案 .md 就是这一语言的主交付物，未译出的段必须在文末点名。
 			//   ★ 2026-10-30 组5：改用统一助手（口径与图片/Office 各口一致）。
-			appendUntranslatedNotes(lc, outPath, untranslatedNotesFromSegments(texts, tr, mdLineMap))
+			appendUntranslatedNotes(lc, outPath, notesFor(lc, tr, mdLineMap))
 			appendComplianceNotes(lc, outPath) // ★ 2026-11-03 裁决②：纯文案主交付物同样必须点名词项
 			filesOut = append(filesOut, outPath)
 			langArtifact[lc] = outPath // 纯文案产物即该语言主交付物（.md 可直读比对指纹）
@@ -2110,7 +2200,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			if len(tr) == 0 {
 				continue
 			}
-			if _, perr := writeLangMD(lc, tr, untranslatedNotesFromSegments(texts, tr, mdLineMap)); perr != nil {
+			if _, perr := writeLangMD(lc, tr, notesFor(lc, tr, mdLineMap)); perr != nil {
 				// md 失败不判死：原格式件仍可能交付成功（它与 md 是两条独立写路径）。
 				observability.Warn(ctx, "xlsx 纯文案 .md 先行生成失败（不影响原格式交付）", "lang", lc, "error", perr.Error())
 				gateWarnings = append(gateWarnings, fmt.Sprintf("%s 纯文案 .md 生成失败（不影响原格式交付）：%s", config.LangNames[lc], perr.Error()))
@@ -2168,7 +2258,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				p := mdPaths[lc]
 				if p == "" {
 					// 阶段①的 md 没写成（极少见）：现场补一次，宁可晚到也不能让该语言颗粒无收。
-					if p2, perr := writeLangMD(lc, deliveryTranslations(lc, langTranslations[lc]), untranslatedNotesFromSegments(texts, deliveryTranslations(lc, langTranslations[lc]), mdLineMap)); perr == nil {
+					if p2, perr := writeLangMD(lc, deliveryTranslations(lc, langTranslations[lc]), notesFor(lc, deliveryTranslations(lc, langTranslations[lc]), mdLineMap)); perr == nil {
 						p = p2
 					}
 				}
@@ -2305,7 +2395,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				}
 				// ★ 两段式阶段①：md 先行（配音可能要等 TTS 子进程几十秒，那段时间客户先拿到可读的译文）。
 				//   未译出的行同样点名（B18）：音频链的 md 也是主阅读面。
-				appendUntranslatedNotes(lc, audPath, untranslatedNotesFromSegments(texts, tr, mdLineMap))
+				appendUntranslatedNotes(lc, audPath, notesFor(lc, tr, mdLineMap))
 				appendComplianceNotes(lc, audPath) // ★ 2026-11-03 裁决②：音频链的 md 也是主阅读面
 				mdPaths[lc] = audPath
 				artStage.emitOne(ArtifactKindMD, lc, audPath, false, false)
@@ -2357,7 +2447,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			// 那段时间客户已经能读到译文，而不是对着空白页等）。
 			// .md 输入件是唯一例外：回写件本身就是 markdown ⇒ md 与 original 同一路径
 			// （同路径去重口径，B10），阶段① 直接把行对齐写回做掉、写回段复用结果。
-			notes := untranslatedNotesFromSegments(texts, tr, mdLineMap)
+			notes := notesFor(lc, tr, mdLineMap)
 			mdIsOriginal := false
 			if ext == ".md" {
 				if werr := fileproc.ApplyAlignedText(".md", filePath, outPath, tr); werr == nil {
@@ -2516,7 +2606,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			p := mdPaths[lc]
 			if p == "" {
 				tr := deliveryTranslations(lc, langTranslations[lc])
-				p2, perr := writeLangMD(lc, tr, untranslatedNotesFromSegments(texts, tr, mdLineMap))
+				p2, perr := writeLangMD(lc, tr, notesFor(lc, tr, mdLineMap))
 				if perr != nil {
 					// ★ G18：旁路产物失败不判死，但必须进 GateWarnings（否则客户以为一直都有 .md 可读）。
 					gateWarnings = append(gateWarnings, fmt.Sprintf("%s 纯文案旁路产物生成失败（不影响主交付）：%s", config.LangNames[lc], perr.Error()))

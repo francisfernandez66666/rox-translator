@@ -25,6 +25,9 @@ decl = re.compile(r"^(func|type|var|const)\b")
 RAW_STRING_EXEMPT = [
     # 后端直出 /office/taskpane.html 的内嵌 JS（office.go 的 backtick 模板串内部）
     ("internal/api/office.go", "var cfgKey="),
+    # 写入点扫描器的自证夹具（file_writepoints_guard_test.go 用 backtick 内嵌一段合成 Go 源码）
+    ("internal/engine/file_writepoints_guard_test.go", "func handle() {"),
+    ("internal/engine/file_writepoints_guard_test.go", "func f(lc, m, v string, xs []string) {"),
 ]
 
 

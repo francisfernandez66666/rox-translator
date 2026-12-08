@@ -50,7 +50,10 @@ import (
 //
 // ★ 2026-11-21 上下文重译批：新增第 7 个写入点——硬闸全腿失败后「带语境换复核模型再翻一次」
 // 的救回段写入。它与其余写入点同形（写入前早退式 fileTranslationUsable 判定），本基线同步 6→7。
-const fwpExpectedWritePoints = 7
+// ★ 2026-12-08 文档门禁定点重译批：新增第 8 个写入点——文档门禁 P0 的「候选被门禁判定采纳后」
+// 再由 file.go 的 commit 段写入（成功路径仍带早退式 fileTranslationUsable 判定；先由 gates.go
+// 用 LineHits 确认该行 P0 归零，再回调 commit）。本基线同步 7→8。
+const fwpExpectedWritePoints = 8
 
 // fwpSensitiveFile 唯一豁免文件：S8 敏感拦截段要**直接预填占位交付**（占位符不是译文，
 // 过判定反而会被「同文/空串」规则拦掉），因此 sensitive.go 的裸写入是设计内的。
@@ -61,6 +64,7 @@ const fwpSensitiveFile = "sensitive.go"
 // **模型回显**，而这里是我们主动选择的交付形态（见 translation_guard.go 的 identitySegments）。
 const fwpIdentityFile = "translation_guard.go"
 
+// fwpSite 一个写入点及其守护形态（guarded 为空表示静态扫描没找到任何判据）。
 type fwpSite struct {
 	file    string
 	line    int
@@ -261,6 +265,7 @@ func fwpGuardName(n ast.Node) string {
 	return ""
 }
 
+// fwpCallNamed 判断调用表达式的函数名是否为 fn（同时认裸调用与方法调用，忽略接收者）。
 func fwpCallNamed(ce *ast.CallExpr, fn string) bool {
 	switch f := ce.Fun.(type) {
 	case *ast.Ident:
@@ -516,6 +521,7 @@ type fwpGateHarness struct {
 	calls   int
 }
 
+// next 取下一次假 LLM 的回复（用尽后固定回落最后一条）。
 func (h *fwpGateHarness) next() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -530,12 +536,14 @@ func (h *fwpGateHarness) next() string {
 	return ""
 }
 
+// hitCount 已发生的模型调用次数（判定"这条腿有没有真拨模型"）。
 func (h *fwpGateHarness) hitCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.calls
 }
 
+// fwpGateEngine 造一个带假 LLM 的闸门 harness（reply 按调用顺序回放）。
 func fwpGateEngine(t *testing.T, replies ...string) *fwpGateHarness {
 	t.Helper()
 	h := &fwpGateHarness{replies: replies}

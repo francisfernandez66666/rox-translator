@@ -418,10 +418,10 @@ func TestFileCtxRetryHintNamesTheDefect(t *testing.T) {
 		t.Fatalf("缺失段不该带「形态」硬要求（提示词必须与改造前逐字一致）：%q", u2[0])
 	}
 
-	// ③ 档位表：只认两条，其余一律空串（防止下一个人以为还有别的触发条件）
+	// ③ 档位表：只认三档（数字/脚本/文档门禁），其余一律空串（防止下一个人以为还有别的触发条件）
 	for _, c := range []struct{ in, want string }{
 		// 提示词是**英文**（中文指令会被纯翻译模型当成待译内容一起翻），所以这里按英文锚判。
-		{"数字保持", "number"}, {"目标语言脚本一致", "script"}, {"缺失", ""}, {"", ""}, {"随便", ""},
+		{"数字保持", "number"}, {"目标语言脚本一致", "script"}, {"文档门禁", "Chinese characters"}, {"缺失", ""}, {"", ""}, {"随便", ""},
 	} {
 		got := segmentHintNote(c.in)
 		if c.want == "" && got != "" {
