@@ -269,6 +269,29 @@ func segmentLineOf(src string, texts []string, lineMap ...map[string]int) (int, 
 	return 0, "段" // 理论上不可达：src 来自 texts
 }
 
+// mergeDocGateNotes 把文档门禁兜底行（DocP0）合并进「未译出内容」清单。
+//
+// 为什么需要单独合并：兜底写的是 m[src]=src（中文原文），untranslatedNotesFromSegments
+// 会把它当"已译出"（非空、非失败占位）⇒ 只靠那份输入，交付文档文末一个字都不会写。
+// 序号口径必须与既有 notes 完全一致（有物理行号写行号，否则写段号），否则会出现
+// "文末说第 12 行、警告说第 89 段"的两把尺子。
+func mergeDocGateNotes(items []fileproc.UntranslatedItem, docP0, texts []string, lineMap ...map[string]int) []fileproc.UntranslatedItem {
+	if len(docP0) == 0 {
+		return items
+	}
+	out := items
+	for _, src := range docP0 {
+		line, unit := segmentLineOf(src, texts, lineMap...)
+		out = append(out, fileproc.UntranslatedItem{
+			Line:   line,
+			Source: src,
+			Reason: "文档门禁三次复核重译仍未通过，已按原文交付（未改动内容，仅供对照）",
+			Unit:   unit,
+		})
+	}
+	return out
+}
+
 // retryImageSegments 把图片件里「多轮补译仍不合格」的行单独再打一枪，并交出仍未译出的清单。
 // 为什么图片侧要自己再走一遍：图片的交付面是「原位回填的那张图」，一行留白在图上是一片空白，
 // 比正文里少一句更难被发现，所以先把未译项充分重试（用户令⑤），实在不行才回落原文并在 .md 里点名。
@@ -1956,16 +1979,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		if docGateFallback == nil {
 			return items
 		}
-		for _, src := range docGateFallback.DocP0[lc] {
-			line, unit := segmentLineOf(src, texts, lineMap...)
-			items = append(items, fileproc.UntranslatedItem{
-				Line:   line,
-				Source: src,
-				Reason: "文档门禁三次复核重译仍未通过，已按原文交付（未改动内容，仅供对照）",
-				Unit:   unit,
-			})
-		}
-		return items
+		return mergeDocGateNotes(items, docGateFallback.DocP0[lc], texts, lineMap...)
 	}
 	// ★ 2026-11-30：文档级门禁 BLOCK 是硬阻断，不允许带病生成交付文件。
 	if block := docGateBlockMessage(gateWarnings); block != "" {

@@ -401,3 +401,26 @@ func TestDocGateRescueTargetsUsesRealGateIDs(t *testing.T) {
 		}
 	}
 }
+
+// TestMergeDocGateNotes 兜底点名合并：DocP0 必须出现在「未译出内容」素材里，
+// 且序号口径与既有 notes 一致（有物理行号写行、否则写段）。
+func TestMergeDocGateNotes(t *testing.T) {
+	const src = "这是兜底后仍保留的源段"
+	items := mergeDocGateNotes(nil, []string{src}, []string{"前置段", src})
+	if len(items) != 1 {
+		t.Fatalf("DocP0 必须合并进未译出清单，实得 %d 条", len(items))
+	}
+	if items[0].Line != 2 || items[0].Unit != "段" {
+		t.Fatalf("无物理行号时应写第 2 段，实得 %d/%s", items[0].Line, items[0].Unit)
+	}
+	if !strings.Contains(items[0].Reason, "文档门禁三次复核重译仍未通过") {
+		t.Fatalf("点名原因必须写明文档门禁三次重译未过，实得 %q", items[0].Reason)
+	}
+	withMap := mergeDocGateNotes(nil, []string{src}, []string{"前置段", src}, map[string]int{src: 42})
+	if len(withMap) != 1 || withMap[0].Line != 42 || withMap[0].Unit != "行" {
+		t.Fatalf("有物理行号时应写第 42 行，实得 %+v", withMap)
+	}
+	if got := mergeDocGateNotes(items, nil, []string{src}); len(got) != len(items) {
+		t.Fatalf("DocP0 为空时不许改动清单，实得 %d", len(got))
+	}
+}
