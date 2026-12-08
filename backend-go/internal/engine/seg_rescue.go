@@ -74,6 +74,50 @@ func segRescueMax() int {
 	return n
 }
 
+// docGateRescueDefaultMax 文档门禁 P0 定点重译的**每段额外**救援额度。
+// 与硬闸 SEG_RESCUE_MAX 分开：硬闸已耗尽的那一段在门禁阶段仍应有一次机会，
+// 否则「数值+专名混合 P0」会被前序账本封死，整单必然驳回。
+const docGateRescueDefaultMax = 3
+
+// docGateRescueDefaultCallCap 单工单×语言的 DocP0 调用总量上限。
+// 防止三段重译×多轮把成本放大；0 表示不封顶（应急档）。
+const docGateRescueDefaultCallCap = 30
+
+// docGateRescueMax 读 DocP0 每段额度：env > 默认 3；钳 1–10；0 = 关闭独立账本、回退共享账本。
+func docGateRescueMax() int {
+	v := strings.TrimSpace(os.Getenv("DOC_GATE_RESCUE_SEG_MAX"))
+	if v == "" {
+		return docGateRescueDefaultMax
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return docGateRescueDefaultMax
+	}
+	if n == 0 {
+		return 0
+	}
+	if n < 1 {
+		return 1
+	}
+	if n > 10 {
+		return 10
+	}
+	return n
+}
+
+// docGateRescueCallCap 读 DocP0 单工单×语言总量上限：env > 默认 30；负数/0 = 不封顶。
+func docGateRescueCallCap() int {
+	v := strings.TrimSpace(os.Getenv("DOC_GATE_RESCUE_CALL_CAP"))
+	if v == "" {
+		return docGateRescueDefaultCallCap
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 // segLedger 进程内 LRU 账本（键 = ticketID|lang|srcHash，无工单时 ticketID=0）。
 // 为什么用 container/list：需要在"总额有界"之外再给"键数有界"，否则长跑进程里
 // 每翻译一句就多一个键，内存只增不减。
@@ -99,6 +143,22 @@ var segFailSeen = &segLedger{items: map[string]*list.Element{}, order: list.New(
 // segLedgerKey 账本键：与 A2 落库键同源（同一个 store.SegmentSrcHash）。
 func segLedgerKey(ctx context.Context, lang, src string) string {
 	return fmt.Sprintf("%d|%s|%s", llm.TicketIDFromCtx(ctx), lang, store.SegmentSrcHash(src))
+}
+
+// docGateLedgerKey DocP0 专用账本键：与硬闸账本同哈希、不同命名空间。
+func docGateLedgerKey(ctx context.Context, lang, src string) string {
+	return "docgate:" + segLedgerKey(ctx, lang, src)
+}
+
+// docGateCallKey 单工单×语言的 DocP0 调用总量键。
+// 无工单（即时翻译）返回空串：不进全局账，只受每段账本与 token 预算约束，
+// 否则所有即时请求会共用 ticketID=0 的同一把锁，30 次之后全站归零。
+func docGateCallKey(ctx context.Context, lang string) string {
+	tid := llm.TicketIDFromCtx(ctx)
+	if tid <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("docgate:call:%d|%s", tid, lang)
 }
 
 // get 读当前计数（不存在返回 0）。
@@ -188,9 +248,90 @@ func (e *Engine) rescueMark(ctx context.Context, lang, src, reason string) {
 	}
 }
 
+// docGateRescueAllow 判断 DocP0 定点重译还能不能再拨一次。
+// 独立账本关闭（DOC_GATE_RESCUE_SEG_MAX=0）时回退到共享账本，保持旧口径。
+func (e *Engine) docGateRescueAllow(ctx context.Context, lang, src string) bool {
+	max := docGateRescueMax()
+	if max == 0 {
+		return e.rescueAllow(ctx, lang, src)
+	}
+	if docGateCallKey(ctx, lang) != "" {
+		if segRescueLedger.get(docGateCallKey(ctx, lang)) >= docGateRescueCallCap() {
+			return false
+		}
+	}
+	return segRescueLedger.get(docGateLedgerKey(ctx, lang, src)) < max
+}
+
+// docGateRescueMark 记一次 DocP0 真实调用，并落独立的失败台账。
+// 成功（reason 空）也计数，但不写失败行；耗尽与失败分别落库，供工单详情归因。
+func (e *Engine) docGateRescueMark(ctx context.Context, lang, src, reason string) {
+	max := docGateRescueMax()
+	if max == 0 {
+		e.rescueMark(ctx, lang, src, reason)
+		return
+	}
+	if key := docGateCallKey(ctx, lang); key != "" {
+		segRescueLedger.inc(key)
+	}
+	n := segRescueLedger.inc(docGateLedgerKey(ctx, lang, src))
+	if n >= max {
+		observability.Warn(ctx, "DocP0 救援账本耗尽",
+			"tag", "[doc-gate-rescue]",
+			"ticket", llm.TicketIDFromCtx(ctx), "lang", lang,
+			"frag", segmentFragIndex(ctx, src), "reason", reason,
+			"attempts", fmt.Sprintf("%d/%d", n, max), "exhausted", true)
+		e.noteDocGateSegmentFailure(ctx, lang, src, "doc_gate_exhausted")
+		return
+	}
+	if reason != "" {
+		e.noteDocGateSegmentFailure(ctx, lang, src, reason)
+	}
+}
+
+// noteDocGateSegmentFailure 落 DocP0 的失败/耗尽行。
+// 与硬闸共用 ticket_segment_failures 的唯一键但 stage 独立；无库路径用带前缀的
+// 独立 segFailSeen 键，避免首次日志被硬闸同键吞掉。日志不含源文。
+func (e *Engine) noteDocGateSegmentFailure(ctx context.Context, lang, src, reason string) {
+	if strings.TrimSpace(src) == "" || reason == "" {
+		return
+	}
+	tid := llm.TicketIDFromCtx(ctx)
+	frag := segmentFragIndex(ctx, src)
+	hash := store.SegmentSrcHash(src)
+	key := "docgate:" + fmt.Sprintf("%d|%s|%s", tid, lang, hash)
+	recorded := false
+	attempts, first := 1, true
+	if tid > 0 && e != nil && e.St != nil {
+		n, f, err := e.St.RecordSegmentFailure(store.SegmentFailure{
+			TicketID: tid, Lang: lang, FragIndex: frag, SrcHash: hash,
+			SrcText: src, Reason: reason, Stage: "doc_gate",
+		})
+		if err != nil {
+			observability.Warn(ctx, "DocP0 段失败记账失败（不影响翻译主链）",
+				"ticket", tid, "lang", lang, "frag", frag, "err", err.Error())
+			return
+		}
+		if n == 0 {
+			return
+		}
+		attempts, first, recorded = n, f, true
+	}
+	if !recorded {
+		first = segFailSeen.inc(key) == 1
+	}
+	if !first {
+		return
+	}
+	observability.Warn(ctx, "DocP0 段救援首次失败",
+		"tag", "[doc-gate-seg-fail]", "ticket", tid, "lang", lang,
+		"frag", frag, "reason", reason,
+		"attempt", fmt.Sprintf("%d/%d", attempts, segMaxInt(docGateRescueMax(), 1)))
+}
+
 // noteSegmentFailure 记一次段失败：落库（有工单时）+ **首次失败打一行 WARN**（A3）。
 //
-// 参数 stage 取 initial / review / rescue / ctx_retry（与方案 §4-A2 的列同名单）。
+// 参数 stage 取 initial / review / rescue / ctx_retry / doc_gate（后者由 noteDocGateSegmentFailure 单独落）。
 // 返回值无意义（记账失败只出声、绝不影响翻译主链——同 §22 的 fail-open 取向）。
 //
 // ★ 为什么"只打首次"要由库里的 first 布尔决定而不是进程内 map：

@@ -276,6 +276,25 @@ func segmentHintFromCtx(ctx context.Context) string {
 	return v
 }
 
+// segmentExtraHintsKey 同一段重译的第二组硬要求。
+// segmentHintKey 只放一个档位，DocP0 混合数值+专名时需要同时带「数字保持」与
+// 「文档门禁」两条；这条通道不改原档位的任何既有语义。
+type segmentExtraHintsKey struct{}
+
+// WithSegmentExtraHints 写入本次重译的附加硬要求（空切片原样返回 ctx）。
+func WithSegmentExtraHints(ctx context.Context, hints []string) context.Context {
+	if len(hints) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, segmentExtraHintsKey{}, hints)
+}
+
+// segmentExtraHintsFromCtx 读取附加硬要求；未设置返回 nil。
+func segmentExtraHintsFromCtx(ctx context.Context) []string {
+	v, _ := ctx.Value(segmentExtraHintsKey{}).([]string)
+	return v
+}
+
 // segmentHintNote 把"要修的形态"拼成英文硬要求（英文理由同 segmentContextNote：
 // 纯翻译模型会把中文指令当待译内容一起翻）。
 //
@@ -341,6 +360,33 @@ func segmentNumberExpectNote(vals []string) string {
 		strings.Join(vals, "; ") +
 		". Writing only the leading figure (for example 300 instead of 3000000) is a fatal error." +
 		" You may also use the target language's own magnitude word, as long as the value stays identical."
+}
+
+// segmentTermExpectKey 本次重译的专名对照写法（如「欧美 → ...」）。
+type segmentTermExpectKey struct{}
+
+// WithSegmentTermExpectations 写入专名对照写法；空切片原样返回 ctx。
+func WithSegmentTermExpectations(ctx context.Context, vals []string) context.Context {
+	if len(vals) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, segmentTermExpectKey{}, vals)
+}
+
+// segmentTermExpectFromCtx 读取专名对照写法；未设置返回 nil。
+func segmentTermExpectFromCtx(ctx context.Context) []string {
+	v, _ := ctx.Value(segmentTermExpectKey{}).([]string)
+	return v
+}
+
+// segmentTermExpectNote 把 DocP0 段的专名对照写法拼成英文硬要求。
+// vals 由 formatTermExpectations 排好序；无命中时返回空串，提示词逐字节不变。
+func segmentTermExpectNote(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	return " Hard requirement: render these source proper nouns with one of the exact approved target-language spellings: " +
+		strings.Join(vals, "; ") + ". Do not invent a literal translation for them."
 }
 
 // segmentContextNote 组装「语境参考」尾注。
@@ -1246,8 +1292,10 @@ func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang
 	if h := segmentHintNote(segmentHintFromCtx(ctx)); h != "" {
 		ctxNote += h
 	}
+	ctxNote += strings.Join(segmentExtraHintsFromCtx(ctx), "")
 	// ★ 2026-11-22 tv9：把这一段的数字换算结果直接给模型（见 segmentNumberExpectKey）。
 	ctxNote += segmentNumberExpectNote(segmentNumberExpectFromCtx(ctx))
+	ctxNote += segmentTermExpectNote(segmentTermExpectFromCtx(ctx))
 	var prompt string
 	if ref != "" {
 		prompt = fmt.Sprintf("你是资深%s翻译。前一次翻译被驳回，驳回意见如下：%s。请严格按照意见修正重译。\n%s\n%s%s\n\n【原文】%s\n\n只输出修正后的%s译文：\n%s",
@@ -2330,8 +2378,10 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 	if h := segmentHintNote(segmentHintFromCtx(ctx)); h != "" {
 		dynNotes.WriteString(h)
 	}
+	dynNotes.WriteString(strings.Join(segmentExtraHintsFromCtx(ctx), ""))
 	// ★ 2026-11-22 tv9：这一段的数字换算结果（见 segmentNumberExpectKey）。
 	dynNotes.WriteString(segmentNumberExpectNote(segmentNumberExpectFromCtx(ctx)))
+	dynNotes.WriteString(segmentTermExpectNote(segmentTermExpectFromCtx(ctx)))
 	// ★ 2026-10-29 第十二轮：本单领域词表进 **user 尾**（dynNotes），不进 system 前缀——
 	//   那条 system 前缀是刻意做成稳定可缓存的（B4 Phase 1），塞 per-request 词表会把缓存前缀打碎。
 	if prof, maxTerms := glossaryFromCtx(ctx); prof != nil {

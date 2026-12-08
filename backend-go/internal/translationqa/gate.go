@@ -73,6 +73,20 @@ var properNounOptions = map[string][]string{
 	"奇瑞":  {"צ'רי", "צ׳רי"},
 }
 
+// ProperNounCanonicalsFor 返回源段命中的专名 → 允许译法副本；无命中返回空 map。
+// 与 FID-05 的判据共用 properNounOptions 这一张表；map 与 slice 都深拷贝，
+// 调用方修改返回值不得污染判据表（单一事实源仍在本文件）。
+func ProperNounCanonicalsFor(src string) map[string][]string {
+	out := make(map[string][]string, len(properNounOptions))
+	for name, vals := range properNounOptions {
+		if !strings.Contains(src, name) {
+			continue
+		}
+		out[name] = append([]string(nil), vals...)
+	}
+	return out
+}
+
 // 内部工单措辞：译文出现而源文对应位置没有时判 DEL-01 P0。
 var internalLeakPhrases = []string{"未译出内容", "上游未返回", "模型多轮", "请求作画", "待人工补译"}
 
@@ -136,6 +150,19 @@ var numberEquivalentPairs = []struct {
 	{Source: "1 个市场", Target: "שוק אחד"},
 	{Source: "2 个月", Target: "2 חודשים"},
 	{Source: "五级", Target: "5"},
+}
+
+// NumberEquivalenceHintsFor 返回源段命中的「数字写法等价对」提示。
+// 与 normalizeNumberPair 共用 numberEquivalentPairs 这一张表，禁止另起清单；
+// 输出形如 "1/2 → חצי"，供 DocP0 重译提示词告诉模型这些是合法替代表达、不是新增数字。
+func NumberEquivalenceHintsFor(src string) []string {
+	out := make([]string, 0, len(numberEquivalentPairs))
+	for _, pair := range numberEquivalentPairs { // NumberEquivalenceHintsFor
+		if strings.Contains(src, pair.Source) {
+			out = append(out, pair.Source+" → "+pair.Target)
+		}
+	}
+	return out
 }
 
 // NumberPairUsable 段级数字等价判据：供译文记忆写回前自锁、全库审计复用。

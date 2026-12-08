@@ -113,7 +113,12 @@ func TestSegRescueWiringCoversAllLegs(t *testing.T) {
 	for _, c := range cases {
 		src := dropGoComments(readEngineSource(t, c.file))
 		body := funcBody(src, c.anchor, t)
-		if n := strings.Count(body, "rescueAllow("); n < c.min {
+		n := strings.Count(body, "rescueAllow(")
+		// 2026-12-08：DocP0 救援改走独立账本，这一条腿的挂载点换成 docGateRescueAllow。
+		if strings.Contains(c.anchor, "retranslateWithContextTargets") {
+			n += strings.Count(body, "docGateRescueAllow(")
+		}
+		if n < c.min {
 			t.Errorf("%s 里 `rescueAllow(` 只有 %d 处（下界 %d）⇒ 救援腿「%s」没挂账本",
 				c.anchor, n, c.min, c.why)
 		}

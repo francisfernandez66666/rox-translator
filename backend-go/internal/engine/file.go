@@ -814,6 +814,41 @@ func formatNumberExpectations(exps []gate.NumberExpectation) []string {
 	return out
 }
 
+// formatTermExpectations 把专名对照副本格式化成稳定提示词短句。
+// map 遍历无序，先排 key 保证同一段两次重译的提示词逐字节一致；4 个专名 × 3 个写法封顶。
+func formatTermExpectations(canon map[string][]string) []string {
+	const maxTerms, maxVariants = 4, 3
+	keys := make([]string, 0, len(canon))
+	for k := range canon {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > maxTerms {
+		keys = keys[:maxTerms]
+	}
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		vals := append([]string(nil), canon[k]...)
+		if len(vals) > maxVariants {
+			vals = vals[:maxVariants]
+		}
+		out = append(out, k+" → "+strings.Join(vals, " / "))
+	}
+	return out
+}
+
+// hasAnyP0 判断命中列表里是否有任一给定 ID（DocP0 提示词组合用）。
+func hasAnyP0(ids []string, want ...string) bool {
+	for _, w := range want {
+		for _, id := range ids {
+			if id == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ctxRetryTarget 一条「带语境重译」的候选段。
 //
 // ★ 2026-11-21 用户令扩展：这条腿原先只收**缺失**段（has 里没有译文的）；
@@ -828,6 +863,10 @@ type ctxRetryTarget struct {
 	// allowFallback 本段重译失败后，是否允许「按原文保留 + 门禁 ack」（★ 2026-12-08 ② 兜底腿）。
 	// 零值=false ⇒ 既有构造点语义不变；只有 docGateRescueTargets 会显式置 true（数字类恒 false）。
 	allowFallback bool
+	// docGate 本目标是否来自文档门禁救援；零值=false 保持硬闸 ctx-retry 的账本与提示词逐字不变。
+	docGate bool
+	// p0IDs 该行命中的文档门禁 P0 ID（去重排序），仅 DocP0 目标填写，用于组合提示词与决策日志。
+	p0IDs []string
 }
 
 // ctxRetryProblem 判一段「已译但形态不过」的成因：数字保持／目标语言脚本一致（两条）。
@@ -941,16 +980,33 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		if ctx.Err() != nil || tried >= maxSegs {
 			break
 		}
-		// ★ 2026-12-04 B（接线点 2）：上下文重译是**最后一条腿**，也是现网最贵的一条
-		//   （复核模型、单段、带语境）。它必须与硬闸/定向补译共用同一本账：
-		//   账本用完就不拨（continue 而非 break——同批别的段可能还有机会）。
-		if !e.rescueAllow(ctx, lc, tg.text) {
+		// ★ 2026-12-08：DocP0 目标走独立账本；硬闸 ctx-retry 仍走共享账本，逐字不变。
+		mark := e.rescueMark
+		allowed := false
+		if tg.docGate {
+			allowed = e.docGateRescueAllow(ctx, lc, tg.text)
+			mark = e.docGateRescueMark
+		} else {
+			allowed = e.rescueAllow(ctx, lc, tg.text)
+		}
+		if !allowed {
 			continue
 		}
 		tried++
 		// ★ 把"这一次要修的是什么形态"也带进提示词：只给语境不点名，模型往往照旧犯同一个错
 		//   （现网实测：`65–120 万`→`65–120 מיליון`，语境在旁边也没救回来）。
 		cctx := WithSegmentHint(ctx, tg.reason)
+		var extra []string
+		if tg.docGate && hasAnyP0(tg.p0IDs, "FID-01", "SRC-02a") {
+			// 混合 P0 行必须同时听到「数字保持」与「文档门禁」两条硬要求；
+			// segmentHintKey 是单槽，第二条走 extra 通道。
+			extra = append(extra, segmentHintNote(gate.CheckNumberKeep))
+		}
+		if tg.docGate && len(translationqa.NumberEquivalenceHintsFor(tg.text)) > 0 {
+			extra = append(extra, " Approved alternative renderings (not new numbers): "+
+				strings.Join(translationqa.NumberEquivalenceHintsFor(tg.text), "; ")+".")
+		}
+		cctx = WithSegmentExtraHints(cctx, extra)
 		// ★ 2026-11-22 tv9：数字档再带上**这一段**的换算结果。
 		//   通用示例（"300 万+ means 3,000,000+"）在场时模型仍交付 `300 שנק' ומעלה`，
 		//   因为它还得自己做一次「万→10000」的乘法；把结果直接给它，这一跳就不需要算术。
@@ -961,9 +1017,14 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		//   输出 `650,000–1,200,000` 立刻放行），是重译链没把换算结果喂进去。
 		//   现把缺失档也纳入注入：gate.NumberExpectations 天然只收 mult≠1 的量级词数字，
 		//   无数字／普通数字段返回空切片 ⇒ 提示词与改造前逐字一致，不误伤。
-		if tg.reason == gate.CheckNumberKeep || tg.reason == ctxRetryReasonMissing {
+		if tg.reason == gate.CheckNumberKeep || tg.reason == ctxRetryReasonMissing || tg.reason == ctxRetryReasonDocP0 {
 			if exps := gate.NumberExpectations(tg.text); len(exps) > 0 {
 				cctx = WithSegmentNumberExpectations(cctx, formatNumberExpectations(exps))
+			}
+		}
+		if tg.reason == ctxRetryReasonDocP0 {
+			if canon := translationqa.ProperNounCanonicalsFor(tg.text); len(canon) > 0 {
+				cctx = WithSegmentTermExpectations(cctx, formatTermExpectations(canon))
 			}
 		}
 		v, ok := e.translateSegmentWithContext(cctx, tg.text, lc, buildSegmentContext(texts, idx[tg.text], header))
@@ -973,7 +1034,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			observability.Info(ctx, "文件翻译：救援段复核模型无可用产出", "lang", lc,
 				"src", tg.text, "reason", tg.reason, "mark", ctxRetryMarker)
 			// ★ 2026-12-04 B：真拨了但没拿到可用产物 ⇒ 记一次（成功传空串）。
-			e.rescueMark(ctx, lc, tg.text, "ctx_retry_empty")
+			mark(ctx, lc, tg.text, "ctx_retry_empty")
 			continue
 		}
 		if reject := e.fileTranslationRejectReason(ctx, tg.text, v, lc); reject != "" {
@@ -982,7 +1043,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			//   采纳行为一字不改：仍按原判据丢弃、调用方按原文回落+点名（客户可见面不变）。
 			observability.Info(ctx, "文件翻译：救援段译文被判据丢弃", "lang", lc,
 				"src", tg.text, "out", v, "reject", reject, "reason", tg.reason, "mark", ctxRetryMarker)
-			e.rescueMark(ctx, lc, tg.text, reject)
+			mark(ctx, lc, tg.text, reject)
 			continue
 		}
 		if tg.old != "" {
@@ -990,13 +1051,13 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			if v == tg.old || ctxRetryProblem(lc, tg.text, v) != "" {
 				// ★ 2026-12-04 B：这一枪花了钱但没换来更好的译文，同样记一次
 				//   （否则"反复重译同一段、每次都不采纳"可以在账本外无限循环）。
-				e.rescueMark(ctx, lc, tg.text, "ctx_retry_not_improved")
+				mark(ctx, lc, tg.text, "ctx_retry_not_improved")
 				continue
 			}
 		}
 		out[tg.text] = v
 		// ★ 2026-12-04 B：救回也算一次真实调用（只记账、不记失败行）。
-		e.rescueMark(ctx, lc, tg.text, "")
+		mark(ctx, lc, tg.text, "")
 	}
 	return out
 }

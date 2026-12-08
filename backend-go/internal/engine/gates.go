@@ -522,6 +522,9 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						seen[t.text] = true
 						cand, ok := cands[t.text]
 						if !ok || cand == "" || cand == t.old {
+							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
+								"line", docGateLineOf(orderedSrc, t.text), "checks", t.p0IDs,
+								"decision", docGateCandidateDecision(true, nil), "mark", ctxRetryMarker)
 							continue
 						}
 						if !docGateHasSource(orderedSrc, t.text) {
@@ -536,7 +539,10 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 								trial[j] = cand
 							}
 						}
-						if docGateLineP0Count(orderedSrc, trial, lc, t.text) > 0 {
+						if p0 := docGateLineP0IDs(orderedSrc, trial, lc, t.text); len(p0) > 0 {
+							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
+								"line", docGateLineOf(orderedSrc, t.text), "checks", p0,
+								"decision", docGateCandidateDecision(false, p0), "mark", ctxRetryMarker)
 							continue // 仍被判死 ⇒ 丢弃候选（绝不写 m）
 						}
 						for j := range orderedSrc {
@@ -548,6 +554,9 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						if rescue.commit != nil {
 							rescue.commit(ctx, lc, t.text, cand) // TM/模型命中/救回账本仍在 file.go
 						}
+						observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
+							"line", docGateLineOf(orderedSrc, t.text), "checks", t.p0IDs,
+							"decision", docGateCandidateDecision(false, nil), "mark", ctxRetryMarker)
 						docGateTouched = true
 						adopted++
 					}
@@ -745,6 +754,7 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 		text  string
 		old   string
 		allow bool
+		ids   map[string]bool
 	}
 	byLine := map[int]*row{}
 	for _, h := range r.Hits {
@@ -772,9 +782,10 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 		}
 		rr, ok := byLine[line]
 		if !ok {
-			rr = &row{text: orderedSrc[line-1], old: old, allow: true}
+			rr = &row{text: orderedSrc[line-1], old: old, allow: true, ids: map[string]bool{}}
 			byLine[line] = rr
 		}
+		rr.ids[h.ID] = true
 		if h.ID == "FID-01" || h.ID == "SRC-02a" {
 			rr.allow = false // 数字类一票否决降级
 		}
@@ -790,20 +801,27 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 	out := make([]ctxRetryTarget, 0, len(lines))
 	for _, ln := range lines {
 		rr := byLine[ln]
+		ids := make([]string, 0, len(rr.ids))
+		for id := range rr.ids {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
 		out = append(out, ctxRetryTarget{
 			text:          rr.text,
 			old:           rr.old,
 			reason:        ctxRetryReasonDocP0,
 			allowFallback: rr.allow,
+			docGate:       true,
+			p0IDs:         ids,
 		})
 	}
 	return out
 }
 
-// docGateLineP0Count 数「这一行还剩几条 P0」——② 采纳判据的薄包装。
-// 判据唯一实现是 translationqa.LineHits（内部 ack 其余行再走同一条 RunDocumentAck），
-// 不许在这里另写行级判据。
-func docGateLineP0Count(orderedSrc, orderedTr []string, lc, src string) int {
+// docGateLineP0IDs 返回「这一行还剩哪些 P0」——② 采纳判据的唯一实现。
+// 判据唯一实现是 translationqa.LineHits，不许在这里另写行级判据；返回 ID 排序去重，
+// 供候选决策日志与 docGateLineP0Count 共用一把尺。
+func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string) []string {
 	line := 0
 	for i, s := range orderedSrc {
 		if s == src {
@@ -812,16 +830,47 @@ func docGateLineP0Count(orderedSrc, orderedTr []string, lc, src string) int {
 		}
 	}
 	if line == 0 {
-		return 0
+		return nil
 	}
-	n := 0
+	seen := map[string]bool{}
 	for _, h := range translationqa.LineHits(
 		strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, line) {
 		if h.Severity == "P0" {
-			n++
+			seen[h.ID] = true
 		}
 	}
-	return n
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// docGateLineP0Count 数「这一行还剩几条 P0」——薄委托 docGateLineP0IDs。
+func docGateLineP0Count(orderedSrc, orderedTr []string, lc, src string) int {
+	return len(docGateLineP0IDs(orderedSrc, orderedTr, lc, src))
+}
+
+// docGateLineOf 源段在文档里的首个物理行号（同源文重复取首个，与判据同源）。
+func docGateLineOf(orderedSrc []string, src string) int {
+	for i, s := range orderedSrc {
+		if s == src {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// docGateCandidateDecision 一次定点重译候选的三态归因（只供日志，不参与采纳）。
+func docGateCandidateDecision(unchanged bool, stillP0 []string) string {
+	if unchanged {
+		return "unchanged"
+	}
+	if len(stillP0) > 0 {
+		return "still_p0:" + strings.Join(stillP0, ",")
+	}
+	return "adopted"
 }
 
 // docGateHasSource 源段是否还在 orderedSrc 里（m 增删后采纳/兜底都要再确认一次，避免悬空写）。

@@ -117,6 +117,12 @@ run "12-07:审计判据单尺" ./internal/translationqa/ -run 'TestNumberPairUsa
 # ★ 2026-12-07 追加：复核批并发化 + 预算按待产出字符分档（工单 138 的复核腿吃掉 83 分钟）。
 run "12-07:复核批并发与分档" ./internal/engine/ -run 'TestReviewBatchConcurrencyClamp|TestReviewBatchRunsChunksInParallel|TestReviewBudgetCeilingTiersByChars|TestReviewBatchStaggerKnob|TestReviewDialRetriesOnceOnRateLimit'
 
+# ★ 2026-12-08：一次报全/定点重译/回退行 ack（工单 138→142 批）
+run "12-08:文档门禁报全与ack" ./internal/engine/ ./internal/translationqa/ -run 'TestDocGateAllBlocks|TestApplySegmentGatesRescue|TestDocGateRescueTargets|TestDocGateRescueRounds|TestDocGateC3RollbackAck|TestRunDocumentAck'
+# ★ 2026-12-08b：混合 P0 救援通用解法（独立账本 + 数值/专名提示词组合）
+run "12-08b:DocP0独立救援账本" ./internal/engine/ -run 'TestDocGateRescueUsesOwnLedger|TestDocGateRescueBudgetBounded|TestDocGateRescueCallCapGlobal|TestDocGateCallCapSkipsInstant|TestDocGateRescueBudgetKillSwitch|TestDocGateRescueBudgetClamp|TestDocGateMixedP0NeverFallsBack|TestNumericP0StillVetoesFallback|TestDocGateSegmentLogUsesOwnDenominator'
+run "12-08b:DocP0数值专名提示" ./internal/engine/ ./internal/translationqa/ -run 'TestDocGateRescueNumberHintsInjected|TestDocGateRescueTermHintsInjected|TestDocGateRescueMixedP0HintHasBoth|TestDocGateNonNumericHintUnchanged|TestFeedbackAndContextPromptSitesCarryTermNote|TestDocGateCandidateDecisionNamesReason|TestProperNounCanonicalsForSingleSource|TestProperNounCanonicalsForCoversAllTableEntries|TestNumberEquivalenceHintsForUsesSingleTable'
+
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后
 #   必须同时保证 65–120 מיליון / 300 מיליון+ 这类真量级错仍判红（反向对照在自锁里）。
