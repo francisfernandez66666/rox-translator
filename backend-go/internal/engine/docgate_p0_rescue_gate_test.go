@@ -360,3 +360,44 @@ func TestDocGateC3RollbackAckHonorsSwitch(t *testing.T) {
 		t.Fatalf("DOC_GATE_ACK=0 必须回到旧行为：回退行仍被同一道门禁判死")
 	}
 }
+
+// TestDocGateRescueTargetsUsesRealGateIDs 跨包接线锁：候选集里的 ID 字面量必须真的能命中
+// translationqa 产出的报告。若哪天 gate.go 改了断言编号而这里没跟，本用例会先红，
+// 而不是让「定点重译」在生产上静默变成一条永不触发的死腿。
+func TestDocGateRescueTargetsUsesRealGateIDs(t *testing.T) {
+	src := []string{
+		"甲乙丙丁戊己庚辛壬癸", // FID-02（纯中文残留）
+		"费用1000元",    // FID-01（数字缺失；srcLen<8 ⇒ 不触发 FID-03）
+		"阿联酋市场分析报告",  // FID-05（专名未按对照表）
+		"这是普通测试内容样例", // SRC-02a（译文多出 999）
+	}
+	tr := []string{
+		"甲乙丙丁戊己庚辛壬癸",    // 原文照抄 ⇒ FID-02
+		"עלות",          // 丢了 1000 ⇒ FID-01
+		"דוח ניתוח שוק", // 不含「阿联酋」的任何对照译法 ⇒ FID-05
+		"זה 999 תוכן",   // 源文没有 999 ⇒ SRC-02a
+	}
+	rep := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(tr, "\n"), "he")
+	got := docGateRescueTargets(rep, src, tr, nil)
+	byText := map[string]ctxRetryTarget{}
+	for _, tg := range got {
+		byText[tg.text] = tg
+	}
+	for _, want := range []struct {
+		text  string
+		allow bool
+	}{
+		{src[0], true},  // FID-02 可兜底
+		{src[1], false}, // FID-01 只重译
+		{src[2], true},  // FID-05 可兜底
+		{src[3], false}, // SRC-02a 只重译
+	} {
+		tg, ok := byText[want.text]
+		if !ok {
+			t.Fatalf("真实门禁报告里的这一行没进候选（ID 字面量漂了？）：%q；报告=%+v", want.text, rep.Hits)
+		}
+		if tg.allowFallback != want.allow {
+			t.Fatalf("行 %q 的 allowFallback 应为 %v，实得 %v", want.text, want.allow, tg.allowFallback)
+		}
+	}
+}
