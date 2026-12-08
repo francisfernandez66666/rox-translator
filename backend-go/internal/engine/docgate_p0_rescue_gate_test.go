@@ -338,3 +338,25 @@ func TestSegmentHintNoteDocGateTier(t *testing.T) {
 		t.Fatalf("未知档必须仍回空串")
 	}
 }
+
+// TestDocGateC3RollbackAckHonorsSwitch DOC_GATE_ACK 同时管 C3 回退行的 ack（③ 的唯一回滚出口）：
+// 开着 ⇒ 回退行不再被 FID-02 判死；关掉 ⇒ 回到旧的「回退后仍被自己判死」。
+func TestDocGateC3RollbackAckHonorsSwitch(t *testing.T) {
+	// 标记分散在行中（①在前缀、②在句中）⇒ repairEnumerationLines 判 unfixable，按原文回退。
+	const src = "① 需求管理 ② 线索分派"
+	const tr = "Requirements and clues"
+
+	ws, fb := docRescueRun(t, src, tr, nil)
+	if block := docGateBlockMessage(ws); block != "" {
+		t.Fatalf("ACK 开着时 C3 回退行必须被 ack（不该再被 FID-02 判死），实得 %q", block)
+	}
+	if fb == nil || fb.Counts["he"] != 1 {
+		t.Fatalf("C3 回退仍要计入 fallback 账本，实得 %+v", fb)
+	}
+
+	t.Setenv("DOC_GATE_ACK", "0")
+	ws2, _ := docRescueRun(t, src, tr, nil)
+	if docGateBlockMessage(ws2) == "" {
+		t.Fatalf("DOC_GATE_ACK=0 必须回到旧行为：回退行仍被同一道门禁判死")
+	}
+}

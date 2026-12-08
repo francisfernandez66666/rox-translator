@@ -443,7 +443,10 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			}
 			// ★ 2026-12-08 ③：ack 键是 orderedSrc 的 1 基下标；C3 回退行与 ② 兜底行都要写进来，
 			//   否则「已按原文保留」的行会被同一道门禁用 FID-02/03 再判一次（自伤）。
+			//   ackOn=false（DOC_GATE_ACK=0）⇒ ack 恒空、兜底腿不执行 ⇒ C3 回到旧的「回退后仍被自己判死」，
+			//   这是这一档唯一的回滚出口（② 的三轮重译仍可单独用 DOC_GATE_RESCUE 关）。
 			ack := map[int]bool{}
+			ackOn := docGateAckEnabled()
 			docReport := translationqa.RunDocument(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc)
 			// docGateTouched 记录本轮真的发生过修复/回退（供 DOC_GATE_BLOCK 应急档判"该不该补阻断"）。
 			docGateTouched := false
@@ -476,7 +479,9 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					m[orderedSrc[i]] = orderedSrc[i]
 					// ★ 2026-12-08 ③：同批写 ack——回退行是「按原文保留」的决定，
 					//   不该被同一道门禁再判一次 FID-02/03（C3 自伤的原形态）。
-					ack[i+1] = true
+					if ackOn {
+						ack[i+1] = true
+					}
 					if fallback != nil {
 						fallback.Counts[lc]++
 						fallback.Segments[lc] = append(fallback.Segments[lc], orderedSrc[i])
@@ -559,7 +564,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			// ★ 2026-12-08 ② 兜底：轮次用尽仍是 P0 且 allowFallback 的行按原文保留 + ack + 点名。
 			//   与总闸同生共死（nil hooks / 开关关 ⇒ 不兜底），且必须 DOC_GATE_ACK 开着——
 			//   否则会出现「标记了未译出却还是被拒」的半态（回到"修不了就阻断"）。
-			if rescueOn && docGateAckEnabled() {
+			if rescueOn && ackOn {
 				for _, t := range docGateRescueTargets(docReport, orderedSrc, orderedTr, ack) {
 					if !t.allowFallback {
 						continue
