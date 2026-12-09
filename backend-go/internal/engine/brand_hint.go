@@ -9,6 +9,9 @@ package engine
 
 import "os"
 
+// brandHintLogMark 是品牌硬要求注入日志的固定标记，生产按它抓读数。
+const brandHintLogMark = "brand_hint"
+
 // brandHintsEnabled 返回本单是否注入品牌硬要求；DOC_BRAND_HINT=0 时整批新增腿关闭。
 // 只关新增的提示词注入，不改门禁判据、品牌 map 合并与 TM 写回判据（各有自己的开关）。
 func brandHintsEnabled() bool {

@@ -1343,7 +1343,14 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	brandPolicy := translationqa.ResolveBrands(e.tenantBrandEntries(ctx, texts))
 	ctx = translationqa.WithBrandPolicy(ctx, brandPolicy)
 	if brandHintsEnabled() {
-		ctx = translationqa.WithBrandPromptConstraint(ctx, strings.Join(texts, "\n"), brandPolicy)
+		full := strings.Join(texts, "\n")
+		ctx = translationqa.WithBrandPromptConstraint(ctx, full, brandPolicy)
+		// 运行读数：证明首翻确实拿到了品牌硬要求，而不是「碰巧过了」。
+		// 名单与提示词共用 BrandVerbatimNames，禁止日志另算一份。
+		if names := translationqa.BrandVerbatimNames(full, brandPolicy); len(names) > 0 {
+			observability.Info(ctx, "文件翻译：品牌硬要求已注入",
+				"brands", strings.Join(names, ","), "langs", strings.Join(finalLangs, ","), "mark", brandHintLogMark)
+		}
 	}
 
 	// ★ 2026-10-28 P5：表头上下文（默认关）。**一次文件单只抽一次**，缓存到本函数局部变量，

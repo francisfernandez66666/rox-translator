@@ -243,10 +243,9 @@ func BrandPromptConstraintFromCtx(ctx context.Context) string {
 	return v
 }
 
-// BrandPromptConstraint 按源文实际命中拼出语言无关的品牌硬要求。
-// 只收 Verbatim 条目，按 Source 排序去重，最多 8 个；超出部分截断但不静默——
-// 截断只影响提示词强度，TERM-03 判据仍对全表生效。
-func BrandPromptConstraint(source string, p BrandPolicy) string {
+// BrandVerbatimNames 返回源段命中、需要原样保留的品牌名（去重排序，最多 8 个）。
+// 提示词与运行日志共用它，避免「提示词说注入了 A，日志却记着 B」的两把尺子。
+func BrandVerbatimNames(source string, p BrandPolicy) []string {
 	const maxItems = 8
 	seen := map[string]bool{}
 	names := make([]string, 0, maxItems)
@@ -259,6 +258,14 @@ func BrandPromptConstraint(source string, p BrandPolicy) string {
 			names = append(names, e.Source)
 		}
 	}
+	return names
+}
+
+// BrandPromptConstraint 按源文实际命中拼出语言无关的品牌硬要求。
+// 只收 Verbatim 条目，按 Source 排序去重，最多 8 个；超出部分截断但不静默——
+// 截断只影响提示词强度，TERM-03 判据仍对全表生效。
+func BrandPromptConstraint(source string, p BrandPolicy) string {
+	names := BrandVerbatimNames(source, p)
 	if len(names) == 0 {
 		return ""
 	}

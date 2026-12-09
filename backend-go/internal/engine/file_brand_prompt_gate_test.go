@@ -48,6 +48,15 @@ func TestBrandHintInjectedForAllLangs(t *testing.T) {
 	if got := translationqa.BrandPromptConstraint("今天天气不错", p); got != "" {
 		t.Errorf("无品牌命中应返回空串，实得 %q", got)
 	}
+	names := translationqa.BrandVerbatimNames(src, p)
+	if len(names) != 2 || names[0] != "Coze" || names[1] != "Dify" {
+		t.Errorf("日志名单应与提示词同源且有序，实得 %+v", names)
+	}
+	logSrc := brandGateReadSource(t, "file.go")
+	if !strings.Contains(logSrc, "文件翻译：品牌硬要求已注入") ||
+		!strings.Contains(logSrc, "translationqa.BrandVerbatimNames(full, brandPolicy)") {
+		t.Fatal("品牌注入运行日志未接线或名单与提示词不同源")
+	}
 }
 
 // TestHeOnlyConstraintBytesUnchanged 正向：he-only 源文异常约束仍在 dynNotes 原位。
