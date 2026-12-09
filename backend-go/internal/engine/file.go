@@ -2047,7 +2047,24 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		observability.Warn(ctx, "文件交付被文档级门禁阻断", "reason", block)
 		// ★ 2026-12-04 E1：`block` 自己已含「文档门禁阻断」这句，这里再加前缀会让
 		//   客户看到的拒绝串里出现两次同样的词（现网 rejection_reason 就是那个形态）。
-		return &FileTranslateResult{Skill: "translation", Error: block}
+		// ★ 2026-12-09：驳回单也必须留下「这一段最后译成了什么」——过去这里只带 Error，
+		//   工单层按 Error 早退，ticket_segments 一行不落，下次只能靠门禁诊断反推被丢弃的稿子。
+		//   Error 文案逐字不变；Data 只带真值字段（不序列化、不进 SSE/HTTP 响应）。
+		return &FileTranslateResult{
+			Skill: "translation",
+			Error: block,
+			Data: FileTranslateData{
+				TotalTexts:           len(texts),
+				TargetLangs:          finalLangs,
+				LangNames:            langNames,
+				TMHits:               int(tmHitsCounter.Load()),
+				Untranslated:         untranslated,
+				UntranslatedSegments: untranslatedSegments,
+				GateWarnings:         gateWarnings,
+				Translations:         langTranslations, // 每段最终译文（含救援采纳/按原文回退）
+				SourceSegments:       texts,            // 提取顺序，与 Translations 的键一一对应
+			},
+		}
 	}
 	gateWarnings = append(gateWarnings, leakWarnings...)
 	// ★ G4（2026-10-19 D5）：品牌名是不可译常量，工单/文件链此前没有挂件那道 guardReplyBrand。

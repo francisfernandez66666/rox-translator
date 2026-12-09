@@ -36,6 +36,19 @@ func TestProperNounCanonicalsForCoversAllTableEntries(t *testing.T) {
 	}
 }
 
+// TestProperNounCanonicalsRejectHistoricalBadWording 与历史 TM 对齐的方向是「老译文服从
+// 对照表」，不是把老译文写进对照表。现网演示库 id=481a055c… 那条 he 记忆把「欧美」
+// 写成 האירופאיים והאמריקאיים，FID-05 判 P0；若哪天有人为了让 TM 命中而把它加进
+// properNounOptions，这条会当场红（等效于放宽专名判据）。
+func TestProperNounCanonicalsRejectHistoricalBadWording(t *testing.T) {
+	const bad = "האירופאיים והאמריקאיים"
+	for _, v := range ProperNounCanonicalsFor("面向欧美单市场企业")["欧美"] {
+		if v == bad {
+			t.Fatalf("历史坏译法不得进入专名对照表：%q", bad)
+		}
+	}
+}
+
 // TestNumberEquivalenceHintsForUsesSingleTable 数字等价提示只许从判据表长出，不许另起清单。
 func TestNumberEquivalenceHintsForUsesSingleTable(t *testing.T) {
 	got := NumberEquivalenceHintsFor("成本约 1/2，周期 2h")

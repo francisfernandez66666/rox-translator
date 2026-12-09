@@ -16,14 +16,26 @@
 # 读现值再 +1，避免直接覆盖成 1。
 #
 # 用法：
-#   bash scripts/tm_purge.sh postgres 'postgres://user:pass@host/db?sslmode=disable' [tgt_lang|all]
-#   bash scripts/tm_purge.sh sqlite /path/to/langcross.db [tgt_lang|all]
+#   bash scripts/tm_purge.sh postgres 'postgres://user:pass@host/db?sslmode=disable' [tgt_lang|all] [row_id]
+#   bash scripts/tm_purge.sh sqlite /path/to/langcross.db [tgt_lang|all] [row_id]
+# 第四参 row_id（可选，32 位十六进制）＝**定点清一行**（如某条与 FID-05 对照表冲突的历史
+# 译文）。它和整语种清库走完全同一条路：先 UPSERT bump epoch，再 DELETE；裸 DELETE 仍只许
+# 出现在本脚本。先备份该行再执行——这里没有 undo。
 # 退出码：0 成功；2 参数/方言错；3 SQL 失败。
 set -uo pipefail
 
 DIALECT="${1:-}"
 DSN="${2:-}"
 LANG="${3:-all}"
+ROW_ID="${4:-}"
+if [ -n "$ROW_ID" ]; then
+  if [ "${#ROW_ID}" -ne 32 ]; then
+    echo "ABORT:row_id 必须是 32 位十六进制（实得 ${#ROW_ID} 位）" >&2; exit 2
+  fi
+  case "$ROW_ID" in
+    *[!0-9a-fA-F]*) echo "ABORT:row_id 含非十六进制字符" >&2; exit 2 ;;
+  esac
+fi
 
 case "$DIALECT" in
   postgres|pg) CLI="psql";;
@@ -49,7 +61,13 @@ bump_epoch() {
 }
 
 purge_rows() {
-  if [ "$LANG" = "all" ]; then
+  if [ -n "$ROW_ID" ]; then
+    # 定点清一行：id 是 hex 主键，已在上游做过 32 位 hex 校验，不接任何外部字符串。
+    WHERE=" WHERE id='$ROW_ID'"
+    if [ "$LANG" != "all" ]; then
+      WHERE="$WHERE AND tgt_lang='$LANG'"
+    fi
+  elif [ "$LANG" = "all" ]; then
     WHERE=""
   else
     WHERE=" WHERE tgt_lang='$LANG'"

@@ -878,6 +878,10 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 					// ★ #65：source_name 传 DB 里的原件展示名（tf.FileName），引擎据此取产物名——
 					//   落盘名 tf.FilePath 带内部纳秒前缀，只能当唯一性标识，绝不能进交付物文件名。
 					map[string]interface{}{"target_langs": langs, "mode": mode, "delivery": delivery, "source_name": tf.FileName}, progFn, nil)
+				// ★ 2026-12-09：逐段真值必须在 Error 早退**之前**落。文档门禁驳回时引擎仍带出
+				//   SourceSegments/Translations（Error 文案不变），这一段稿子是否会被丢弃不该由
+				//   「结果有没有 Error」决定；无真值的失败结果由 persistTicketSegments 自己早退。
+				s.persistTicketSegments(t, tf.FilePath, res)
 				mu.Lock()
 				defer mu.Unlock()
 				if res.Error != "" || len(res.Files) == 0 {
@@ -934,9 +938,7 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 				s.Store.SetTicketState(t.ID, "file_translate", "running",
 					fmt.Sprintf("progress=%d/%d", doneN, len(files)))
 				mu.Lock()
-				// ★ 逐段对照真值落库（2026-09-18）：按文件维度（ticket_segments 唯一键含 file_path），
-				//   多文件工单各文件的段不会互相覆盖。
-				s.persistTicketSegments(t, tf.FilePath, res)
+				// ★ 逐段对照真值已在 HandleFile 之后、Error 早退之前落（见上），此处不再重复写。
 				s.bumpTmHitsFromTranslations(t.TenantID, res.Data.Translations) // ★ 自闭环计数（不自动入库）
 				// ★ 漏翻可见性：聚合各文件未译出段数，收尾统一落轨迹+通知
 				unTotal += int64(untranslatedTotal(res.Data.Untranslated))
@@ -1002,6 +1004,9 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 	//   所以 file_id 记 0；与「单文件旧单 file_id=0」的列口径一致）。
 	fctx := llm.WithUsageStage(engine.WithArtifactSink(ctx, s.fileArtifactSink(ctx, t, nil, ownerUID)), llm.UsageStageFileInitial)
 	res := s.Engine.HandleFile(fctx, t.FilePath, map[string]interface{}{"target_langs": langs, "mode": mode, "delivery": delivery}, progFn, nil)
+	// ★ 2026-12-09：驳回单同样留逐段真值（引擎在文档门禁阻断时带出 Data，只是 Error 非空）。
+	//   放在 Error 早退之前，才能查到「被门禁打掉的那一稿最后是什么」，而不是只剩诊断串。
+	s.persistTicketSegments(t, t.FilePath, res)
 	if res.Error != "" {
 		return fmt.Errorf("%s", res.Error)
 	}
@@ -1052,10 +1057,7 @@ func (s *TicketService) runFileTicket(ctx context.Context, t *store.Ticket) erro
 				strings.Join(res.Data.DegradedLangs, "/")),
 			store.NotifyRefTicket, t.ID)
 	}
-	// ★ 逐段对照真值落库（2026-09-18，独立表 ticket_segments，前端无感知）：
-	//   必须在 HandleFile 之后、结果还在手上时落——SourceSegments/Translations 都是不序列化的
-	//   字段，落库晚了就拿不到「提取顺序 ↔ 译文」的精确配对（对照编辑器会退回按下标硬对齐）。
-	s.persistTicketSegments(t, t.FilePath, res)
+	// ★ 逐段对照真值已在 HandleFile 之后、Error 早退之前落（见上），此处不再重复写。
 	s.bumpTmHitsFromTranslations(t.TenantID, res.Data.Translations) // ★ 自闭环计数（不自动入库）
 	// ★ M2：单文件路径同样落工单级交付注记（降级语言 + 闸门告警），口径与多文件路径一致。
 	if err := s.Store.SetTicketDeliveryNotes(t.ID, res.Data.DegradedLangs, res.Data.GateWarnings); err != nil {

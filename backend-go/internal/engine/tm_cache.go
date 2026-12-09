@@ -40,6 +40,7 @@ import (
 
 	"translator/internal/observability"
 	"translator/internal/store"
+	"translator/internal/translationqa"
 )
 
 // tmPromptRev 译文记忆的提示词代次：**任何会改变批量腿最终译文的改动都必须抬这一格**，
@@ -125,6 +126,20 @@ func (c *tmLRU) Put(key, val string) {
 			delete(c.items, e.key)
 		}
 		c.ll.Remove(back)
+	}
+}
+
+// Del 主动失效一条（专名对照拒收的历史译文必须同时从 A 层摘掉，
+// 否则每一次读都会反复命中同一条坏记忆，且不会被 B 层的清洗脚本碰到）。
+func (c *tmLRU) Del(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		delete(c.items, key)
+		c.ll.Remove(el)
 	}
 }
 
@@ -289,12 +304,45 @@ func tmKey(sc tmScope, text string) string {
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
+// tmProperNounUsable 历史 TM 命中在**读口**服从文档门禁 FID-05 的同一张对照表：
+// 源段命中的专名，译文必须含该专名的一个允许写法，否则这条记忆不算命中、交回模型重译。
+//
+// 为什么放在读口而不是放宽门禁：老库里存在「欧美 → האירופאיים והאמריקאיים」这类
+// 语义不算错、但不在对照表里的历史译文；门禁会判 FID-05 P0，而 TM 命中又把它直出，
+// 于是同一个坏写法每单复现。判据只有一张表（translationqa.properNounOptions），
+// 这里只读不改；其他语言维持原样（文档门禁首批只覆盖 he，不能拿希伯来写法去杀英文）。
+func tmProperNounUsable(src, tgtLang, out string) bool {
+	if tgtLang != "he" || out == "" {
+		return true
+	}
+	for _, allowed := range translationqa.ProperNounCanonicalsFor(src) {
+		ok := false
+		for _, v := range allowed {
+			if strings.Contains(out, v) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // tmLookup 单条查询：先内存，后库表（库里命中的回填内存，热起来）。
 func (e *Engine) tmLookup(ctx context.Context, sc tmScope, text string) (string, tmHitLayer) {
 	if e == nil || text == "" || sc.tgtLang == "" {
 		return "", tmMiss
 	}
-	if v, ok := e.tmGetCache().Get(tmKey(sc, text)); ok {
+	key := tmKey(sc, text)
+	cache := e.tmGetCache()
+	if v, ok := cache.Get(key); ok {
+		if !tmProperNounUsable(text, sc.tgtLang, v) {
+			cache.Del(key)
+			observability.Warn(ctx, "译文记忆命中被专名对照拒绝", "lang", sc.tgtLang, "layer", "A")
+			return "", tmMiss
+		}
 		tmHitsA.Add(1)
 		tmCountHit(ctx, 1)
 		return v, tmHitA
@@ -308,7 +356,11 @@ func (e *Engine) tmLookup(ctx context.Context, sc tmScope, text string) (string,
 	if !ok || v == "" {
 		return "", tmMiss
 	}
-	e.tmGetCache().Put(tmKey(sc, text), v)
+	if !tmProperNounUsable(text, sc.tgtLang, v) {
+		observability.Warn(ctx, "译文记忆命中被专名对照拒绝", "lang", sc.tgtLang, "layer", "B")
+		return "", tmMiss
+	}
+	cache.Put(key, v)
 	tmHitsB.Add(1)
 	tmCountHit(ctx, 1)
 	return v, tmHitB
@@ -333,7 +385,15 @@ func (e *Engine) tmLookupBatch(ctx context.Context, sc tmScope, texts []string) 
 		if t == "" {
 			continue
 		}
-		if v, ok := cache.Get(tmKey(sc, t)); ok {
+		key := tmKey(sc, t)
+		if v, ok := cache.Get(key); ok {
+			if !tmProperNounUsable(t, sc.tgtLang, v) {
+				cache.Del(key) // 坏记忆留在 A 层会每单复现，必须当场摘掉
+				observability.Warn(ctx, "译文记忆命中被专名对照拒绝", "lang", sc.tgtLang, "layer", "A")
+				missSrc = append(missSrc, t)
+				missIdx = append(missIdx, i)
+				continue
+			}
 			hits[i] = v
 			hitsA++
 			continue
@@ -355,6 +415,10 @@ func (e *Engine) tmLookupBatch(ctx context.Context, sc tmScope, texts []string) 
 		v, ok := got[src]
 		if !ok || v == "" {
 			continue
+		}
+		if !tmProperNounUsable(src, sc.tgtLang, v) {
+			observability.Warn(ctx, "译文记忆命中被专名对照拒绝", "lang", sc.tgtLang, "layer", "B")
+			continue // 不回填 A 层：老译文不合规就是不可用，缓存它等于把坏写法焊死
 		}
 		hits[missIdx[j]] = v
 		cache.Put(tmKey(sc, src), v)

@@ -122,6 +122,8 @@ run "12-08:文档门禁报全与ack" ./internal/engine/ ./internal/translationqa
 # ★ 2026-12-08b：混合 P0 救援通用解法（独立账本 + 数值/专名提示词组合）
 run "12-08b:DocP0独立救援账本" ./internal/engine/ -run 'TestDocGateRescueUsesOwnLedger|TestDocGateRescueBudgetBounded|TestDocGateRescueCallCapGlobal|TestDocGateCallCapSkipsInstant|TestDocGateRescueBudgetKillSwitch|TestDocGateRescueBudgetClamp|TestDocGateMixedP0NeverFallsBack|TestNumericP0StillVetoesFallback|TestDocGateSegmentLogUsesOwnDenominator'
 run "12-08b:DocP0数值专名提示" ./internal/engine/ ./internal/translationqa/ -run 'TestDocGateRescueNumberHintsInjected|TestDocGateRescueTermHintsInjected|TestDocGateRescueMixedP0HintHasBoth|TestDocGateNonNumericHintUnchanged|TestFeedbackAndContextPromptSitesCarryTermNote|TestDocGateCandidateDecisionNamesReason|TestProperNounCanonicalsForSingleSource|TestProperNounCanonicalsForCoversAllTableEntries|TestNumberEquivalenceHintsForUsesSingleTable'
+# ★ 2026-12-09：驳回单逐段真值 + 历史 TM 服从 FID-05 对照表 + 定点清库入口
+run "12-09:驳回真值与TM专名对齐" ./internal/engine/ ./internal/service/ ./internal/translationqa/ -run 'TestDocGateBlockResultKeepsFinalSegments|TestTicketSegmentsPersistBeforeErrorEarlyReturn|TestTMProperNounGuardUsesSingleCanonicalTable|TestTMReadGuardDropsBadHitFromBothLayers|TestProperNounCanonicalsRejectHistoricalBadWording|TestTMPurgeScriptBumpsEpoch'
 
 # ★ 2026-11-22 tv13：判读脚本「区间共享量级词」假红锁。
 #   v1 把正确译文 `1.5–2.5 מיליון` 读成 [1.5, 2.5e6] ⇒ L160 假红；v3 修后

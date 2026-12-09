@@ -392,8 +392,8 @@ func TestTMHitsFlowIntoPayload(t *testing.T) {
 
 // ============ L10：接线锁（计数器必须进两份 Data 字面量） ============
 
-// TestTMHitsWiredIntoHandleFile `HandleFile` 必须**建**计数器并把读数写进两份 Data
-// （成功路径 + 「零交付失败」路径）。
+// TestTMHitsWiredIntoHandleFile `HandleFile` 必须**建**计数器并把读数写进三份 Data
+// （成功路径 + 「零交付失败」路径 + 2026-12-09 文档门禁阻断路径）。
 //
 // 为什么是源码锁而不是行为锁：失败路径要在真跑一整条文件链（提取→翻→写回全失败）后才走到，
 // 行为夹具成本高且不稳；而这条锁问的是**接线形态**——少接一处，那一档载荷就永远没有命中数，
@@ -403,8 +403,8 @@ func TestTMHitsWiredIntoHandleFile(t *testing.T) {
 	if !strings.Contains(src, "withTMHitCounter(ctx)") {
 		t.Fatal("HandleFile 没建每单命中计数器（withTMHitCounter）⇒ tm_hits 恒为 0")
 	}
-	if n := strings.Count(src, "TMHits:"); n != 2 {
-		t.Fatalf("Data 字面量里 TMHits 应为 2 处（成功路径 + 零交付失败路径），实际 %d 处 ⇒ 有一档载荷永远没有命中数", n)
+	if n := strings.Count(src, "TMHits:"); n != 3 {
+		t.Fatalf("Data 字面量里 TMHits 应为 3 处（成功 + 零交付失败 + 文档门禁阻断），实际 %d 处 ⇒ 有一档载荷永远没有命中数", n)
 	}
 }
 
@@ -440,5 +440,65 @@ func TestTMKeySeparatesGlossary(t *testing.T) {
 	run(BatchOptions{Glossary: gl, GlossaryLabel: "问候"})
 	if u.calls.Load() != 2 {
 		t.Fatalf("同一词表第二次应再次命中记忆，实读 calls=%d", u.calls.Load())
+	}
+}
+
+// ============ L11：历史 TM 命中必须服从 FID-05 对照表（2026-12-09） ============
+
+// TestTMProperNounGuardUsesSingleCanonicalTable 拒收的只是「命中了专名却没有一个合法写法」
+// 的形态；非 he 语种与无专名段一律原样放行（文档门禁首批只覆盖 he）。
+func TestTMProperNounGuardUsesSingleCanonicalTable(t *testing.T) {
+	const src = "面向欧美单市场企业"
+	const bad = "חברות במזרח התיכון"
+	const good = "חברות באירופה וארה״ב"
+	if tmProperNounUsable(src, "he", bad) {
+		t.Fatal("欧美写成中东的历史译文必须被读口拒收")
+	}
+	if !tmProperNounUsable(src, "he", good) {
+		t.Fatal("对照表里的合法写法必须放行")
+	}
+	if !tmProperNounUsable(src, "en", "companies in Europe and America") {
+		t.Fatal("非 he 语种不该被希伯来对照表误杀")
+	}
+	if !tmProperNounUsable("没有专名的普通段落", "he", bad) {
+		t.Fatal("源段没有专名时不应触发该闸")
+	}
+}
+
+// TestTMReadGuardDropsBadHitFromBothLayers B 层脏行不算命中；A 层被污染的那一条
+// 必须当场摘掉，否则每次读都复现同一个坏写法，而库里根本查不到它。
+func TestTMReadGuardDropsBadHitFromBothLayers(t *testing.T) {
+	u := &tmStubUpstream{good: "x"}
+	e := tmTestEngine(t, u)
+	ctx := context.Background()
+	sc := tmScope{tid: 1, srcLang: "zh", tgtLang: "he", mode: "m", modelFP: "p|m", ctxHash: ""}
+	const src = "面向欧美单市场企业"
+	const bad = "חברות במזרח התיכון"
+	const good = "חברות באירופה וארה״ב"
+	e.St.TranslationMemoryPut(store.TranslationMemoryRecord{
+		TenantID: 1, SrcLang: sc.srcLang, TgtLang: sc.tgtLang, Mode: sc.mode,
+		ModelFP: sc.modelFP, ContextHash: sc.ctxHash, Src: src, Out: bad, Source: store.TMSourceModel,
+	})
+	if v, layer := e.tmLookup(ctx, sc, src); v != "" || layer != tmMiss {
+		t.Fatalf("B 层坏记忆不该算命中：v=%q layer=%d", v, layer)
+	}
+	key := tmKey(sc, src)
+	e.tmGetCache().Put(key, bad)
+	if v, layer := e.tmLookup(ctx, sc, src); v != "" || layer != tmMiss {
+		t.Fatalf("A 层坏记忆不该算命中：v=%q layer=%d", v, layer)
+	}
+	if _, ok := e.tmGetCache().Get(key); ok {
+		t.Fatal("拒收后 A 层仍留着这条坏记忆 ⇒ 下一单继续复现")
+	}
+
+	// 批量腿同样要拒坏放行好：同段合法写法仍可命中，不能把整个 TM 关掉。
+	goodSrc := "面向欧美单市场企业，年费 300 万"
+	e.St.TranslationMemoryPut(store.TranslationMemoryRecord{
+		TenantID: 1, SrcLang: sc.srcLang, TgtLang: sc.tgtLang, Mode: sc.mode,
+		ModelFP: sc.modelFP, ContextHash: sc.ctxHash, Src: goodSrc, Out: good, Source: store.TMSourceModel,
+	})
+	got, hitsA, hitsB := e.tmLookupBatch(ctx, sc, []string{src, goodSrc})
+	if len(got) != 1 || got[1] != good || hitsA != 0 || hitsB != 1 {
+		t.Fatalf("批量腿读口口径不对：got=%v hitsA=%d hitsB=%d", got, hitsA, hitsB)
 	}
 }
