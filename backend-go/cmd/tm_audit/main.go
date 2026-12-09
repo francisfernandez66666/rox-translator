@@ -7,8 +7,10 @@
 // 逐行判源译数字是否等价，输出 BAD 行；BAD>0 时 exit 1。
 //
 // 用法：
-//   go run ./cmd/tm_audit /path/to/tm_dump.csv
-//   （CSV 由 scripts/tm_audit.sh 从库导出后传入）
+//
+//	go run ./cmd/tm_audit /path/to/tm_dump.csv
+//	（CSV 由 scripts/tm_audit.sh 从库导出后传入）
+//
 // ============================================
 package main
 
@@ -41,13 +43,17 @@ func main() {
 	}
 	bad := 0
 	total := 0
+	brandGuard := os.Getenv("TM_BRAND_GUARD") != "0"
 	for i, rec := range recs {
 		if i == 0 || len(rec) < 4 {
 			continue
 		}
 		total++
 		id, lang, src, out := rec[0], rec[1], rec[2], rec[3]
-		if !translationqa.NumberPairUsable(src, out) {
+		// 数字与品牌两条写库判据都收在这里，与 tmWriteUsable 同源；
+		// 记忆跨租户复用，审计统一用 baseline policy。
+		if !translationqa.NumberPairUsable(src, out) ||
+			(brandGuard && !translationqa.BrandVerbatimUsable(src, out, lang, translationqa.BaselinePolicy())) {
 			bad++
 			fmt.Printf("BAD\t%s\t%s\tSRC=%s\tOUT=%s\n", id, lang,
 				strings.ReplaceAll(src, "\n", "\\n"), strings.ReplaceAll(out, "\n", "\\n"))

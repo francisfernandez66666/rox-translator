@@ -175,7 +175,7 @@ func TestDocGateMixedP0NeverFallsBack(t *testing.T) {
 	src := []string{"面向欧美单市场企业，年费 300 万+，成本约 1/2。"}
 	tr := []string{"年费 400000，成本约 1/2。"}
 	rep := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(tr, "\n"), "he")
-	targets := docGateRescueTargets(rep, src, tr, nil)
+	targets := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy())
 	if len(targets) != 1 {
 		t.Fatalf("混合 P0 行应进候选，实得 %d 条", len(targets))
 	}
@@ -192,7 +192,7 @@ func TestNumericP0StillVetoesFallback(t *testing.T) {
 	src := []string{"年费 300 万+"}
 	tr := []string{"年费 300"}
 	rep := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(tr, "\n"), "he")
-	targets := docGateRescueTargets(rep, src, tr, nil)
+	targets := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy())
 	if len(targets) != 1 || targets[0].allowFallback {
 		t.Fatalf("数值类 P0 必须只重译不兜底，实得 %+v", targets)
 	}

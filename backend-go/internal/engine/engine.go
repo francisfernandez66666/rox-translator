@@ -2392,6 +2392,10 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 	// ★ 2026-11-30：本单“只做通顺/格式补全、不猜意图补内容”的约束进 user 尾，
 	// 与领域词表同位置，不打碎稳定 system 前缀；没有命中源文异常时逐字不加。
 	dynNotes.WriteString(translationqa.PromptConstraintsFromCtx(ctx))
+	// ★ 2026-12-09：逐段兜底腿同样要拿到品牌硬要求；批量首翻走 BatchOptions.BrandConstraint。
+	if brandHintsEnabled() {
+		dynNotes.WriteString(translationqa.BrandPromptConstraintFromCtx(ctx))
+	}
 	ref := buildExamplesPrompt(zhText, targetLang, examples)
 
 	// ★ H2 双轨约束解码：供应商声明支持时，把 KB 命中术语随请求以扩展字段注入
@@ -3082,6 +3086,8 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 		// ★ 2026-12-02：源文异常保真约束必须进批量首翻（此前只在逐段腿 dynNotes），
 		// 否则首翻模型从未被教过「标题 0901 副本怎么译」，下游却按 P0 判死。
 		opts.PromptConstraint +
+		// ★ 2026-12-09：品牌专名硬要求必须进批量首翻，否则门禁判 P0 的模型从未被教过。
+		opts.BrandConstraint +
 		"\n请按编号逐条翻译用户消息中的条目，用 <sN>...</sN> 包裹每条翻译结果："
 
 	// ★ 2026-10-28 计价与成本批：先查译文记忆（A 进程内 + B 跨单库表），只把**未命中**的段送模型。

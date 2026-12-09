@@ -299,7 +299,16 @@ func (e *Engine) tmWriteUsable(ctx context.Context, src, out, targetLang string)
 	if !e.fileTranslationUsable(ctx, src, out, targetLang) {
 		return false
 	}
-	return translationqa.NumberPairUsable(src, out)
+	// 品牌专名写回判据与 TERM-03 同源；记忆跨租户复用，只认随代码发布的 baseline，
+	// 不把某租户的覆盖译法写进公共记忆再命中别的租户。
+	if !translationqa.NumberPairUsable(src, out) {
+		return false
+	}
+	if tmBrandGuardEnabled() &&
+		!translationqa.BrandVerbatimUsable(src, out, targetLang, translationqa.BaselinePolicy()) {
+		return false
+	}
+	return true
 }
 
 // TextTranslationUsable 文本链路（逐行翻译/重发）可用的导出判据：

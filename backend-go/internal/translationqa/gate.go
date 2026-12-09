@@ -208,7 +208,14 @@ func EnumerationBlocked(r *Report) bool {
 // normalizeNumberPair + gate.NumberAudit 同一把尺子；写库前自锁与全库审计都走那条薄委托，
 // 不许在别处另写数字归一/换算（否则"写库放行、交付驳回"的裂口会重新长出来）。
 func RunDocument(source, translation, lang string) *Report {
-	return RunDocumentAck(source, translation, lang, nil)
+	return RunDocumentAckWithPolicy(source, translation, lang, nil, BaselinePolicy())
+}
+
+// RunDocumentWithPolicy 同 RunDocument，但使用调用方传入的品牌 policy。
+// 引擎侧一律走它，保证「提示词看到的品牌」与「门禁判的品牌」同源；
+// 离线 CLI 仍走 RunDocument 的 baseline 包装，行为逐字节不变。
+func RunDocumentWithPolicy(source, translation, lang string, p BrandPolicy) *Report {
+	return RunDocumentAckWithPolicy(source, translation, lang, nil, p)
 }
 
 // RunDocumentAck 同 RunDocument，但允许调用方声明「这些行已经按原文保留、不必再判行级项」。
@@ -227,7 +234,16 @@ func RunDocument(source, translation, lang string) *Report {
 //
 // ack 的键是**源文行号（1 基）**，与 orderedSrc 的 1 基下标同源。
 func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report {
+	return RunDocumentAckWithPolicy(source, translation, lang, ack, BaselinePolicy())
+}
+
+// RunDocumentAckWithPolicy 是文档门禁唯一的判据体。
+// policy 决定品牌条目；其余 22 条断言与 ack 语义与旧函数逐字相同。
+func RunDocumentAckWithPolicy(source, translation, lang string, ack map[int]bool, p BrandPolicy) *Report {
 	_ = loadAll()
+	if p.entries == nil {
+		p = BaselinePolicy() // 零值等价于基线，防止夹具漏传 policy 时静默丢判据
+	}
 	r := &Report{
 		State:          "PASS",
 		Baseline:       configData.Baseline,
@@ -360,7 +376,7 @@ func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report 
 
 		// FID-02：中文残留；知识库登记的中文专名按例外放行。
 		for _, run := range reCJKRun.FindAllString(tr, -1) {
-			if isKnowledgeBaseCJK(run) {
+			if isPolicyCJK(p, run) {
 				continue
 			}
 			r.Hits = append(r.Hits, Hit{ID: idFID02, Class: "TRANS", Line: line, Severity: "P0",
@@ -427,11 +443,13 @@ func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report 
 
 	// TERM-03：品牌专名走知识库核对，不设静态白名单。
 	// 源文里 `ROX  LEAD-AI` 这类多空格写法按空白折叠后匹配，避免误判“源文没有、译文有”。
-	for _, b := range brandData.Entries {
-		if containsLoose(source, b.Name) && !containsLoose(translation, b.Canonical) {
-			r.Hits = append(r.Hits, Hit{ID: idTERM03, Class: "TRANS", Line: 0, Severity: "P0",
-				Detail: fmt.Sprintf("知识库专名「%s」应原样出现", b.Canonical), Action: "按知识库回填原样写法"})
+	for _, b := range p.For(source, lang) {
+		if b.Canonical == "" || containsLoose(translation, b.Canonical) {
+			continue
 		}
+		r.Hits = append(r.Hits, Hit{ID: idTERM03, Class: "TRANS", Line: 0, Severity: "P0",
+			Detail: fmt.Sprintf("知识库专名「%s」应原样出现", b.Canonical), Action: "按知识库回填原样写法",
+			Subject: b.Source})
 	}
 
 	// TERM-04：高风险词只标记人工，不自动替换。
@@ -902,6 +920,11 @@ func missingHeadingNumbers(source, translation string) []string {
 // line <= 0 或 line > 源文行数 ⇒ 返回 nil（整篇项/越界都不可按行判）。
 // 注意：被 ack 的行不参与 TERM-02 的跨行累积，所以这里只对"这一行自己的断言"负责。
 func LineHits(source, translation, lang string, line int) []Hit {
+	return LineHitsWithPolicy(source, translation, lang, line, BaselinePolicy())
+}
+
+// LineHitsWithPolicy 与 LineHits 同源，但使用调用方传入的品牌 policy。
+func LineHitsWithPolicy(source, translation, lang string, line int, p BrandPolicy) []Hit {
 	srcLines := strings.Split(source, "\n")
 	if line <= 0 || line > len(srcLines) {
 		return nil
@@ -912,7 +935,7 @@ func LineHits(source, translation, lang string, line int) []Hit {
 			ack[i] = true
 		}
 	}
-	r := RunDocumentAck(source, translation, lang, ack)
+	r := RunDocumentAckWithPolicy(source, translation, lang, ack, p)
 	out := make([]Hit, 0, 4)
 	for _, h := range r.Hits {
 		if h.Line == line {

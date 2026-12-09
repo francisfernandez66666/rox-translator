@@ -516,6 +516,49 @@ func (e *Engine) fetchBrandTerms(ctx context.Context, retrieve string) map[strin
 	return out
 }
 
+// tenantBrandEntries 取该租户 KB 里在本次全文出现的品牌条目，压成 translationqa 的薄适配。
+//
+// ★ 2026-12-09 修正：旧 fetchBrandTerms 只传前 8 行/200 字给 FindTermsBySubstring，
+// 位于文档后段的品牌（工单 146 的 Coze/Dify 在第 264 段）即便登记在 KB 也会被漏掉。
+// 这里改为传全文；查询方向仍是 `? LIKE '%' || source_text || '%'`（见 store/kbterms_brand.go）。
+// 语言维度必须保留：极石→ROX 多语言通用，奇瑞→צ'רי 仅 he，压平会让两者串味。
+func (e *Engine) tenantBrandEntries(ctx context.Context, texts []string) []translationqa.TenantBrandEntry {
+	if e == nil || e.St == nil || len(texts) == 0 {
+		return nil
+	}
+	tid := tenant.FromContext(ctx)
+	if tid <= 0 {
+		tid = 1
+	}
+	var orgID int64
+	if uid := tenant.UserFromContext(ctx); uid > 0 {
+		if u, uerr := e.St.GetUser(uid, tid); uerr == nil && u != nil {
+			orgID = u.OrgID
+		}
+	}
+	ents, err := e.St.FindBrandTermsForTexts(tid, orgID, texts)
+	if err != nil || len(ents) == 0 {
+		return nil
+	}
+	out := make([]translationqa.TenantBrandEntry, 0, len(ents))
+	for _, ent := range ents {
+		if ent == nil || ent.Module != "brand" || ent.Layer != 1 {
+			continue
+		}
+		src := strings.TrimSpace(ent.SourceText)
+		canonical := strings.TrimSpace(ent.TargetText)
+		if src == "" || canonical == "" {
+			continue
+		}
+		out = append(out, translationqa.TenantBrandEntry{
+			Source:    src,
+			Canonical: canonical,
+			Lang:      strings.TrimSpace(ent.TargetLang),
+		})
+	}
+	return out
+}
+
 // protectSourceByLang 翻译前品牌保护：把源文中的源品牌名（如 极石/极石汽车）替换为该
 // 目标语言的规定译法（如 ru→ROX），使模型直接输出 ROX、不会音译成 Киджиш 等。
 // terms 为该语言的 src→target 映射；长词优先替换（极石汽车 先于 极石，避免拆残）。
@@ -561,8 +604,13 @@ func (e *Engine) normalizeFileBrandTerms(ctx context.Context, texts []string, la
 	if len([]rune(retrieve)) > 200 {
 		retrieve = string([]rune(retrieve)[:200])
 	}
-	bm := e.fetchBrandTerms(ctx, retrieve)
-	if len(bm) == 0 {
+	return e.normalizeFileBrandTermsWith(ctx, e.fetchBrandTerms(ctx, retrieve), langTranslations)
+}
+
+// normalizeFileBrandTermsWith 使用调用方已合并的品牌 map 做译后归一。
+// 生产链只走这一条：品牌 map 在文件主流程合并一次，禁止这里再查一次 KB。
+func (e *Engine) normalizeFileBrandTermsWith(ctx context.Context, bm map[string]map[string]string, langTranslations map[string]map[string]string) int {
+	if len(bm) == 0 || len(langTranslations) == 0 {
 		return 0
 	}
 	fixedLang := map[string]bool{}
@@ -647,7 +695,15 @@ func (e *Engine) checkFileBrandPresence(ctx context.Context, texts []string, lan
 	if len([]rune(retrieve)) > 200 {
 		retrieve = string([]rune(retrieve)[:200])
 	}
-	return countBrandPresenceDrops(langTranslations, e.fetchBrandTerms(ctx, retrieve))
+	return e.checkFileBrandPresenceWith(ctx, e.fetchBrandTerms(ctx, retrieve), langTranslations)
+}
+
+// checkFileBrandPresenceWith 使用调用方已合并的品牌 map 出声；生产链只走这一条。
+func (e *Engine) checkFileBrandPresenceWith(ctx context.Context, bm map[string]map[string]string, langTranslations map[string]map[string]string) (int, map[string]bool) {
+	if len(bm) == 0 || len(langTranslations) == 0 {
+		return 0, map[string]bool{}
+	}
+	return countBrandPresenceDrops(langTranslations, bm)
 }
 
 // extractFailureReason 把「提取这一步没产出」收敛成该给客户看的那句话（★ 2026-10-15 OCR/ASR 批）。
@@ -1023,7 +1079,17 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			}
 		}
 		if tg.reason == ctxRetryReasonDocP0 {
-			if canon := translationqa.ProperNounCanonicalsFor(tg.text); len(canon) > 0 {
+			canon := translationqa.ProperNounCanonicalsFor(tg.text)
+			// ★ 2026-12-09：品牌期望与专名并列进同一提示词槽；policy 从 ctx 取，
+			// 不用 HandleFile 的局部变量，保证所有救援入口拿到同一把尺子。
+			if brandHintsEnabled() {
+				for _, b := range translationqa.BrandPolicyFromCtx(ctx).For(tg.text, lc) {
+					if b.Verbatim {
+						canon[b.Source] = append(canon[b.Source], b.Canonical)
+					}
+				}
+			}
+			if len(canon) > 0 {
 				cctx = WithSegmentTermExpectations(cctx, formatTermExpectations(canon))
 			}
 		}
@@ -1272,6 +1338,14 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	//   下游按键回查，绝不按"第几次调用"猜段号（猜法一变就与工单详情的 @N 对不上）。
 	ctx = withSegmentIndex(ctx, texts)
 
+	// ★ 2026-12-09：品牌专名统一 resolver。一次/单构造，挂进 ctx 供门禁与救援腿共用；
+	// 提示词句子也只在这里算一次，三处批量调用点直接取 ctx 值，禁止各自再查 KB。
+	brandPolicy := translationqa.ResolveBrands(e.tenantBrandEntries(ctx, texts))
+	ctx = translationqa.WithBrandPolicy(ctx, brandPolicy)
+	if brandHintsEnabled() {
+		ctx = translationqa.WithBrandPromptConstraint(ctx, strings.Join(texts, "\n"), brandPolicy)
+	}
+
 	// ★ 2026-10-28 P5：表头上下文（默认关）。**一次文件单只抽一次**，缓存到本函数局部变量，
 	//   三个批量调用点共用同一份——每处各抽一次会让同一张表在不同语言下拿到不同的表头
 	//   （结构腿是同一次推理，但抽取时刻不同 ⇒ 清洗后的行文本可能已变），且白付 N 次子进程。
@@ -1376,16 +1450,27 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	//   供文件各语言「翻译前品牌保护」与「翻后归一化」共用（map[lang]map[src]target）。
 	//   源文品牌名（极石/极石汽车）将被替换为规定译法（ROX），杜绝模型音译成
 	//   Киджиш 等（音译无法靠事后剥后缀修正）。
-	var brandTermsAll map[string]map[string]string
+	brandTermsAll := map[string]map[string]string{}
 	{
-		retrieveTexts := texts
-		if len(retrieveTexts) > 8 {
-			retrieveTexts = texts[:8]
+		// ★ 2026-12-09：品牌 map 从唯一 policy 合并一次，不再走「前 8 行/200 字」采样，
+		// 也不在归一/告警两处各查一次 KB。baseline 的 Verbatim 条目（Coze/Dify 等）
+		// 与租户 KB 的本地化条目（极石→ROX、奇瑞→צ'רי）在这里首次同表。
+		for _, b := range brandPolicy.For(strings.Join(texts, "\n"), "") {
+			langs := finalLangs
+			if b.Lang != "" {
+				langs = []string{b.Lang}
+			}
+			for _, lc := range langs {
+				if brandTermsAll[lc] == nil {
+					brandTermsAll[lc] = map[string]string{}
+				}
+				if _, exists := brandTermsAll[lc][b.Source]; !exists {
+					brandTermsAll[lc][b.Source] = b.Canonical
+				}
+			}
 		}
-		termRetrieve := strings.Join(retrieveTexts, "\n")
-		brandTermsAll = e.fetchBrandTerms(ctx, termRetrieve)
 		if len(brandTermsAll) > 0 {
-			log.Printf("[brandterm] 文件路径加载品牌术语 %d 个语言（翻译前保护+翻后归一化）", len(brandTermsAll))
+			log.Printf("[brandterm] 文件路径加载品牌术语 %d 个语言（翻译前保护+翻后归一化，已与门禁同源）", len(brandTermsAll))
 		}
 	}
 
@@ -1576,7 +1661,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						// texts 全局段号（事件带原始源文而非品牌保护后的 protSrc，保证前端行对得上号）
 						se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, needModelIdx),
 						// ★ P5：表头语境（关闭时为空串 ⇒ 提示词与记忆键逐字不变）
-						BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
+						BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx), BrandConstraint: translationqa.BrandPromptConstraintFromCtx(ctx)})
 					// ★ pro 模式批量审校：本块一次 LLM 调用逐条修正，失败/不符原样保留
 					if !fast {
 						batch = e.reviewBatchSafe(ctx, protSrc, batch, lc,
@@ -1625,7 +1710,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				// ★B3：同 KB 路径——进度 + 逐段 segment_done（sendIdx 映射回全局段号/原始源文）
 				se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, sendIdx),
 				// ★ P5：表头语境（同上）
-				BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
+				BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx), BrandConstraint: translationqa.BrandPromptConstraintFromCtx(ctx)})
 			// ★ pro 模式批量审校（同上：整块一次调用）
 			if !fast {
 				batch = e.reviewBatchSafe(ctx, protSrc, batch, lc,
@@ -1760,7 +1845,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					// ★B3：硬闸重译块同样逐段推进度+segment_done（补漏段此前无行，前端据此补行）
 					se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, allowedIdx),
 					// ★ P5：硬闸重译同样带表头语境——补译的那几行正是最容易跑偏术语的一批
-					BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx)})
+					BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx), BrandConstraint: translationqa.BrandPromptConstraintFromCtx(ctx)})
 				for i, m := range allowed {
 					// ★ 硬闸写入点同样走 fileTranslationUsable（原手写 3 个不等式 + 无指令残留判定）：
 					//   仍回显/仍残留指令 ⇒ 不写入，该段留在缺失集合里直至被收尾统计浮出。
@@ -1965,7 +2050,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 
 	// ★ 品牌术语归一化（2026-09-10 需求）：文件译文段落同样剥离「ROX vehicles/motor」等
 	//   品牌自创后缀，统一为 KB 规定译法（module=brand 术语），再进入约束闸门与写回。
-	if normalized := e.normalizeFileBrandTerms(ctx, texts, langTranslations); normalized > 0 {
+	if normalized := e.normalizeFileBrandTermsWith(ctx, brandTermsAll, langTranslations); normalized > 0 {
 		log.Printf("[brandterm] 文件路径品牌术语归一化 %d 个语言译文", normalized)
 	}
 
@@ -2070,7 +2155,12 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	// ★ G4（2026-10-19 D5）：品牌名是不可译常量，工单/文件链此前没有挂件那道 guardReplyBrand。
 	//   译文里品牌名逐字缺失 ⇒ 出声 + 记账（客户与审批台可见）。名单取不到时 checkFileBrandPresence
 	//   内部 fail-soft 返回 0（拿不到清单＝不知道品牌名，不误报）。
-	if drops, langs := e.checkFileBrandPresence(ctx, texts, langTranslations); drops > 0 {
+	if drops, langs := func() (int, map[string]bool) {
+		if !brandPresenceEnabled() {
+			return 0, map[string]bool{}
+		}
+		return e.checkFileBrandPresenceWith(ctx, brandTermsAll, langTranslations)
+	}(); drops > 0 {
 		observability.Warn(ctx, "文件交付品牌名缺失", "drops", drops, "langs", len(langs))
 		gateWarnings = append(gateWarnings, fmt.Sprintf("brand_dropped=%d（%d 个语言的译文里品牌名缺失，可能被翻掉）", drops, len(langs)))
 	}

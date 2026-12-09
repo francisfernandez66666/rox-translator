@@ -56,6 +56,11 @@ type BatchOptions struct {
 	// 必须进批量首翻的 system 前缀：只放在逐段腿（dynNotes）时，首翻模型收不到这条要求，
 	// 于是「门禁只判不教」在首翻这一最主要的腿上依旧成立。零值时行为与改造前逐字等价。
 	PromptConstraint string
+	// BrandConstraint 本单品牌专名硬要求（2026-12-09）。
+	// 由 translationqa.BrandPromptConstraint 生成，只在源文命中 Verbatim 品牌时非空。
+	// 必须进批量首翻 system 前缀并折进 tmContextHash：只放逐段 dynNotes 时，
+	// 首翻模型收不到要求，下游 TERM-03 却按 P0 判死——正是 146 单的缺陷形态。
+	BrandConstraint string
 }
 
 // tmContextHash 把「会改变译文的全部上下文」折成记忆键的那一个维度。
@@ -72,6 +77,8 @@ func tmContextHash(opts BatchOptions) string {
 	base = joinTmMark(base, tmGlossaryHash(opts.Glossary))
 	// 源文异常保真约束会改变译文：不折进键时，带约束的这一单会复用"没有约束"的旧译文。
 	base = joinTmMark(base, tmPromptConstraintHash(opts.PromptConstraint))
+	// 品牌硬要求同样会改变译文：不折进键时，带品牌约束的这一单会复用无约束旧译文。
+	base = joinTmMark(base, tmBrandConstraintHash(opts.BrandConstraint))
 	if !opts.LiteralOCR {
 		return base
 	}
@@ -89,6 +96,16 @@ func tmPromptConstraintHash(s string) string {
 	}
 	sum := sha256.Sum256([]byte(s))
 	return "|pc:" + hex.EncodeToString(sum[:8])
+}
+
+// tmBrandConstraintHash 把品牌硬要求折进记忆键；空值不改变键，
+// 保证「没命中品牌」的单与改造前逐字同键、历史命中不作废。
+func tmBrandConstraintHash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "|bc:" + hex.EncodeToString(sum[:8])
 }
 
 // joinTmMark 把一段标记并入记忆键：空标记不改变原值（关档与"没判出来"必须逐字等价）。

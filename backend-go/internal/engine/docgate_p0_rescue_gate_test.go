@@ -59,7 +59,7 @@ func TestDocGateRescueTargetsSelectsOnlyRescuable(t *testing.T) {
 		{ID: "SRC-02a", Line: 11, Severity: "P0"},
 		{ID: "FID-01", Line: 12, Severity: "P0"},
 	}}
-	got := docGateRescueTargets(rep, src, tr, nil)
+	got := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy())
 	if len(got) != 4 {
 		t.Fatalf("可救档漏收：候选应 4 条（3/7/11/12），实得 %d：%+v", len(got), got)
 	}
@@ -86,7 +86,7 @@ func TestDocGateRescueTargetsSkipsEmptyOld(t *testing.T) {
 	src := []string{"第一段内容示例", "第二段内容示例"}
 	tr := []string{"translated one", ""}
 	rep := &translationqa.Report{Hits: []translationqa.Hit{{ID: "FID-02", Line: 2, Severity: "P0"}}}
-	if got := docGateRescueTargets(rep, src, tr, nil); len(got) != 0 {
+	if got := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy()); len(got) != 0 {
 		t.Fatalf("old 为空的行不该进候选，实得 %+v", got)
 	}
 }
@@ -100,7 +100,7 @@ func TestDocGateRescueTargetsSkipsAcked(t *testing.T) {
 		tr[i] = "translated"
 	}
 	rep := &translationqa.Report{Hits: []translationqa.Hit{{ID: "FID-05", Line: 7, Severity: "P0"}}}
-	if got := docGateRescueTargets(rep, src, tr, map[int]bool{7: true}); len(got) != 0 {
+	if got := docGateRescueTargets(rep, src, tr, map[int]bool{7: true}, "he", translationqa.BaselinePolicy()); len(got) != 0 {
 		t.Fatalf("acked 行不该进候选，实得 %+v", got)
 	}
 }
@@ -119,7 +119,7 @@ func TestDocGateRescueTargetsOrderedByLine(t *testing.T) {
 		{ID: "FID-02", Line: 89, Severity: "P0"},
 		{ID: "FID-03", Line: 123, Severity: "P0"},
 	}}
-	got := docGateRescueTargets(rep, src, tr, nil)
+	got := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy())
 	if len(got) != 3 {
 		t.Fatalf("候选应 3 条，实得 %d", len(got))
 	}
@@ -378,7 +378,7 @@ func TestDocGateRescueTargetsUsesRealGateIDs(t *testing.T) {
 		"זה 999 תוכן",   // 源文没有 999 ⇒ SRC-02a
 	}
 	rep := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(tr, "\n"), "he")
-	got := docGateRescueTargets(rep, src, tr, nil)
+	got := docGateRescueTargets(rep, src, tr, nil, "he", translationqa.BaselinePolicy())
 	byText := map[string]ctxRetryTarget{}
 	for _, tg := range got {
 		byText[tg.text] = tg

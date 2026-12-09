@@ -492,7 +492,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						"%s 第 %d 段枚举序号缺失且无法自动回贴，已按原文保留", langLabel(lc), i+1))
 				}
 				if changed {
-					docReport = translationqa.RunDocumentAck(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack)
+					docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 					docGateTouched = true
 				}
 			}
@@ -505,7 +505,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					if ctx.Err() != nil {
 						break // 每轮前查取消：客户取消后不许再拨模型
 					}
-					targets := docGateRescueTargets(docReport, orderedSrc, orderedTr, ack)
+					targets := docGateRescueTargets(docReport, orderedSrc, orderedTr, ack, lc, translationqa.BrandPolicyFromCtx(ctx))
 					if len(targets) == 0 {
 						break
 					}
@@ -539,11 +539,20 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 								trial[j] = cand
 							}
 						}
-						if p0 := docGateLineP0IDs(orderedSrc, trial, lc, t.text); len(p0) > 0 {
+						if p0 := docGateLineP0IDs(orderedSrc, trial, lc, t.text, translationqa.BrandPolicyFromCtx(ctx)); len(p0) > 0 {
 							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
 								"line", docGateLineOf(orderedSrc, t.text), "checks", p0,
 								"decision", docGateCandidateDecision(false, p0), "mark", ctxRetryMarker)
 							continue // 仍被判死 ⇒ 丢弃候选（绝不写 m）
+						}
+						// ★ 2026-12-09：整篇 TERM-03 不被行级 LineHits 看见，候选写 m 前
+						// 必须用同一 policy 再确认一次品牌规定写法已出现。
+						if hasAnyP0(t.p0IDs, "TERM-03") &&
+							!translationqa.BrandUsable(t.text, cand, lc, translationqa.BrandPolicyFromCtx(ctx)) {
+							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
+								"line", docGateLineOf(orderedSrc, t.text), "checks", []string{"TERM-03"},
+								"decision", docGateCandidateDecision(false, []string{"TERM-03"}), "mark", ctxRetryMarker)
+							continue
 						}
 						for j := range orderedSrc {
 							if orderedSrc[j] == t.text {
@@ -563,7 +572,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					// 无论本轮是否采纳都按最新译文重跑：采纳了要确认真的没复发（也可能引出新 P0），
 					// 一条都没采纳也要重跑，让下一轮基于最新报告重新抽句——复核模型是随机的，
 					// 同一行连试三次是 owner 明确要的口径（「重试三次」），不是"同样输入必然同样结果"。
-					docReport = translationqa.RunDocumentAck(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack)
+					docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 					if adopted > 0 {
 						observability.Info(ctx, "文档门禁定点重译", "lang", lc, "round", round,
 							"candidates", len(targets), "adopted", adopted, "mark", ctxRetryMarker)
@@ -574,7 +583,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			//   与总闸同生共死（nil hooks / 开关关 ⇒ 不兜底），且必须 DOC_GATE_ACK 开着——
 			//   否则会出现「标记了未译出却还是被拒」的半态（回到"修不了就阻断"）。
 			if rescueOn && ackOn {
-				for _, t := range docGateRescueTargets(docReport, orderedSrc, orderedTr, ack) {
+				for _, t := range docGateRescueTargets(docReport, orderedSrc, orderedTr, ack, lc, translationqa.BrandPolicyFromCtx(ctx)) {
 					if !t.allowFallback {
 						continue
 					}
@@ -617,7 +626,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 				}
 			}
 			// ★ 2026-12-08 ③：终跑用带 ack 的同一条判据；acked 行不再参与行级项。
-			docReport = translationqa.RunDocumentAck(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack)
+			docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 			blockedAt := make([]int, 0, 2)
 			for _, h := range docReport.Hits {
 				prefix := "文档门禁警告"
@@ -741,11 +750,13 @@ func docGateRescueRounds() int {
 // 「看着语境就能救」——这一行本该是什么语言、这一格在表里属于谁。
 // FID-01 / SRC-02a 是数字类，**也进候选**（重译一次可能就对），但该行 allowFallback=false：
 // 编造/丢失数字必须继续阻断，绝不降级（方案 §〇·4；同一行同时有 FID-02 与 SRC-02a 时仍按 false）。
-// FID-04 / TERM-* / DEL-* 不进：FID-04 是 P1；TERM-* 是术语表硬约束（按原文兜底等于放弃术语要求）；
-// DEL-01 是内部措辞泄漏（属于"该重写不该降级"的档）；这三类本批维持阻断。
+// FID-04 / DEL-* 不进：FID-04 是 P1；DEL-01 是内部措辞泄漏（属于"该重写不该降级"的档）。
+// ★ 2026-12-09：TERM-03 从「整篇项一律不救」改为**可重译、不可兜底**——
+// 工单 146 的 Coze/Dify 就是 TERM-03 整篇 P0 被跳过、模型从未拿到反馈。
+// 按 Hit.Subject（源品牌名）把整篇命中映射到具体源行；无 Subject 的历史夹具仍按旧规则跳过。
 //
 // 每轮都以「上一轮刚重跑出来的报告」为输入，所以救回来的行自然从候选里消失。
-func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []string, ack map[int]bool) []ctxRetryTarget {
+func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []string, ack map[int]bool, lang string, p translationqa.BrandPolicy) []ctxRetryTarget {
 	if r == nil {
 		return nil
 	}
@@ -757,37 +768,50 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 		ids   map[string]bool
 	}
 	byLine := map[int]*row{}
-	for _, h := range r.Hits {
-		if h.Severity != "P0" {
-			continue
-		}
-		switch h.ID {
-		case "FID-02", "FID-03", "FID-05":
-			// 可救三类：允许"重译仍不过 ⇒ 按原文兜底并点名"。
-		case "FID-01", "SRC-02a":
-			// 数字类：也进候选重译，但 allowFallback=false（见下方赋值）。
-		default:
-			continue
-		}
-		line := h.Line
+	addTarget := func(line int, id string, allow bool) {
 		if line <= 0 || line > len(orderedSrc) || line > len(orderedTr) {
-			continue // 整篇项（Line=0）与越界行不可按行救
+			return // 越界与 Line=0 的整篇项不直接送；整篇项由调用方展开成具体行
 		}
 		if ack[line] {
-			continue // 已按原文保留的行不再送重译
+			return // 已按原文保留的行不再送重译
 		}
 		old := orderedTr[line-1]
 		if strings.TrimSpace(old) == "" {
-			continue // 未译出段由既有「缺失」档处理，不重复送
+			return // 未译出段由既有「缺失」档处理，不重复送
 		}
 		rr, ok := byLine[line]
 		if !ok {
 			rr = &row{text: orderedSrc[line-1], old: old, allow: true, ids: map[string]bool{}}
 			byLine[line] = rr
 		}
-		rr.ids[h.ID] = true
-		if h.ID == "FID-01" || h.ID == "SRC-02a" {
-			rr.allow = false // 数字类一票否决降级
+		rr.ids[id] = true
+		if !allow {
+			rr.allow = false // 数字/品牌一票否决降级
+		}
+	}
+	joinedSrc, joinedTr := strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n")
+	for _, h := range r.Hits {
+		if h.Severity != "P0" {
+			continue
+		}
+		switch h.ID {
+		case "FID-02", "FID-03", "FID-05":
+			addTarget(h.Line, h.ID, true) // 允许"重译仍不过 ⇒ 按原文兜底并点名"
+		case "FID-01", "SRC-02a":
+			addTarget(h.Line, h.ID, false) // 数字类：重译可试，绝不降级
+		case "TERM-03":
+			if strings.TrimSpace(h.Subject) == "" {
+				continue // 历史构造命中无 Subject，保持旧行为
+			}
+			canonical := p.CanonicalFor(h.Subject, lang)
+			if canonical == "" {
+				continue
+			}
+			for _, ln := range translationqa.BrandMissLines(joinedSrc, joinedTr, h.Subject, canonical) {
+				addTarget(ln, h.ID, false) // 品牌同数字：可重译，不按中文原文兜底
+			}
+		default:
+			continue
 		}
 	}
 	if len(byLine) == 0 {
@@ -821,7 +845,11 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 // docGateLineP0IDs 返回「这一行还剩哪些 P0」——② 采纳判据的唯一实现。
 // 判据唯一实现是 translationqa.LineHits，不许在这里另写行级判据；返回 ID 排序去重，
 // 供候选决策日志与 docGateLineP0Count 共用一把尺。
-func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string) []string {
+func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string, policies ...translationqa.BrandPolicy) []string {
+	p := translationqa.BaselinePolicy()
+	if len(policies) > 0 {
+		p = policies[0]
+	}
 	line := 0
 	for i, s := range orderedSrc {
 		if s == src {
@@ -833,8 +861,8 @@ func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string) []string {
 		return nil
 	}
 	seen := map[string]bool{}
-	for _, h := range translationqa.LineHits(
-		strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, line) {
+	for _, h := range translationqa.LineHitsWithPolicy(
+		strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, line, p) {
 		if h.Severity == "P0" {
 			seen[h.ID] = true
 		}

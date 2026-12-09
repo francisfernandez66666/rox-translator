@@ -170,6 +170,9 @@ type Hit struct {
 	Severity string `json:"severity"` // P0 或 P1
 	Detail   string `json:"detail"`   // 人读说明
 	Action   string `json:"action"`   // 修复动作
+	// Subject 是整篇命中的可定位主体（TERM-03 为源文品牌名）。
+	// 只给救援腿用来把 Line=0 的整篇断言映射到具体源行；不改文案、级别与判据。
+	Subject string `json:"subject,omitempty"`
 }
 
 // SourceIssue 是一条归档到 source_issues.json 的源文问题。
