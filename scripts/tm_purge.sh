@@ -46,16 +46,18 @@ esac
 command -v "$CLI" >/dev/null 2>&1 || { echo "ABORT:$CLI 不在 PATH" >&2; exit 2; }
 
 bump_epoch() {
+  # ★ 2026-12-09 现网复验：必须用**旧值** system_config.value +1；写成 EXCLUDED.value
+  #   只是把新插入的 '1' 加一，第二次清库 epoch 恒停 2 ⇒ A 层缓存完全不失效（静默空转）。
   if [ "$DIALECT" = "postgres" ] || [ "$DIALECT" = "pg" ]; then
     "$CLI" "$DSN" -v ON_ERROR_STOP=1 -q -c "
       INSERT INTO system_config(key, value) VALUES('tm_epoch','1')
-      ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(EXCLUDED.value,''),'0') AS BIGINT)+1
+      ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(system_config.value,''),'0') AS BIGINT)+1
     " >/dev/null
   else
     # SQLite：key 是 TEXT PRIMARY KEY，用 INSERT ... ON CONFLICT 同语义（3.24+ 支持）。
     "$CLI" "$DSN" "
       INSERT INTO system_config(key, value) VALUES('tm_epoch','1')
-      ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(EXCLUDED.value,''),'0') AS INTEGER)+1;
+      ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(system_config.value,''),'0') AS INTEGER)+1;
     " >/dev/null
   fi
 }

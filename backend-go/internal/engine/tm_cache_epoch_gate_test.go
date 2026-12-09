@@ -202,6 +202,14 @@ func TestTMPurgeScriptBumpsEpoch(t *testing.T) {
 	if !strings.Contains(s, "AS BIGINT)+1") {
 		t.Fatal("tm_purge.sh 缺少 epoch UPSERT 的 PG bump 表达式（AS BIGINT)+1）")
 	}
+	// ★ 2026-12-09：必须拿**旧值**+1。EXCLUDED.value 是刚插入的 '1'，
+	// 用它加一会让 epoch 恒等于 2：第一次之后所有清库都不再失效 A 层（现网实测踩到）。
+	if strings.Contains(s, "NULLIF(EXCLUDED.value") {
+		t.Fatal("tm_purge.sh 的 epoch bump 用了 EXCLUDED.value（新值），第二次清库不再失效缓存")
+	}
+	if !strings.Contains(s, "NULLIF(system_config.value") {
+		t.Fatal("tm_purge.sh 的 epoch bump 未读旧值 ⇒ 无法单调递增")
+	}
 }
 
 // TestNoRawTMDeleteOutsidePurge 清库裸 DELETE 只允许在既有允许清单里。
