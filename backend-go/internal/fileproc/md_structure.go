@@ -814,6 +814,16 @@ func mdFoldNewlines(tr string) string {
 	return strings.TrimSpace(s)
 }
 
+// FoldTranslationNewlines 段级译文的换行归一，**与 md/txt/csv 写回侧同一把尺子**
+// （薄委托 mdFoldNewlines，禁止在这里另写一份 replacer，否则门禁与交付产物会分家）。
+//
+// 为什么文档门禁必须用它（工单 T20261209231842Z8D，2026-12-10）：
+// 模型偶尔把 1 段译文吐成 6 行（段内 \n）。写回侧 mdApplyLine 会折行，产物仍是 1 行；
+// 但门禁拿 m[s] 原文 strings.Join(orderedTr, "\n") 比行数，271 段被放大成 277 行，
+// STR-01 误报「源译行数 271/277」整单驳回——判的不是客户真正拿到的文件。
+// 门禁在 join 之前先过这一道，看到的就与交付产物逐字同源。
+func FoldTranslationNewlines(tr string) string { return mdFoldNewlines(tr) }
+
 // mdNormalizeTranslation 译文归一（md 写回用）：折行 + 折叠连续空白 + cell 内中和裸分隔符。
 // ★ 为什么必须做（修「产物与原文行数不再 1:1」）：模型偶尔返回带 \n 的多行文本，
 // 旧实现整行覆盖时会把 1 行撑成多行（实测原 712 行 → 产物 716 行）。

@@ -1139,6 +1139,12 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	//   计数器由批量腿（含逐段兜底腿）在命中处自增，这里只负责建与最后读出——
 	//   三个语言协程并发跑，故必须是原子量（见 withTMHitCounter）。
 	ctx, tmHitsCounter := withTMHitCounter(ctx)
+	// ★ 2026-12-10 用户令「复核校对的才进记忆，初翻的不进」：注入请求级译文暂存账本。
+	//   初翻批量腿只暂存候选，复核终稿采纳后（本文件两处 addTrans 点）才真正写 A/B 两层；
+	//   与命中计数器并列——都在本单 ctx 里活、随本单结束作废，多语言协程并发写同一份（内部有锁）。
+	if !e.tmReviewWriteDisabled() {
+		ctx = withTMReviewLedger(ctx)
+	}
 	// ★ 文件/后台批任务：走专用 LLM 信号量池（容量更大、与交互池隔离），
 	//   避免长文档高并发打满共享交互信号量、饿死前台即时翻译、拖垮全站（整改）。
 	ctx = llm.WithFileMode(ctx)
@@ -1684,6 +1690,11 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						if e.fileTranslationUsable(ctx, texts[idx], batch[i], lc) {
 							addTrans(lc, texts[idx], batch[i])
 							addModelHit()
+							// ★ 2026-12-10：复核终稿才写记忆——键用品牌保护后的 protSrc[i]，
+							//   与初翻暂存时 BatchTranslateOpts 收到的源文逐字一致（硬口径②）。
+							if !fast && i < len(protSrc) {
+								e.tmCommitReviewed(ctx, lc, protSrc[i], batch[i])
+							}
 							se.final(lc, texts[idx], batch[i], "reviewed") // ★B3：审校后终稿（同文自动去重）
 						} else {
 							noteRefusal(lc, texts[idx], batch[i]) // ★ M1：回绝话术记账（收尾进 GateWarnings）
@@ -1732,6 +1743,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						addTrans(lc, t, batch[i])
 						addModelHit()
 						if !fast {
+							// ★ 2026-12-10：同上——复核终稿才写记忆（键=暂存时的 protSrc[i]）。
+							if i < len(protSrc) {
+								e.tmCommitReviewed(ctx, lc, protSrc[i], batch[i])
+							}
 							se.final(lc, t, batch[i], "reviewed") // ★B3：fast 模式无审校，终稿统一留给收尾 sweep
 						}
 					} else {

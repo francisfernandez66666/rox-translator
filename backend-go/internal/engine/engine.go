@@ -3267,8 +3267,14 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 				//   判据必须是 tmWriteUsable（＝九类 + 指令回显 + 长文爆炸 + 段级数字等价），
 				//   只过 IsTranslationUsable 会让"提示词回显"被存进记忆、下一单直出给客户；
 				//   只过 fileTranslationUsable 会让数字错的译法入库、下一单命中即整单驳回（12-07 工单 138）。
+				// ★ 2026-12-10 用户令：初翻结果不再直接进记忆——阶段/TM 分支过判据后只暂存，
+				//   复核终稿采纳时由 tmCommitReviewed 按同一 scope 写回；TM_REVIEW_WRITE=0 退回直写。
 				if tmOn && e.tmWriteUsable(ctx, chunk[i], final, targetLang) {
-					e.tmStore(ctx, sc, chunk[i], final)
+					if !e.tmReviewWriteDisabled() && tmStageDraft(ctx, sc, chunk[i], final) {
+						// 暂存成功：本条等复核终稿提交，不写 A/B 两层。
+					} else {
+						e.tmStore(ctx, sc, chunk[i], final)
+					}
 				}
 			}
 		}
@@ -3372,8 +3378,13 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 				out = s2
 				// ★ 2026-10-28：逐段兜底拿到的译文同样值得记忆（它已经花了一次上游调用）。
 				//   判据与批量腿**同一条**（tmWriteUsable，含段级数字等价），作用域也用同一份（sc）。
+				// ★ 2026-12-10 同上：逐段兜底也是初翻，只暂存、等复核终稿提交。
 				if tmOn && e.tmWriteUsable(ctx, texts[i], out, targetLang) {
-					e.tmStore(ctx, sc, texts[i], out)
+					if !e.tmReviewWriteDisabled() && tmStageDraft(ctx, sc, texts[i], out) {
+						// 暂存成功：等复核终稿提交。
+					} else {
+						e.tmStore(ctx, sc, texts[i], out)
+					}
 				}
 			}
 			mu.Lock()

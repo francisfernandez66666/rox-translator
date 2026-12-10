@@ -296,6 +296,13 @@ func (e *Engine) fileTranslationUsable(ctx context.Context, src, out, targetLang
 // 数字判据与文档门禁 FID-01/SRC-02a 同源（translationqa.NumberPairUsable），不许另写一套。
 // 与 fileTranslationUsable 刻意分开：文本逐行链/采纳链仍走旧判据，本条只管记忆写回两处。
 func (e *Engine) tmWriteUsable(ctx context.Context, src, out, targetLang string) bool {
+	// ★ 2026-12-10（工单 T20261209231842Z8D）：段级译文含换行一律拒写。
+	// 文件提取的每段本来就是单行（fileproc 按行切），模型吐出 \n 只可能是串台/多段说明
+	// （本单第 84 段吐了 6 行的 glossary 说明）。这种产物写进 TM 后每单命中、反复污染，
+	// 且写回侧会折行掩盖症状——必须在入库前掐断。复核终稿提交同样过这一道。
+	if strings.ContainsAny(out, "\r\n") {
+		return false
+	}
 	if !e.fileTranslationUsable(ctx, src, out, targetLang) {
 		return false
 	}

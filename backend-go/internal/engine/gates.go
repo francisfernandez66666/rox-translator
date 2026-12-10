@@ -21,6 +21,7 @@ import (
 
 	"translator/internal/config"
 	"translator/internal/culture"
+	"translator/internal/fileproc"
 	"translator/internal/gate"
 	"translator/internal/observability"
 	"translator/internal/store"
@@ -438,7 +439,12 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			for _, s := range texts {
 				if _, ok := m[s]; ok {
 					orderedSrc = append(orderedSrc, s)
-					orderedTr = append(orderedTr, m[s])
+					// ★ 2026-12-10（工单 T20261209231842Z8D）：门禁用**交付产物的形态**判行数。
+					// 写回侧 mdApplyLine→mdNormalizeTranslation 会把段内 \n 折成空格，
+					// 271 段交付仍是 271 行；若门禁拿 m[s] 原文 join，一段串台的 6 个 \n
+					// 会把 271 放大成 277，STR-01 误报整单驳回。折行与写回同一把尺子
+					// （fileproc.FoldTranslationNewlines 薄委托 mdFoldNewlines），禁止另写 replacer。
+					orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(m[s]))
 				}
 			}
 			// ★ 2026-12-08 ③：ack 键是 orderedSrc 的 1 基下标；C3 回退行与 ② 兜底行都要写进来，
