@@ -69,6 +69,15 @@ purge_rows() {
     if [ "$LANG" != "all" ]; then
       WHERE="$WHERE AND tgt_lang='$LANG'"
     fi
+  elif [ "$LANG" = "bad_newline" ]; then
+    # ★ 2026-12-10 批量清历史债（用户拍板）：段级译文含换行的行全部清掉。
+    # 判据与 engine.tmWriteUsable 的「含 \r\n 一律拒写」同源——旧写回无判据时代
+    # 留下的串台/多行产物（工单 147 形态），命中即污染。tgt_lang 不受 LANG 限制。
+    if [ "$DIALECT" = "postgres" ] || [ "$DIALECT" = "pg" ]; then
+      WHERE=" WHERE strpos(out, chr(10)) > 0 OR strpos(out, chr(13)) > 0"
+    else
+      WHERE=" WHERE instr(out, char(10)) > 0 OR instr(out, char(13)) > 0"
+    fi
   elif [ "$LANG" = "all" ]; then
     WHERE=""
   else
