@@ -1335,6 +1335,14 @@ func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang
 		// 高频词判定那条 WARN 是同一根因）——让一个配置项把整条质量腿**静默关掉**，
 		// 比多花一次调用坏得多：屏幕上只有"质量没变好"，没有任何读数指向它（AGENTS §一·12）。
 		// 只回落一次；采纳仍由调用方那一把尺子判（换腿不是换尺子）。
+		// ★ 2026-12-11 工单149 C线：复核腿处于冷却窗口（降级档）时不再回落——
+		// 阶段模型不可用即本轮不产候选，避免弱模型产物回显污染采纳链并白烧账本。
+		// 满能力档（真拨了阶段模型只是失败）保持原回落行为逐字不变。
+		if rescueDegradedGuardEnabled(e) && e.reviewCooling() && !dialedStage {
+			observability.Warn(ctx, "复核改写腿处于降级档，跳过回落重试",
+				"lang", targetLang, "stage", stage, "reason", "capability_degraded", "err", errText(err))
+			return ""
+		}
 		observability.Warn(ctx, "复核模型改写腿不可用，回落初翻模型重试",
 			"lang", targetLang, "stage", stage, "reason", reason, "err", errText(err))
 		base, key, model = e.resolveModel(ctx)
@@ -2396,6 +2404,9 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 	if brandHintsEnabled() {
 		dynNotes.WriteString(translationqa.BrandPromptConstraintFromCtx(ctx))
 	}
+	// ★ 2026-12-11 工单149 A线：逐段兜底腿与批量首翻同源拿精确换算值；
+	// 批量未命中/超长时走这一腿，若只有批量有契约，这里仍会漏掉同一类量级错译。
+	dynNotes.WriteString(numberContractFromCtx(ctx))
 	ref := buildExamplesPrompt(zhText, targetLang, examples)
 
 	// ★ H2 双轨约束解码：供应商声明支持时，把 KB 命中术语随请求以扩展字段注入
@@ -3211,6 +3222,13 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 	// 「整块能救、被二分的半块救不回来」，而日志里两处都写着成功重试过。
 	callBatch := func(chunk []string, maxTokens int) (string, string, error) {
 		var sb strings.Builder
+		// ★ 2026-12-11 工单149 A线：精确数字换算值进 user 消息的可变部分。
+		// 绝不能进 sysBatch——那是 B4「同租户同语言逐字节一致」的稳定缓存前缀，
+		// 契约随源文变化，塞进去等于一单换一次缓存桶。空串时逐字不加。
+		if nc := numberContractFromCtx(ctx); nc != "" {
+			sb.WriteString(nc)
+			sb.WriteString("\n")
+		}
 		for i, t := range chunk {
 			sb.WriteString(fmt.Sprintf("<s%d>%s</s%d>\n", i+1, t, i+1))
 		}
@@ -4229,7 +4247,7 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contex
 		}
 		culture += hfBlock
 	}
-	messages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(sources, out, contexts, targetLang, culture)}}
+	messages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(sources, out, contexts, targetLang, culture, numberContractFromCtx(ctx))}}
 	base, key, model := e.resolveModel(ctx)
 	dialedStage := false
 	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
@@ -4293,7 +4311,7 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contex
 	nb := reviewRedialBudget(budget)
 	observability.Warn(ctx, "批量审校有编号未解析出，加宽预算重拨一次",
 		"lang", targetLang, "stage", stage, "missing", len(missing), "retry_budget", nb)
-	subMessages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(subSrc, subOut, subCtx, targetLang, culture)}}
+	subMessages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(subSrc, subOut, subCtx, targetLang, culture, numberContractFromCtx(ctx))}}
 	subContent, _, serr, _, sreason := e.reviewDial(rctx, base, key, model, subMessages, nb)
 	if sreason != "" {
 		observability.Warn(ctx, "批量审校重拨仍不可用，未解析出的条目保留原译文",
@@ -4339,7 +4357,9 @@ func reviewTermsBlock(sources []string, lang string) string {
 // reviewBatchPrompt 拼「批量复核润色」的提示词：逐段给源文/译文对照，并附目标语言与文化段要求。
 // 只用于复核批（StageReview），不改动任何判据；返回的字符串直接作为单条 user 消息发给模型。
 // contexts 是每段对应的语境参考（下标与 sources 对齐），为空时逐字回到改造前行为（fail-open）。
-func reviewBatchPrompt(sources, translations []string, contexts []string, targetLang, culture string) string {
+// numberContract 是 2026-12-11 工单149 A线新增的精确数字换算要求（空串＝逐字不加）。
+// 必须是末参且所有调用点同步补参：Go 无可选参数，漏改一处会直接编译失败。
+func reviewBatchPrompt(sources, translations []string, contexts []string, targetLang, culture, numberContract string) string {
 	langName := config.LangNames[targetLang]
 	if langName == "" {
 		langName = targetLang
@@ -4372,6 +4392,11 @@ func reviewBatchPrompt(sources, translations []string, contexts []string, target
 		// 保证换一份文档、换一批 IT 常用词都适用（不按单词打补丁）。
 		"若条目带【语境】，请用语境判断其中 IT/行业常用词在该文档里的实际含义，按目标语习惯的术语翻译，不要按源文字面直译；【语境】只作消歧参考，不要翻译它、也不要把它的内容写进译文。" +
 		wikiTermNoteZH
+	// ★ 2026-12-11 工单149 A线：精确换算值进复核提示词，复核模型不再自行算「万→10000」；
+	// 放在 reviseRules 之后、编号清单之前，空串时整段提示词与改造前逐字一致。
+	if numberContract != "" {
+		reviseRules += "\n" + numberContract
+	}
 	return fmt.Sprintf(
 		"你是资深翻译审校。下面是 %d 条%s译文（已编号），请逐条审校：修正术语准确性、语法错误和语义偏差（如译文与原文意思明显不符，需重写为正确译文），保持原意与风格，不改写结构。%s\n\n%s\n%s\n严格按以下格式输出，共 %d 行，每行一条，不要输出任何其他内容：\n编号. 审校后的完整译文",
 		len(sources), langName, culture, list.String(), reviseRules, len(sources))

@@ -737,7 +737,10 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		}
 	}
 	// ★ 2026-12-08 ①：全语言一条聚合行（标记词恰好 1 次；封顶 20 条 + 另有 N 处；整行再截 600 runes）。
+	// ★ 2026-12-11 工单149 D线：只在展示层合并同源数字问题，docGateAgg 之外的
+	// Report.Hits / Counts / 三态全部原样（救援目标不能丢）。关档时 docRootCauseAgg 原样返回。
 	if len(docGateAgg) > 0 {
+		docGateAgg = docRootCauseAgg(docGateAgg)
 		shown, extra := docGateAgg, 0
 		if len(shown) > docGateAggShowMax {
 			extra = len(shown) - docGateAggShowMax
@@ -750,6 +753,74 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		warnings = append(warnings, clipRunes(fmt.Sprintf("文档门禁阻断：文档校验未通过，本次未交付（共 %d 处）：%s", len(docGateAgg), body), 600))
 	}
 	return capWarnings(warnings), fallback
+}
+
+// docRootCauseAggEnabled 展示层「按根因聚合」开关（默认开）。
+// `DOC_ROOT_CAUSE_AGG=0|off|false` ⇒ 回到逐 Hit 计数（工单 149 之前的行为）。
+// 只影响客户可见的拒绝文案，绝不改 Report.Hits / Counts / 三态——
+// docGateRescueTargets 要从 Hits 读目标，合并 Hits 会抹掉段 197 的救援。
+func docRootCauseAggEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_ROOT_CAUSE_AGG"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// docRootCauseAgg 把同一段里的「数字缺失 / 译文新增数字 / 产物数字未落齐」合成一条根因。
+//
+// 2026-12-11 工单149：同一处「65 万→50 万」在报告里被拆成 FID-01、SRC-02a、FID-07
+// 三条 P0，客户看到「共 4 处」却只有 2 个真问题，排查被误导。
+// 实现只处理 docGateAgg（展示层字符串），按「第 N 段」前缀分组：
+// 同段的「数字缺失」「译文新增源文没有的数字」合并为一条「数字不等价」；
+// 整篇层的「交付产物数字未落齐」并入它缺失数字所在的段（按数字字面量匹配）。
+// 输入顺序保持稳定，不涉及任何门禁判据。
+func docRootCauseAgg(items []string) []string {
+	if !docRootCauseAggEnabled() || len(items) < 2 {
+		return items
+	}
+	type group struct {
+		idx  int
+		line string
+	}
+	lineOf := func(s string) string {
+		if a := strings.Index(s, "第 "); a >= 0 {
+			if b := strings.Index(s[a:], " 段"); b > 0 {
+				return s[a : a+b+len(" 段")]
+			}
+		}
+		return ""
+	}
+	isNumeric := func(s string) bool {
+		return strings.Contains(s, "数字缺失") ||
+			strings.Contains(s, "译文新增源文没有的数字") ||
+			strings.Contains(s, "交付产物数字未落齐")
+	}
+	// 记录每个段号第一次出现数字类条目的下标；后续同段数字类合并进去。
+	seen := map[string]int{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !isNumeric(item) {
+			out = append(out, item)
+			continue
+		}
+		ln := lineOf(item)
+		if ln == "" {
+			out = append(out, item)
+			continue
+		}
+		if gi, ok := seen[ln]; ok {
+			// 合并细节：去掉「第 N 段 」前缀后拼到主条目，保留全部数字读数。
+			detail := strings.TrimSpace(strings.TrimPrefix(item, ln))
+			if detail != "" && !strings.Contains(out[gi], detail) {
+				out[gi] += "；" + detail
+			}
+			continue
+		}
+		seen[ln] = len(out)
+		out = append(out, item)
+	}
+	return out
 }
 
 // docGateAggShowMax 拒绝串里最多列出多少条 P0（超出写「另有 N 处未列出」，事实不丢）。

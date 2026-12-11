@@ -173,6 +173,16 @@ else
   FAILN=$((FAILN+1))
 fi
 
+# ★ 2026-12-11 工单149「译文意见统一能力批」四条线（工单 T20261211094902GWD 复盘）：
+#   A 数字契约贯穿全链（user 消息/逐段/复核 + 双向 NumberAudit + 确定性回填）；
+#   B 章节编号去行首假设（RTL 编号后置不再误报 STR-03）；
+#   C 降级态显式化 + 两套救援账本按有效调用记账；
+#   D 展示层按根因聚合（不动 Report.Hits，救援目标不丢）。
+run "12-11:A线数字契约与救援同源" ./internal/engine/ -run 'TestNumberContract|TestRescueAdoptionRejectsExtraNumber'
+run "12-11:B线章节编号去排版依赖" ./internal/translationqa/ -run 'TestHeadingNumber|TestPureNumberNotHeading|TestSTR03NoFalsePositiveWhenNumberMoved'
+run "12-11:C线降级态与账本保护" ./internal/engine/ -run 'TestEchoDoesNotConsumeLedger|TestRealFailureStillConsumes|TestDegradedGuardSwitchFallback|TestQualityTierCtx'
+run "12-11:D线展示层根因聚合" ./internal/engine/ -run 'TestSameNumberThreeHitsCollapseToOne|TestIndependentP0NotCollapsed|TestDocRootCauseAggSwitchFallback|TestAggregationDoesNotTouchReportHits'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

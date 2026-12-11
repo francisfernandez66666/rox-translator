@@ -219,12 +219,33 @@ func (e *Engine) rescueAllow(ctx context.Context, lang, src string) bool {
 	return segRescueLedger.get(segLedgerKey(ctx, lang, src)) < max
 }
 
+// rescueReasonIsNonCall 判断这次记账的成因是不是「没有真正拨出有效调用」。
+//
+// 2026-12-11 工单149 C线：弱模型处于冷却/回落时产物常是提示词回显，或压根没法拨；
+// 这类「尝试」过去也 `inc` 账本，于是三段回显就把账本烧光，真正能救的机会被浪费。
+// 账本语义收窄为「有效模型调用」：回显与降级跳过不计费，真拨了没改进仍计费。
+func (e *Engine) rescueReasonIsNonCall(ctx context.Context, reason string) bool {
+	if !rescueDegradedGuardEnabled(e) {
+		return false
+	}
+	switch reason {
+	case "isProseInstructionEcho", "capability_degraded":
+		observability.Info(ctx, "救援尝试未计入账本（非有效调用）", "reason", reason,
+			"ticket", llm.TicketIDFromCtx(ctx))
+		return true
+	}
+	return false
+}
+
 // rescueMark 记一次救援（真实拨了上游之后调用），并在耗尽时打**一行**读数 + 落 A2 行。
 //
 // 参数 reason 描述**这一次尝试的失败成因**；传空串表示"这一次拨成功了，只记账不记失败行"。
 // 为什么必须在"真拨了"之后调用：账本记的是**已花掉的调用**，提前记会把
 // "判据拦下没拨"也算成一次尝试，于是可救的段被自己的账本提前封死。
 func (e *Engine) rescueMark(ctx context.Context, lang, src, reason string) {
+	if e.rescueReasonIsNonCall(ctx, reason) {
+		return
+	}
 	max := segRescueMax()
 	if max == 0 {
 		return
@@ -266,6 +287,11 @@ func (e *Engine) docGateRescueAllow(ctx context.Context, lang, src string) bool 
 // docGateRescueMark 记一次 DocP0 真实调用，并落独立的失败台账。
 // 成功（reason 空）也计数，但不写失败行；耗尽与失败分别落库，供工单详情归因。
 func (e *Engine) docGateRescueMark(ctx context.Context, lang, src, reason string) {
+	// ★ 2026-12-11 工单149 C线：DocP0 段197就是被这条独立账本 3/3 耗尽的，
+	// 必须与硬闸账本同样豁免「非有效调用」，否则本线对本次驳回完全无效。
+	if e.rescueReasonIsNonCall(ctx, reason) {
+		return
+	}
 	max := docGateRescueMax()
 	if max == 0 {
 		e.rescueMark(ctx, lang, src, reason)

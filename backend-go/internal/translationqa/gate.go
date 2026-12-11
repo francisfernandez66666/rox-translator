@@ -109,7 +109,11 @@ var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t
 // 文档门禁用到的正则集合：标题编号、URL、中文残留、以及「6月/2个月」这类
 // 与希伯来语本地化表达等价的数字形态（normalizeNumberPair 用后三条做等价消解）。
 var (
-	reHeadingNumber = regexp.MustCompile(`^(\d+(?:\\?\.\d+)*)`)
+	// ★ 2026-12-11 工单149 B线：去掉 `^` 锚，章节编号可从标题行任意位置抽取。
+	// 希伯来语等 RTL 目标语里模型会把编号写在词后（בסיס פלטפורם 5.2 + ...），
+	// 旧的行首锚会把它判成「章节编号缺失」——那是排版假设错误，不是译文真丢编号。
+	// 只在 headingNumber 内用 isHeadingLine 守卫限定「标题行」，不放宽到正文任意数字。
+	reHeadingNumber = regexp.MustCompile(`(\d+(?:\\?\.\d+)*)`)
 	// ★ 2026-12-04 C2：`reCircled` 已删除——枚举标记的 rune 区间唯一事实源在 gate 包，
 	//   文档级改走 segGate.EnumerationAudit / EnumerationLabels，此处不再保留第二份。
 	reURL             = regexp.MustCompile(`https?://[^\s)]+`)
@@ -815,14 +819,43 @@ func str01Limit(srcLines int) int {
 	return n
 }
 
+// headingPositionFreeEnabled 章节编号「任意位置」抽取开关（默认开）。
+// `DOC_HEADING_POSITION_FREE=0|off|false` ⇒ 回到行首锚口径，STR-03 逐字节等价回退。
+// translationqa 是无 store 依赖的纯门禁包，此处沿用同包其它开关的纯 env 形态。
+func headingPositionFreeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_HEADING_POSITION_FREE"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// isHeadingLine 判断一行是不是 Markdown 标题行：含加粗标记 `**` 或以 `#` 开头。
+// 只按标记形态判断，不按语言——RTL/LTR 走同一条路，避免给任何语言开后门。
+func isHeadingLine(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.Contains(t, "**") || strings.HasPrefix(t, "#")
+}
+
 // headingNumber 从 Markdown 标题行抽取章节编号，如 **2.1 组件** → "2.1"。
+//
+// ★ 2026-12-11 工单149 B线：编号可位于标题行任意位置（RTL 排版会在词后出现）。
+// 守卫只放进标题行，不放宽到正文——正文里偶然出现的 5.2 不得被当成章节编号。
+// 关档时回到「整个标题行从行首抽」的旧行为（用 FindStringSubmatchIndex 判断位置 0）。
 func headingNumber(line string) string {
-	line = strings.ReplaceAll(line, "*", "")
-	m := reHeadingNumber.FindStringSubmatch(line)
-	if len(m) != 2 {
+	free := headingPositionFreeEnabled()
+	if free && !isHeadingLine(line) {
 		return ""
 	}
-	n := strings.ReplaceAll(m[1], `\.`, ".")
+	line = strings.ReplaceAll(line, "*", "")
+	idx := reHeadingNumber.FindStringSubmatchIndex(line)
+	if len(idx) != 4 {
+		return ""
+	}
+	if !free && idx[0] != 0 {
+		return "" // 关档：只认行首编号
+	}
+	n := strings.ReplaceAll(line[idx[2]:idx[3]], `\.`, ".")
 	// 纯数字（如源文的 761 碎片）不是章节编号，交给 SRC-01 判。
 	if !strings.Contains(n, ".") {
 		return ""

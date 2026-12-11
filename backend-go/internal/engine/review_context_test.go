@@ -21,7 +21,7 @@ func TestReviewBatchPromptCarriesContext(t *testing.T) {
 	trs := []string{"AI קונסטרוקציה", "יסוד קולקטיבי", "פרוטוקולים"}
 	ctxs := []string{"前文：角色智能体群 | 后文：评分模型", "前文：AI 搭建 | 后文：知识库", "前文：系统 | 后文：鉴权"}
 
-	withCtx := reviewBatchPrompt(srcs, trs, ctxs, "he", "")
+	withCtx := reviewBatchPrompt(srcs, trs, ctxs, "he", "", "")
 	// 只数"行首"的【语境】——通用指令里提到【语境】不算（那是说明不是数据行）。
 	n := 0
 	for _, line := range strings.Split(withCtx, "\n") {
@@ -37,7 +37,7 @@ func TestReviewBatchPromptCarriesContext(t *testing.T) {
 	}
 
 	// B3 fail-open：无语境时不得出现【语境】行，且与旧行为一致（无该标记）。
-	noCtx := reviewBatchPrompt(srcs, trs, nil, "he", "")
+	noCtx := reviewBatchPrompt(srcs, trs, nil, "he", "", "")
 	for _, line := range strings.Split(noCtx, "\n") {
 		if strings.HasPrefix(line, "【语境】") {
 			t.Fatalf("无语境时不应输出【语境】数据行（fail-open）：%s", line)
@@ -46,7 +46,7 @@ func TestReviewBatchPromptCarriesContext(t *testing.T) {
 }
 
 func TestReviewBatchPromptContextNotLeakedInstruction(t *testing.T) {
-	p := reviewBatchPrompt([]string{"共享底座"}, []string{"יסוד"}, []string{"邻段：价格"}, "he", "")
+	p := reviewBatchPrompt([]string{"共享底座"}, []string{"יסוד"}, []string{"邻段：价格"}, "he", "", "")
 	// 【语境】只作消歧，提示词必须明确"不要翻译它/不要写进译文"。
 	if !strings.Contains(p, "不要翻译它") || !strings.Contains(p, "不要把它") {
 		t.Fatalf("语境防泄漏指令缺失：%s", p)
@@ -54,7 +54,7 @@ func TestReviewBatchPromptContextNotLeakedInstruction(t *testing.T) {
 }
 
 func TestReviewInstructionIsWordAgnostic(t *testing.T) {
-	p := reviewBatchPrompt([]string{"任意词"}, []string{"tr"}, nil, "he", "")
+	p := reviewBatchPrompt([]string{"任意词"}, []string{"tr"}, nil, "he", "", "")
 	// B2：通用方法指令必须在；但不得列举 底座/搭建/接口 等具体词，也不得给希伯来语答案。
 	if !strings.Contains(p, "按目标语习惯的术语翻译") || !strings.Contains(p, "不要按源文字面直译") {
 		t.Fatal("缺少语境驱动的通用审校指令")

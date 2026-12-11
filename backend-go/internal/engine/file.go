@@ -859,6 +859,14 @@ func (e *Engine) translateSegmentWithContext(ctx context.Context, seg, targetLan
 		// 带着**同一份语境**再翻一次。这一腿的价值主要在语境（这一格属于哪张表、旁边写的是什么量级），
 		// 不在换模型；让一个配置项把整条腿静默关掉，会让「上下文重译」在日志上看起来像
 		// "这一单没有需要救的段"——那正是最难归因的读数（AGENTS §一·12）。
+		// ★ 2026-12-11 工单149 C线：降级档（复核冷却/回落）下不再用初翻模型接手高难重译——
+		// 弱模型这一枪产物多为回显或新错数，白烧账本还污染采纳链。直接判本段本轮不可用，
+		// 由调用方按原文回落并点名（客户可见面不变）。满能力档保持原回落行为逐字不变。
+		if qualityDegradedFromCtx(ctx) && rescueDegradedGuardEnabled(e) {
+			observability.Warn(ctx, "上下文重译：降级档跳过回落重试", "lang", targetLang,
+				"err", fmt.Sprint(err), "reason", "capability_degraded")
+			return "", false
+		}
 		observability.Warn(ctx, "上下文重译：复核模型不可用，回落初翻模型重试", "lang", targetLang, "err", fmt.Sprint(err))
 		v, err = e.SingleLangTranslate(cctx, seg, targetLang, nil, DetectSourceLang(seg), config.StageAIInitial)
 		if err != nil || strings.TrimSpace(v) == "" {
@@ -978,15 +986,22 @@ type ctxRetryTarget struct {
 //   - 其余检查项（非空／长度／回环／残留标记／术语遵循）要么上游已经拦过，要么重译无收益：
 //     把它们也收进来只会让"重译"在每条不合格段上白烧一次调用。
 //
-// 判据全部走 gate 的导出出口（NumbersPreserved／ScriptConsistent），阈值只有闸门那一份：
+// 判据全部走 gate 的导出出口（NumberAudit／ScriptConsistent），阈值只有闸门那一份：
 // 这里再写一对 0.15/0.10 就是第二把尺子（AGENTS §一·11）。
+// ★ 2026-12-11 工单149 A5：数字判据从 NumbersPreserved（只查「源有译无」）换成
+// NumberAudit（miss+extra 双向）——它与文档门禁 FID-01/SRC-02a 是同一把尺子，
+// 避免「救援腿判可用、门禁仍判死」的分裂。NumbersPreserved 的其余调用方（交付数字守卫）
+// 语义不同，保持单向不动。
 func ctxRetryProblem(lc, src, tr string) string {
 	if strings.TrimSpace(tr) == "" || strings.TrimSpace(src) == "" {
 		return ""
 	}
 	// 源文没有数字 ⇒ 数字判据恒真，跳过（长文档 200 段 × 多语种，正则也不是白跑的）。
-	if hasDigitRune(src) && !gate.NumbersPreserved(src, tr) {
-		return gate.CheckNumberKeep
+	if hasDigitRune(src) {
+		miss, extra := gate.NumberAudit(src, tr)
+		if len(miss) > 0 || len(extra) > 0 {
+			return gate.CheckNumberKeep
+		}
 	}
 	if !gate.ScriptConsistent(lc, src, tr) {
 		return gate.CheckScriptConsistency
@@ -1066,6 +1081,12 @@ func (e *Engine) retranslateMissingWithContext(ctx context.Context, lc string, t
 // 候选集由调用方一次算好，日志读数与真正重译用的是**同一份**清单
 // （两处各算一次会让"日志说 3 段、实际送 2 段"这种读数差重新长出来）。
 func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, texts []string, header string, maxSegs int, targets []ctxRetryTarget) map[string]string {
+	// ★ 2026-12-11 工单149 C线：复核腿处于冷却窗口时打降级档位。
+	// 这一档随 ctx 传到 862 的回落点——那里据此跳过「再用弱模型重试」，
+	// 也传到 1085 的账本标记，让回显/降级尝试不计入总额。
+	if rescueDegradedGuardEnabled(e) && e.reviewCooling() {
+		ctx = WithQualityTier(ctx, true)
+	}
 	out := map[string]string{}
 	if maxSegs <= 0 {
 		return out
@@ -1092,6 +1113,20 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		}
 		if !allowed {
 			continue
+		}
+		// ★ 2026-12-11 工单149 A6：降级档（复核腿冷却/回落）下金额/量级格走确定性换算，
+		// 不拨模型、不记账——弱模型接手只会回显或造新数，白烧账本。
+		// 满能力档保持原模型救援路径逐字不变（既有「缺失档换算值注入」诸锁继续有效）。
+		// 与交付面 translation_guard.go 的 deterministicNumericDelivery 同一个函数；
+		// 自证「换算结果双向数字等价」才采纳，防止确定性分支自己造出新数。
+		if qualityDegradedFromCtx(ctx) {
+			if det := deterministicNumericDelivery(tg.text); det != "" {
+				if miss, extra := gate.NumberAudit(tg.text, det); len(miss) == 0 && len(extra) == 0 {
+					// 不调 mark：确定性换算没有拨上游，账本记的是「有效模型调用」而非「救回的段」。
+					out[tg.text] = det
+					continue
+				}
+			}
 		}
 		tried++
 		// ★ 把"这一次要修的是什么形态"也带进提示词：只给语境不点名，模型往往照旧犯同一个错
@@ -1460,6 +1495,11 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	var glossaryProf *domain.Profile
 	glossaryLim := e.glossaryLimits("file")
 	qaSample := sampleTexts(texts, 2000)
+	// ★ 2026-12-11 工单149 A线：数字契约源文必须挂在本单语言循环之前（全语言可见）。
+	// 不能复用 translationqa.WithPromptConstraints 的载体——它只存约束句文本、不含源文；
+	// 也不能放进下面 `for _, lc := range finalLangs` 的 he 分支内，否则非 he 语言拿不到契约。
+	// 用全量 texts 而非 qaSample：文档中部段落（如「65–120 万」）可能不在 2000 字采样里。
+	ctx = WithNumberContractSource(ctx, texts)
 	if prof := e.glossaryProfile(ctx, e.tenantID(ctx), "file", qaSample, finalLangs, glossaryLim); prof != nil {
 		glossaryProf = prof
 	}
