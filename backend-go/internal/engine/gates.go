@@ -315,7 +315,9 @@ func (e *Engine) highfreqConsistencyCheck(ctx context.Context, lc, source string
 	var w []string
 	for _, c := range checks {
 		if !c.Pass {
-			w = append(w, fmt.Sprintf("%s %s", langLabel(lc), c.Detail))
+			// ★ 2026-12-10 方案 C2：语义统一属润色，只升 P1 进警告面、绝不阻断交付。
+			// 前缀把级别显式写给客户/QA，避免被当成硬闸失败。
+			w = append(w, fmt.Sprintf("%s [P1] %s", langLabel(lc), c.Detail))
 		}
 	}
 	return w
@@ -340,6 +342,64 @@ func (e *Engine) applySegmentGatesDetailed(ctx context.Context, langTranslations
 type docGateRescueHooks struct {
 	fetch  func(ctx context.Context, lc string, targets []ctxRetryTarget) map[string]string
 	commit func(ctx context.Context, lc, src, cand string)
+}
+
+// docGateSourcePathKey 是「本次文件工单的源 md 路径」在 ctx 里的载体键。
+// 门禁阶段本来拿不到文件路径，方案 A3 要求先临时写回、读回真产物再判 FID-07；
+// 只在 HandleFile 调门禁前注入，文本链/单测不注入 ⇒ 逐字保持旧行为。
+type docGateSourcePathKey struct{}
+
+// WithDocGateSourcePath 把源 md 路径交给本次门禁调用（只供 FID-07 临时写回用）。
+func WithDocGateSourcePath(ctx context.Context, path string) context.Context {
+	if path == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, docGateSourcePathKey{}, path)
+}
+
+func docGateSourcePathFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	p, _ := ctx.Value(docGateSourcePathKey{}).(string)
+	return p
+}
+
+// docGateProductText 构造「交付产物的文本形态」供 FID-07 判整篇数字守恒。
+// ★ 2026-12-10 方案 A3：优先用真实源 md + ApplyAlignedText 临时写回再读回——
+// 这是客户真正拿到的产物，专抓「逐段真值对、写回产物错」的脱钩（工单 148 seg26）。
+// 没有源路径时（离线 CLI/单测/文本链）退回"逐段交付形态按源序 join"：
+// deliveryTranslations 剥残渣 + FoldTranslationNewlines 折行，与写回链同源，
+// 保证 FID-07 在离线判据上仍可复现，但不会把结构数字误判为丢失。
+func docGateProductText(ctx context.Context, lc string, orderedSrc, orderedTr []string) string {
+	if len(orderedSrc) == 0 || len(orderedSrc) != len(orderedTr) {
+		return ""
+	}
+	raw := make(map[string]string, len(orderedSrc))
+	for i, s := range orderedSrc {
+		raw[s] = orderedTr[i]
+	}
+	if srcPath := docGateSourcePathFromCtx(ctx); srcPath != "" {
+		tmp, err := os.CreateTemp("", "docgate-product-*.md")
+		if err == nil {
+			name := tmp.Name()
+			tmp.Close()
+			defer os.Remove(name)
+			if werr := fileproc.ApplyAlignedText(".md", srcPath, name, raw); werr == nil {
+				if b, rerr := os.ReadFile(name); rerr == nil && len(b) > 0 {
+					return string(b)
+				}
+			} else {
+				observability.Warn(ctx, "FID-07 临时写回失败，退回逐段交付形态重建", "lang", lc, "error", werr.Error())
+			}
+		}
+	}
+	delivered := deliveryTranslations(lc, raw)
+	lines := make([]string, len(orderedSrc))
+	for i, s := range orderedSrc {
+		lines[i] = fileproc.FoldTranslationNewlines(delivered[s])
+	}
+	return strings.Join(lines, "\n")
 }
 
 // applySegmentGatesDetailedRetry 是 applySegmentGatesDetailed 的实现体（★ 2026-12-08 ②）。
@@ -498,7 +558,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						"%s 第 %d 段枚举序号缺失且无法自动回贴，已按原文保留", langLabel(lc), i+1))
 				}
 				if changed {
-					docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+					docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 					docGateTouched = true
 				}
 			}
@@ -578,7 +638,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					// 无论本轮是否采纳都按最新译文重跑：采纳了要确认真的没复发（也可能引出新 P0），
 					// 一条都没采纳也要重跑，让下一轮基于最新报告重新抽句——复核模型是随机的，
 					// 同一行连试三次是 owner 明确要的口径（「重试三次」），不是"同样输入必然同样结果"。
-					docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+					docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 					if adopted > 0 {
 						observability.Info(ctx, "文档门禁定点重译", "lang", lc, "round", round,
 							"candidates", len(targets), "adopted", adopted, "mark", ctxRetryMarker)
@@ -632,7 +692,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 				}
 			}
 			// ★ 2026-12-08 ③：终跑用带 ack 的同一条判据；acked 行不再参与行级项。
-			docReport = translationqa.RunDocumentAckWithPolicy(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+			docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 			blockedAt := make([]int, 0, 2)
 			for _, h := range docReport.Hits {
 				prefix := "文档门禁警告"

@@ -765,6 +765,51 @@ func (e *Engine) translateSegmentMinimal(ctx context.Context, seg, lc string) (s
 // "编的是不是本棵工作树"只能靠一个被运行期真正引用的字符串常量。
 const ctxRetryMarker = "CTX_RETRY_SEG_RESCUE_V1"
 
+// deliveryUntranslatedNotesEnabled 交付说明节的策略开关（方案 D3）。
+// 档位：env `DELIVERY_UNTRANSLATED_NOTES` ＞ system_config.delivery_untranslated_notes ＞ 开。
+// 默认保持现状（追加「未译出内容」节）；设 0/off/false/no 只停追加，不假装未译出已译出。
+func (e *Engine) deliveryUntranslatedNotesEnabled() bool {
+	parse := func(v string) (bool, bool) {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "off", "false", "no":
+			return false, true
+		case "1", "on", "true", "yes":
+			return true, true
+		default:
+			return true, false
+		}
+	}
+	if v := os.Getenv("DELIVERY_UNTRANSLATED_NOTES"); v != "" {
+		if on, ok := parse(v); ok {
+			return on
+		}
+	}
+	if e != nil && e.St != nil {
+		if v, err := e.St.GetConfig("delivery_untranslated_notes"); err == nil && v != "" {
+			if on, ok := parse(v); ok {
+				return on
+			}
+		}
+	}
+	return true
+}
+
+// withHighfreqFirstPass 在文件链首翻前建高频词表并注入 ctx（方案 C1a）。
+// 只在 pro 模式（非 fast）建——fast 模式本来就没复核腿，首翻词表统一没有下游消费，
+// 白烧一次模型调用。BuildHighfreqTermTable 内部拨一次模型（用户已拍板接受该开销）。
+// 返回的 ctx 覆盖本语言的批量首翻与后续复核，确保"首翻看到的表"与"复核看到的表"是同一份。
+func (e *Engine) withHighfreqFirstPass(ctx context.Context, texts []string, lc string, fast bool) context.Context {
+	if fast || !highfreqFirstPassEnabled() {
+		return ctx
+	}
+	gc := e.newGateCtx(ctx)
+	tbl := e.BuildHighfreqTermTable(ctx, texts, lc, &gc)
+	if len(tbl.terms) == 0 {
+		return ctx // 无高频术语 ⇒ 逐字不加，行为与改造前一致
+	}
+	return withHighfreqTerms(ctx, tbl)
+}
+
 // buildSegmentContext 为第 idx 段拼「语境参考」：表头 ＋ 前后各两段（去重、限长）。
 //
 // 为什么带**邻段**而不只带表头：失败的多是表格 cell，光有表头读不出这一格是什么量级；
@@ -1669,7 +1714,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					// ★ 品牌保护（2026-09-10）：把该语言源文中的品牌名替换为规定译法，
 					//   使模型输出 ROX 而非音译 Киджиш；返回的 batch 仍按原 needTexts 索引对应。
 					protSrc, _ := protectSourceByLang(needTexts, brandTermsAll[lc])
-					batch := e.BatchTranslateOpts(ctx, protSrc, lc, adaptiveBatchSize(protSrc, imgSegCap, 6000),
+					// ★ 2026-12-10 方案 C1a：首翻前建高频词表并注入（同一份供后续复核消费）。
+					ctxHF := e.withHighfreqFirstPass(ctx, needTexts, lc, fast)
+					batch := e.BatchTranslateOpts(ctxHF, protSrc, lc, adaptiveBatchSize(protSrc, imgSegCap, 6000),
 						// ★B3：段回调升级为「进度+逐段 segment_done」；gidx=needModelIdx 将批下标映射回
 						// texts 全局段号（事件带原始源文而非品牌保护后的 protSrc，保证前端行对得上号）
 						se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, needModelIdx),
@@ -1677,7 +1724,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						BatchOptions{HeaderContext: fileHeaderCtx, LiteralOCR: ocrSourced, Glossary: glossaryProf.TermsFor(lc, glossaryLim.MaxTerms), GlossaryLabel: glossaryProf.DisplayLabel(), PromptConstraint: translationqa.PromptConstraintsFromCtx(ctx), BrandConstraint: translationqa.BrandPromptConstraintFromCtx(ctx)})
 					// ★ pro 模式批量审校：本块一次 LLM 调用逐条修正，失败/不符原样保留
 					if !fast {
-						batch = e.reviewBatchSafe(ctx, protSrc, batch, lc,
+						batch = e.reviewBatchSafe(ctxHF, protSrc, batch, lc,
 							func(done, total int) { prog("file_translate|校对|"+lc, done, total) })
 					}
 					for i, idx := range needModelIdx {
@@ -1724,7 +1771,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				sendTexts[i] = texts[idx]
 			}
 			protSrc, _ := protectSourceByLang(sendTexts, brandTermsAll[lc])
-			batch := e.BatchTranslateOpts(ctx, protSrc, lc, adaptiveBatchSize(protSrc, imgSegCap, 6000),
+			// ★ 2026-12-10 方案 C1a：同上，首翻前建表注入。
+			ctxHF := e.withHighfreqFirstPass(ctx, sendTexts, lc, fast)
+			batch := e.BatchTranslateOpts(ctxHF, protSrc, lc, adaptiveBatchSize(protSrc, imgSegCap, 6000),
 				// ★B3：同 KB 路径——进度 + 逐段 segment_done（sendIdx 映射回全局段号/原始源文）
 				se.batchCB(lc, func(done, total int) { prog("file_translate|初翻|"+lc, done, total) }, sendIdx),
 				// ★ P5：表头语境（同上）
@@ -2125,7 +2174,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			e.recordRescueReviewEval(rctx, src, cand, lc) // 签名 (ctx, src, tr, lc)
 		},
 	}
-	segWs, docGateFallback := e.applySegmentGatesDetailedRetry(ctx, langTranslations, true, texts, fileHeaderCtx, docGateHooks)
+	// ★ 2026-12-10 方案 A3：把源 md 路径交给文档门禁，FID-07 才能对「真实临时写回产物」判整篇数字守恒。
+	// 没有注入时门禁退回逐段交付形态重建，文本链与单测行为不变。
+	gateCtxWithSource := WithDocGateSourcePath(ctx, mdAlignPath)
+	segWs, docGateFallback := e.applySegmentGatesDetailedRetry(gateCtxWithSource, langTranslations, true, texts, fileHeaderCtx, docGateHooks)
 	gateWarnings = append(gateWarnings, segWs...)
 	// ★ 2026-12-04 C3：文档门禁「修不了就按原文交付」的段必须计入未译出——
 	//   否则客户看到的是「全都译了」，而正文里夹着一行中文（AGENTS §19 族一最坏形态）。
@@ -2323,6 +2375,12 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	// 追加失败只出声＋进 gate_warnings，不判死：译文已落盘，不能因为一节附注没写上把整单打成失败。
 	appendUntranslatedNotes := func(lc, p string, notes []fileproc.UntranslatedItem) {
 		if len(notes) == 0 {
+			return
+		}
+		// ★ 2026-12-10 方案 D3：客户"删附录"指的是这一节，不是译文正文。
+		// 关掉只停追加、不修改译文，也不假装未译出已译出；票面仍记账，便于对账。
+		if !e.deliveryUntranslatedNotesEnabled() {
+			gateWarnings = append(gateWarnings, fmt.Sprintf("%s 有 %d/%d 段未译出；按交付策略开关未在文末追加说明节", config.LangNames[lc], len(notes), len(texts)))
 			return
 		}
 		if nerr := fileproc.AppendUntranslatedNotes(p, notes); nerr != nil {
@@ -2523,7 +2581,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				// 那一节必须追加在 .md 写完之后（追加到一个还不存在的文件上＝整节静默丢失，
 				// 而"客户看不见哪些行没翻"正是裁决 7 要消灭的形态）。写失败只出声不判死：
 				// 译文与图都已到货，不能因为一节附注没写上就把整单打成失败。
-				if uerr := fileproc.AppendUntranslatedNotes(imgPath, unresolved); uerr != nil {
+				if !e.deliveryUntranslatedNotesEnabled() {
+					// 策略性关闭（客户"删附录"）与失败退化是两件事：前者记账、后者告警。
+					gateWarnings = append(gateWarnings, fmt.Sprintf("%s 有 %d 项未译出；按交付策略开关未在文末追加说明节", config.LangNames[lc], len(unresolved)))
+				} else if uerr := fileproc.AppendUntranslatedNotes(imgPath, unresolved); uerr != nil {
 					observability.Warn(ctx, "图片交付文档「未译出内容」一节追加失败", "lang", lc, "error", uerr.Error())
 					// ★ 出声必须同块记账（file_delivery_honesty_gate_test.go 那条闸判的红）：
 					//   这一节是客户在交付面上**唯一**能看见"哪几行没翻"的载体，它没写上＝退化，
@@ -3088,7 +3149,18 @@ func (e *Engine) reviewBatchSafe(ctx context.Context, sources, translations []st
 	if onDone != nil {
 		onDone(0, len(translations))
 	}
-	rev := e.ReviewTranslationBatch(llm.WithUsageStage(ctx, llm.UsageStageFileReview), srcs, tgts, lang, config.StageReview)
+	// ★ 2026-12-10 方案 B1：给批量复核注入逐段语境，让推理档模型用邻段消歧 IT 常用词。
+	// 用本批 sources 构造邻近参考（buildSegmentContext 现成：前后各两段、限长），
+	// header 传空（文件链表头已在首翻 sysBatch 里注入，复核侧重点在邻段）。
+	reviewCtx := ctx
+	if !reviewContextDisabled() && len(srcs) > 0 {
+		contexts := make([]string, len(srcs))
+		for i := range srcs {
+			contexts[i] = buildSegmentContext(srcs, i, "")
+		}
+		reviewCtx = WithReviewBatchContext(ctx, contexts)
+	}
+	rev := e.ReviewTranslationBatch(llm.WithUsageStage(reviewCtx, llm.UsageStageFileReview), srcs, tgts, lang, config.StageReview)
 	out := make([]string, len(translations))
 	copy(out, translations)
 	for j, i := range idxs {

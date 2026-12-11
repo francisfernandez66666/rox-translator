@@ -3,7 +3,7 @@
   "baseline": "he-3",
   "adversarial_set": "he-6",
   "other_versions_supplied": false,
-  "assertion_count": 23,
+  "assertion_count": 24,
   "authority": {
     "glossary_unique_translation": "translation_system_final",
     "brand_proper_noun": "knowledge_base",
@@ -16,15 +16,27 @@
     "FID-03_ratio_denominator": "target_chars / source_nonblank_nonmarkup_chars",
     "FID-04_length_ratio": {
       "calibration": "he-3 n=96 min=2.000 p05=2.412 median=3.239 p95=4.442 max=5.476",
-      "interval": [2.0, 5.5],
+      "interval": [
+        2.0,
+        5.5
+      ],
       "severity": "P1",
       "note": "he-3 全部 96 行落在区间内；原 0.6–1.4 区间作废"
     }
   },
   "gate_states": {
-    "PASS": {"exit_code": 0, "condition": "no TRANS P0 and no TRANS P1"},
-    "WARN": {"exit_code": 1, "condition": "TRANS P1 or manual review item"},
-    "BLOCK": {"exit_code": 2, "condition": "any TRANS P0 or any UNDETERMINED"}
+    "PASS": {
+      "exit_code": 0,
+      "condition": "no TRANS P0 and no TRANS P1"
+    },
+    "WARN": {
+      "exit_code": 1,
+      "condition": "TRANS P1 or manual review item"
+    },
+    "BLOCK": {
+      "exit_code": 2,
+      "condition": "any TRANS P0 or any UNDETERMINED"
+    }
   },
   "runtime": {
     "source_class_effect": "archive_only_no_state_change",

@@ -70,13 +70,16 @@ type SourceRegistry struct {
 // SourceAnomaly 一个已登记的源文/导出异常。
 type SourceAnomaly struct {
 	ID             string `json:"id"`              // 登记表编号，如 SA-04
-	Line           any    `json:"line"`            // 行号或 global/chapter-6
+	Line           any    `json:"line"`            // 行号或 global/chapter-6（只作日志/点名，不作判据）
 	SourcePattern  string `json:"source_pattern"`  // 源文形态
 	ExpectedTarget string `json:"expected_target"` // 译文必须保留的语义形态说明
 	He3Observed    string `json:"he3_observed,omitempty"`
 	Status         string `json:"status"` // preserved 或 VIOLATION
 	Assertion      string `json:"assertion,omitempty"`
 	Severity       string `json:"severity,omitempty"`
+	// ★ 2026-12-10 方案 D1：动态判据的机器可读形态。line 只用于点名，
+	// 真正判命中只看 MatchKind + SourcePattern，位置变化不影响判据。
+	MatchKind string `json:"match_kind,omitempty"`
 }
 
 // RegressionCases 是 he-3 基线与 he-6 反例的回归标注。

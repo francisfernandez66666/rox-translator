@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -142,6 +143,32 @@ func (t HighfreqTermTable) PromptBlock() string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// FirstPassPromptBlock 返回注入**批量首翻**提示词的文本段（硬措辞，区别于复核的"建议"）。
+// ★ 2026-12-10 方案 C1b：同一术语在本文档里从头到尾必须一个译法——首翻阶段就分叉，
+// 复核阶段再统一已经晚了（工单 148 的"底座"三段三译就是这么来的）。
+func (t HighfreqTermTable) FirstPassPromptBlock() string {
+	if len(t.terms) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("本批高频术语必须始终使用同一译法（整篇一致，不得前后换词）：\n")
+	for _, tm := range t.terms {
+		// 首翻不给"或"备选：给了备选就等于允许分叉。
+		b.WriteString(fmt.Sprintf("- %s → %s\n", tm.Source, tm.Target))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// highfreqFirstPassEnabled 首翻高频词注入开关（默认开）。
+// DOC_HIGHFREQ_FIRST=0 ⇒ 首翻不建表不注入（回到每批独立翻译的旧行为）。
+func highfreqFirstPassEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_HIGHFREQ_FIRST"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
 }
 
 // BuildHighfreqTermTable 构建高频词统一译法表：

@@ -1133,9 +1133,16 @@ func isSymbolGarbageOp(r rune) bool {
 // 的典型成分，收进来就等于给真残渣发豁免（现网那条 `（） =；=-×；30` 正是靠 `；` 落回剥离支）。
 func numericTail(tail []rune) bool {
 	hasDigit := false
-	for _, r := range tail {
+	for i, r := range tail {
 		if unicode.IsDigit(r) {
 			hasDigit = true
+			continue
+		}
+		// ★ 2026-12-10 方案 A2（工单 148 seg26）：源文导出转义 `80%\+` 被模型照抄到译文，
+		// 反斜杠不在数字族里 ⇒ numericTail=false ⇒ 整段 `80%\+` 被当符号残渣剥掉，
+		// 客户拿到 `ירידה של`。反斜杠只是 Markdown 转义标记，不是残渣内容；
+		// 只在它紧跟数字族字符时放行，真正的 `（） =；=-×；30` 仍因 `；` 落回剥离支。
+		if r == '\\' && i+1 < len(tail) && isNumericTailRune(tail[i+1]) {
 			continue
 		}
 		if !isNumericTailRune(r) {

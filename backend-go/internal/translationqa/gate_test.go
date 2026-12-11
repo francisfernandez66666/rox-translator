@@ -247,8 +247,8 @@ func TestTitleFidelityLayered(t *testing.T) {
 // TestConfigAndRegressionsLoaded 验证六份开工产物已编进二进制且口径一致。
 func TestConfigAndRegressionsLoaded(t *testing.T) {
 	cfg, reg := Config(), RegressionSnapshot()
-	if cfg.AssertionCount != 23 {
-		t.Fatalf("断言数应为 23，实际 %d", cfg.AssertionCount)
+	if cfg.AssertionCount != 24 {
+		t.Fatalf("断言数应为 24（23 条 + FID-07 交付产物数字守恒），实际 %d", cfg.AssertionCount)
 	}
 	if cfg.Baseline != "he-3" || reg.Baseline != "he-3" {
 		t.Fatalf("基线口径不一致：config=%s regressions=%s", cfg.Baseline, reg.Baseline)

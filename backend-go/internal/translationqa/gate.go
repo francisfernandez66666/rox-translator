@@ -13,6 +13,7 @@ package translationqa
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -20,6 +21,17 @@ import (
 
 	segGate "translator/internal/gate"
 )
+
+// docFID07Disabled FID-07 的 kill-switch（默认开）。
+// `DOC_FID07_PRODUCT=0|off|false` ⇒ 整条断言不跑，回到"产物数字只 WARN 不阻断"的旧行为。
+// 只退新增腿，不动 FID-01/SRC-02a 任何逐段数字判据。
+func docFID07Disabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_FID07_PRODUCT"))) {
+	case "0", "off", "false":
+		return true
+	}
+	return false
+}
 
 // 断言编号常量：报告里直接用这些字面量，调用方不需要再抄一份。
 const (
@@ -43,6 +55,7 @@ const (
 	idFID04  = "FID-04"
 	idFID05  = "FID-05"
 	idFID06  = "FID-06"
+	idFID07  = "FID-07" // ★ 2026-12-10：交付产物数字守恒（整篇产物层，区别于逐段的 FID-01/SRC-02a）
 	idDEL01  = "DEL-01"
 	idDEL02  = "DEL-02"
 	idDEL03  = "DEL-03"
@@ -237,9 +250,23 @@ func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report 
 	return RunDocumentAckWithPolicy(source, translation, lang, ack, BaselinePolicy())
 }
 
-// RunDocumentAckWithPolicy 是文档门禁唯一的判据体。
-// policy 决定品牌条目；其余 22 条断言与 ack 语义与旧函数逐字相同。
+// RunDocumentAckWithPolicy 旧签名的门禁入口（离线 CLI / 单测 / 既有夹具全部走这里）。
+// ★ 2026-12-10（方案 A3）：productText 不进这个签名——Go 没有可选参数，改签名要动 8 个
+// 调用点并破坏夹具。它委托 runDocumentCore 并传空 productText ⇒ FID-07 不跑，行为逐字不变。
 func RunDocumentAckWithPolicy(source, translation, lang string, ack map[int]bool, p BrandPolicy) *Report {
+	return runDocumentCore(source, translation, "", lang, ack, p)
+}
+
+// RunDocumentAckWithProduct 是文件链专用入口：多传一份 productText（写回后的整篇交付产物）。
+// 只有它跑 FID-07（交付产物数字守恒）——专抓「逐段真值对、写回产物错」的脱钩。
+// 引擎侧 3 处调用点改用本函数；其余 5 处保持旧函数不动。
+func RunDocumentAckWithProduct(source, translation, productText, lang string, ack map[int]bool, p BrandPolicy) *Report {
+	return runDocumentCore(source, translation, productText, lang, ack, p)
+}
+
+// runDocumentCore 文档门禁唯一判据体。
+// productText 为空 ⇒ 跳过 FID-07（逐字等价于改造前）；非空 ⇒ 追加产物级数字守恒断言。
+func runDocumentCore(source, translation, productText, lang string, ack map[int]bool, p BrandPolicy) *Report {
 	_ = loadAll()
 	if p.entries == nil {
 		p = BaselinePolicy() // 零值等价于基线，防止夹具漏传 policy 时静默丢判据
@@ -527,10 +554,40 @@ func RunDocumentAckWithPolicy(source, translation, lang string, ack map[int]bool
 			Detail: fmt.Sprintf("链接 源=%d 译=%d", len(srcURLs), len(trURLs)), Action: "回填丢失链接"})
 	}
 
-	// DEL-02：源文占位归 SOURCE，不阻断。
+	// DEL-02：源文占位归 SOURCE，不阻断。行号现读，不再写死 "83"。
 	for _, a := range registryData.Entries {
-		if a.ID == "SA-01" && strings.Contains(source, "（待画）") {
-			r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: "83", Pattern: a.SourcePattern, Owner: registryData.Owner})
+		if a.MatchKind != "placeholder_wait_draw" {
+			continue
+		}
+		if idx := lineIndex(srcLines, a.SourcePattern); idx >= 0 {
+			already := false
+			for _, si := range r.SourceIssues {
+				if si.ID == a.ID && si.Line == fmt.Sprint(idx+1) {
+					already = true
+					break
+				}
+			}
+			if !already {
+				r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: fmt.Sprint(idx + 1),
+					Pattern: a.SourcePattern, Owner: registryData.Owner})
+			}
+		}
+	}
+
+	// ★ 2026-12-10 方案 A1：FID-07 交付产物数字守恒。
+	// 只在本函数被 RunDocumentAckWithProduct 传入 productText 时跑；离线 CLI/单测传空串跳过。
+	// 复用与 FID-01 同一把数字尺子 segGate.NumberAudit（剥转义/千分位/量级词/多重集），
+	// 不另写正则、不调 NumberPairUsable（bool 不带 missing 明细）。
+	// 专抓「逐段真值对、写回产物错」——工单 148 seg26 真值有 80%+ 而交付文件没有的形态。
+	if !docFID07Disabled() && strings.TrimSpace(productText) != "" {
+		// 标题编号骨架（`**0****6****` → `06`）是结构不是数值；逐段 FID-01 遇不到（标题
+		// 不在译文 span 里），但整篇判会撞上。用与本文件标题保真同一把 stripHeadingMarkup
+		// 先剥标记，避免把结构数字当成"产物丢数"误报（施工实测：本例 missing=[0] 假阳性）。
+		srcForAudit := stripHeadingMarkup(source)
+		prodForAudit := stripHeadingMarkup(productText)
+		if missing, _ := segGate.NumberAudit(srcForAudit, prodForAudit); len(missing) > 0 {
+			r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: "交付产物数字未落齐：" + strings.Join(missing, ","), Action: "核对写回链，回填缺失数字"})
 		}
 	}
 
@@ -590,9 +647,95 @@ func finalize(r *Report) *Report {
 	return r
 }
 
-// checkSourceAnomalies 执行源文异常保真断言。登记表是唯一口径来源。
+// checkSourceAnomalies 执行源文异常保真断言。
+// ★ 2026-12-10 方案 D1/D2：去行号硬编码——按行**内容形态**匹配（原 case 83/95/97/192/1
+// 只在固定行触发，实测把（待画）挪到第 2 行则 state=PASS 零命中，是"过 fixture 不过能力"）。
+// kill-switch DOC_SOURCE_ANOMALY_DYNAMIC=0 ⇒ 走 checkSourceAnomaliesLegacy 旧 switch（字节级回退）。
 func checkSourceAnomalies(r *Report, i int, src, tr string) {
 	line := i + 1
+	if sourceAnomalyLegacy() {
+		checkSourceAnomaliesLegacy(r, line, src, tr)
+		return
+	}
+	// ★ 登记表是唯一口径来源：按 match_kind + 行内容判，line 只用于报告点名。
+	for _, a := range registryData.Entries {
+		if !registryAnomalyMatches(a, src, tr) {
+			continue
+		}
+		id, severity, detail, action := a.Assertion, a.Severity, "", ""
+		switch a.MatchKind {
+		case "placeholder_wait_draw":
+			// D2：译文空/中文残留 ⇒ TRANS P1；译出含义 ⇒ SOURCE 归档，不阻断。
+			if strings.TrimSpace(tr) == "" || strings.Contains(tr, "（待画）") {
+				r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P1",
+					Detail: "源文占位说明（待画）未译出", Action: "按源文含义译出占位说明，不补写实质内容"})
+			} else if strings.Contains(tr, "ממתין לאיור") || strings.Contains(tr, "בקשה לציור") {
+				r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: fmt.Sprint(line), Pattern: a.SourcePattern,
+					Owner: registryData.Owner, Severity: "P1"})
+			}
+		case "empty_heading_named":
+			id, detail, action = idSRC01, "源文空标题被补写", "保持空标题"
+			r.Hits = append(r.Hits, Hit{ID: id, Class: "TRANS", Line: line, Severity: severity,
+				Detail: detail, Action: action})
+			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: line, Severity: severity,
+				Detail: "译文补写了源文没有的小节内容", Action: "删除补写内容"})
+		case "fragmented_761":
+			if strings.Contains(tr, "6.1") && !strings.Contains(tr, "761") {
+				r.Hits = append(r.Hits, Hit{ID: id, Class: "TRANS", Line: line, Severity: severity,
+					Detail: "源文 761 被改写成 6.1", Action: "回填 761"})
+			}
+		case "transliterated_brand_title":
+			r.Hits = append(r.Hits, Hit{ID: id, Class: "TRANS", Line: line, Severity: severity,
+				Detail: "标题含音译品牌写法", Action: "按知识库回填品牌原样写法"})
+		}
+	}
+}
+
+// registryAnomalyMatches 判断某条登记表异常是否命中本行的**内容形态**。
+// 行号不在判据里——这是 D1 去行号化的核心；title_0901_copy 交给 checkTitleFidelity，
+// 这里刻意返回 false，避免两把尺子对同一形态重复记账。
+func registryAnomalyMatches(a SourceAnomaly, src, tr string) bool {
+	switch a.MatchKind {
+	case "placeholder_wait_draw":
+		return strings.Contains(src, "（待画）")
+	case "fragmented_761":
+		return hasFragmented761(src)
+	case "transliterated_brand_title":
+		return strings.Contains(tr, "רוקס") || strings.Contains(tr, "ליד־איי")
+	case "empty_heading_named":
+		num := registryHeadingNumber(a.SourcePattern)
+		if num == "" {
+			return false
+		}
+		bare := strings.Trim(strings.ReplaceAll(stripHeadingMarkup(src), num, ""), " .*:：*-")
+		return bare == "" && strings.TrimSpace(stripHeadingMarkup(tr)) != ""
+	default:
+		return false
+	}
+}
+
+// registryHeadingNumber 从 source_pattern（如 "空标题 3.5"）里取编号，供空标题形态匹配。
+func registryHeadingNumber(pattern string) string {
+	var b strings.Builder
+	seenDigit := false
+	for _, r := range pattern {
+		if (r >= '0' && r <= '9') || r == '.' {
+			b.WriteRune(r)
+			if r >= '0' && r <= '9' {
+				seenDigit = true
+			}
+		} else if seenDigit {
+			break
+		}
+	}
+	if !seenDigit {
+		return ""
+	}
+	return strings.Trim(b.String(), ".")
+}
+
+// checkSourceAnomaliesLegacy 是方案 D1 的逐字回退分支（原 4 个 case 原样保留）。
+func checkSourceAnomaliesLegacy(r *Report, line int, src, tr string) {
 	switch line {
 	case 83:
 		if strings.Contains(src, "（待画）") {
@@ -613,13 +756,20 @@ func checkSourceAnomalies(r *Report, i int, src, tr string) {
 			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0", Detail: "源文 761 被改写成 6.1", Action: "回填 761"})
 		}
 	case 1:
-		// 标题的 0901 副本保真已移到 checkTitleFidelity（按行内容定位，不再硬编码第 1 行）。
-		// DEL-03：标题已切目标语但品牌被音译，按 P1 提示；P0 由 TERM-03 负责。
 		if strings.Contains(tr, "רוקס") || strings.Contains(tr, "ליד־איי") {
 			r.Hits = append(r.Hits, Hit{ID: idDEL03, Class: "TRANS", Line: line, Severity: "P1",
 				Detail: "标题含音译品牌写法", Action: "按知识库回填品牌原样写法"})
 		}
 	}
+}
+
+// sourceAnomalyLegacy 开关：DOC_SOURCE_ANOMALY_DYNAMIC=0 ⇒ 回退到行号硬编码旧行为。
+func sourceAnomalyLegacy() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_SOURCE_ANOMALY_DYNAMIC"))) {
+	case "0", "off", "false":
+		return true
+	}
+	return false
 }
 
 // checkTitleFidelity 校验标题里的「0901 副本」源文异常是否被保真。

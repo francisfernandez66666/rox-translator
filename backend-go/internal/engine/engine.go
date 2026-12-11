@@ -2872,6 +2872,19 @@ func (e *Engine) BatchTranslate(ctx context.Context, texts []string, targetLang 
 	return results
 }
 
+// firstPassHighfreqNote 从 ctx 取首翻前建好的高频词表，产出硬措辞提示段。
+// 未注入（非文件链/单测/CLI）返回空串 ⇒ 提示词与改造前逐字相同，不波及即时翻译链。
+func firstPassHighfreqNote(ctx context.Context) string {
+	if !highfreqFirstPassEnabled() {
+		return ""
+	}
+	note := highfreqTermsFromCtx(ctx).FirstPassPromptBlock()
+	if note == "" {
+		return ""
+	}
+	return "\n" + note
+}
+
 // BatchTranslateOpts 与 BatchTranslate 同一条实现，额外接受可选上下文（★ 2026-10-28 P5 表头上下文）。
 //
 // 为什么新开一口而不是给 BatchTranslate 加参数：50+ 处调用点里只要有一处传错，
@@ -3088,6 +3101,9 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 		opts.PromptConstraint +
 		// ★ 2026-12-09：品牌专名硬要求必须进批量首翻，否则门禁判 P0 的模型从未被教过。
 		opts.BrandConstraint +
+		// ★ 2026-12-10 方案 C1b：高频词统一要求进首翻（此前只在复核腿"建议"统一，
+		// 源头分叉后复核来不及修——工单 148 的"底座"三段三译）。空表逐字不加。
+		firstPassHighfreqNote(ctx) +
 		"\n请按编号逐条翻译用户消息中的条目，用 <sN>...</sN> 包裹每条翻译结果："
 
 	// ★ 2026-10-28 计价与成本批：先查译文记忆（A 进程内 + B 跨单库表），只把**未命中**的段送模型。
@@ -4137,7 +4153,12 @@ func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translatio
 			case <-ctx.Done():
 				return // 请求取消：不再开新批，已开的批自己收尾
 			}
-			e.reviewBatchChunk(ctx, sources[s:e2], out[s:e2], targetLang, stage)
+			// ★ 2026-12-10 方案 B1：语境参考按批切片，与主调 sources 下标严格对齐。
+			var batchCtx []string
+			if allCtx := reviewBatchContextsFromCtx(ctx); len(allCtx) == len(sources) {
+				batchCtx = allCtx[s:e2]
+			}
+			e.reviewBatchChunk(ctx, sources[s:e2], out[s:e2], batchCtx, targetLang, stage)
 		}(start, end, start/maxN)
 	}
 	wg.Wait()
@@ -4183,12 +4204,13 @@ func reviewBatchStagger() time.Duration {
 // **整批失败拆半重跑**，都需要"同一套提示词/预算/采纳判据"在更小的粒度上再跑一次。
 // 若把这三件事写进 ReviewTranslationBatch 的循环体，就会长出第二份 prompt 与第二份采纳判据
 // （AGENTS §一·11 多把尺子）。
-func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out []string, targetLang, stage string) {
-	e.reviewBatchChunkDepth(ctx, sources, out, targetLang, stage, 0)
+func (e *Engine) reviewBatchChunk(ctx context.Context, sources, out, contexts []string, targetLang, stage string) {
+	e.reviewBatchChunkDepth(ctx, sources, out, contexts, targetLang, stage, 0)
 }
 
 // reviewBatchChunkDepth 是拆半递归的本体；depth 只用来封顶，不改变判据。
-func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out []string, targetLang, stage string, depth int) {
+// contexts 是本批逐段语境（与 sources 对齐），拆半时按同样中点切——语境跟着段走，不错位。
+func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contexts []string, targetLang, stage string, depth int) {
 	culture := ""
 	if tid := tenant.FromContext(ctx); tid > 0 {
 		culture = e.cultureBlockFor(ctx, tid, targetLang, strings.Join(sources, "\n"))
@@ -4207,7 +4229,7 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out []strin
 		}
 		culture += hfBlock
 	}
-	messages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(sources, out, targetLang, culture)}}
+	messages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(sources, out, contexts, targetLang, culture)}}
 	base, key, model := e.resolveModel(ctx)
 	dialedStage := false
 	if b2, k2, m2, ok := e.resolveStageModel(ctx, stage); ok {
@@ -4231,8 +4253,13 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out []strin
 			observability.Warn(ctx, "批量审校整批失败，拆半重跑",
 				"reason", reason, "lang", targetLang, "stage", stage,
 				"items", len(sources), "left", mid, "right", len(sources)-mid, "depth", depth+1)
-			e.reviewBatchChunkDepth(ctx, sources[:mid], out[:mid], targetLang, stage, depth+1)
-			e.reviewBatchChunkDepth(ctx, sources[mid:], out[mid:], targetLang, stage, depth+1)
+			// 语境按同一中点切，避免拆半后【语境】与【原文】错位。
+			var leftCtx, rightCtx []string
+			if len(contexts) == len(sources) {
+				leftCtx, rightCtx = contexts[:mid], contexts[mid:]
+			}
+			e.reviewBatchChunkDepth(ctx, sources[:mid], out[:mid], leftCtx, targetLang, stage, depth+1)
+			e.reviewBatchChunkDepth(ctx, sources[mid:], out[mid:], rightCtx, targetLang, stage, depth+1)
 			return
 		}
 		observability.Warn(ctx, "批量审校腿不可用，本批保留原译文",
@@ -4255,14 +4282,18 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out []strin
 	}
 	subSrc := make([]string, len(missing))
 	subOut := make([]string, len(missing))
+	subCtx := make([]string, len(missing))
 	for k, i := range missing {
 		subSrc[k] = sources[i]
 		subOut[k] = out[i]
+		if i < len(contexts) {
+			subCtx[k] = contexts[i] // 语境跟着段走，重拨也不丢【语境】
+		}
 	}
 	nb := reviewRedialBudget(budget)
 	observability.Warn(ctx, "批量审校有编号未解析出，加宽预算重拨一次",
 		"lang", targetLang, "stage", stage, "missing", len(missing), "retry_budget", nb)
-	subMessages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(subSrc, subOut, targetLang, culture)}}
+	subMessages := []map[string]string{{"role": "user", "content": reviewBatchPrompt(subSrc, subOut, subCtx, targetLang, culture)}}
 	subContent, _, serr, _, sreason := e.reviewDial(rctx, base, key, model, subMessages, nb)
 	if sreason != "" {
 		observability.Warn(ctx, "批量审校重拨仍不可用，未解析出的条目保留原译文",
@@ -4307,20 +4338,26 @@ func reviewTermsBlock(sources []string, lang string) string {
 
 // reviewBatchPrompt 拼「批量复核润色」的提示词：逐段给源文/译文对照，并附目标语言与文化段要求。
 // 只用于复核批（StageReview），不改动任何判据；返回的字符串直接作为单条 user 消息发给模型。
-func reviewBatchPrompt(sources, translations []string, targetLang, culture string) string {
+// contexts 是每段对应的语境参考（下标与 sources 对齐），为空时逐字回到改造前行为（fail-open）。
+func reviewBatchPrompt(sources, translations []string, contexts []string, targetLang, culture string) string {
 	langName := config.LangNames[targetLang]
 	if langName == "" {
 		langName = targetLang
 	}
 	// 拼接编号清单（单段截断 800 字符，防提示词爆炸）
+	// ★ 2026-12-10 方案 B1：有语境时在【原文】【译文】之间插一行【语境】，
+	// 让推理档复核模型用邻段消歧"底座/搭建/接口"这类 IT 常用词——孤立看必然字面直译。
 	var list strings.Builder
 	for i := range sources {
 		tr := ""
 		if i < len(translations) {
 			tr = translations[i]
 		}
-		fmt.Fprintf(&list, "%d.\n【原文】%s\n【译文】%s\n", i+1,
-			truncateStr(sources[i], 800), truncateStr(tr, 800))
+		fmt.Fprintf(&list, "%d.\n【原文】%s\n", i+1, truncateStr(sources[i], 800))
+		if i < len(contexts) && strings.TrimSpace(contexts[i]) != "" {
+			fmt.Fprintf(&list, "【语境】%s\n", truncateStr(contexts[i], 400))
+		}
+		fmt.Fprintf(&list, "【译文】%s\n", truncateStr(tr, 800))
 	}
 	// reviseRules 审校的两条硬要求（★ 2026-10-27 工单 136 复盘，与 reviewBatchSafe 的"空槽也送"配对）：
 	//  ① 空槽＝尚未译出，**直接翻译**而不是"没有译文可审"；
@@ -4331,6 +4368,9 @@ func reviewBatchPrompt(sources, translations []string, targetLang, culture strin
 		"若原文是公式、键值对、指标定义或参数说明（含 = 、× 、； 、/ 等符号），先判断它的业务语境" +
 		"（如股票交易、财务核算、界面设置），用该语境下的行业术语翻译其中的文字，符号、数字、代码标识原样保留，" +
 		"不要当成乱码或无意义串跳过；除符号、数字与代码标识外，原文每一处文字都必须有对应的译文输出。" +
+		// ★ 2026-12-10 方案 B2：语境驱动的通用指令——只说方法、不列举任何具体词、不给答案，
+		// 保证换一份文档、换一批 IT 常用词都适用（不按单词打补丁）。
+		"若条目带【语境】，请用语境判断其中 IT/行业常用词在该文档里的实际含义，按目标语习惯的术语翻译，不要按源文字面直译；【语境】只作消歧参考，不要翻译它、也不要把它的内容写进译文。" +
 		wikiTermNoteZH
 	return fmt.Sprintf(
 		"你是资深翻译审校。下面是 %d 条%s译文（已编号），请逐条审校：修正术语准确性、语法错误和语义偏差（如译文与原文意思明显不符，需重写为正确译文），保持原意与风格，不改写结构。%s\n\n%s\n%s\n严格按以下格式输出，共 %d 行，每行一条，不要输出任何其他内容：\n编号. 审校后的完整译文",
