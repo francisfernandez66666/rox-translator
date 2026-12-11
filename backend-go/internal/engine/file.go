@@ -1088,6 +1088,15 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		ctx = WithQualityTier(ctx, true)
 	}
 	out := map[string]string{}
+	// ★ 2026-12-11 工单149 C2.5：本轮质量档位观测（档位/跳过/确定性回填三个读数同源）。
+	degraded := qualityDegradedFromCtx(ctx)
+	detFilled := 0
+	skipped := 0
+	defer func() {
+		observability.Info(ctx, "上下文重译质量档位读数", "lang", lc,
+			"degraded", degraded, "targets", len(targets),
+			"skipped", skipped, "deterministic_filled", detFilled)
+	}()
 	if maxSegs <= 0 {
 		return out
 	}
@@ -1112,6 +1121,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			allowed = e.rescueAllow(ctx, lc, tg.text)
 		}
 		if !allowed {
+			skipped++ // C2.5 观测：账本耗尽/账本关闭而跳过的段
 			continue
 		}
 		// ★ 2026-12-11 工单149 A6：降级档（复核腿冷却/回落）下金额/量级格走确定性换算，
@@ -1124,6 +1134,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 				if miss, extra := gate.NumberAudit(tg.text, det); len(miss) == 0 && len(extra) == 0 {
 					// 不调 mark：确定性换算没有拨上游，账本记的是「有效模型调用」而非「救回的段」。
 					out[tg.text] = det
+					detFilled++ // C2.5 观测：本轮确定性回填段数
 					continue
 				}
 			}

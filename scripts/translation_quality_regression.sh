@@ -180,8 +180,9 @@ fi
 #   D 展示层按根因聚合（不动 Report.Hits，救援目标不丢）。
 run "12-11:A线数字契约与救援同源" ./internal/engine/ -run 'TestNumberContract|TestRescueAdoptionRejectsExtraNumber'
 run "12-11:B线章节编号去排版依赖" ./internal/translationqa/ -run 'TestHeadingNumber|TestPureNumberNotHeading|TestSTR03NoFalsePositiveWhenNumberMoved'
-run "12-11:C线降级态与账本保护" ./internal/engine/ -run 'TestEchoDoesNotConsumeLedger|TestRealFailureStillConsumes|TestDegradedGuardSwitchFallback|TestQualityTierCtx'
-run "12-11:D线展示层根因聚合" ./internal/engine/ -run 'TestSameNumberThreeHitsCollapseToOne|TestIndependentP0NotCollapsed|TestDocRootCauseAggSwitchFallback|TestAggregationDoesNotTouchReportHits'
+run "12-11:C线降级态与账本保护" ./internal/engine/ -run 'TestEchoDoesNotConsumeLedger|TestRealFailureStillConsumes|TestDegradedGuardSwitchFallback|TestQualityTierCtx|TestQualityTierWiredAtAllEntries'
+run "12-11:D线展示层根因聚合" ./internal/engine/ -run 'TestSameNumberThreeHitsCollapseToOne|TestIndependentP0NotCollapsed|TestDocRootCauseAggSwitchFallback|TestHitsNotRemovedByAggregation|TestCountsUnchangedAfterAggregation|TestAggregationDoesNotTouchReportHits'
+run "12-11:D3历史P0回放集" ./internal/translationqa/ -run 'TestReplayCoversAllHistoricalIDs|TestReplayCasesActuallyFire'
 
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"

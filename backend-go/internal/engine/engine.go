@@ -1271,6 +1271,14 @@ func (e *Engine) TranslateWithFeedbackEx(ctx context.Context, zhText, targetLang
 // translateWithFeedbackEx 带驳回意见（可选知识库参考）重译核心实现。
 // 参数 stage: 流程阶段（默认 config.StageAIInitial）；examples：知识库命中行（可为 nil）。
 func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang, feedback, stage string, examples []*kb.Row) string {
+	// ★ 2026-12-11 工单149 C2.2 补接线：降级档位必须在本函数入口写入 ctx。
+	// 本函数是「带驳回意见重译」的唯一核心实现（引擎主链 2581/2603、review_rescue.go:58
+	// 都从这里过），下方 1342 的「降级档跳过回落重试」读的就是这个档位——
+	// 只在上层 ReviewTranslation/ReviewTranslationBatch 打标会漏掉 review_rescue 等调用方，
+	// 使那一条跳过分支恒不触发（半接线）。满能力档写 false，不误伤原回落行为。
+	if rescueDegradedGuardEnabled(e) {
+		ctx = WithQualityTier(ctx, e.reviewCooling())
+	}
 	langName := config.LangNames[targetLang]
 	if langName == "" {
 		langName = targetLang
@@ -1546,6 +1554,10 @@ func reviewOutFloorTokens(srcTokens int64) int64 {
 // ReviewTranslation 审校译文（LLM 修正术语/语法/表达，返回修正后译文；失败返回原文）。
 // 参数 stage: 流程阶段（默认 config.StageReview）。
 func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, targetLang, stage string) string {
+	// ★ 2026-12-11 工单149 C2.2：复核腿入口写降级档位，供下游救援账本/回落判断读取。
+	if rescueDegradedGuardEnabled(e) {
+		ctx = WithQualityTier(ctx, e.reviewCooling())
+	}
 	// ★ 2026-11-21：复核链路开关关闭时直接返回空串。调用方一律把 "" 当"这一轮没改"
 	//   （退路是已存在的初翻/原译文），所以这里关掉的只是**复核模型调用**，闸门与警告照旧。
 	if !e.ReviewEnabled(ctx) {
@@ -4120,6 +4132,10 @@ func (e *Engine) applyCultureGate(ctx context.Context, tid int64, targetLang, te
 // targetLang=目标语言代码，stage=阶段模型标识（review）。
 // 返回: 与 translations 等长的审校结果数组（未修正项保持原值）。
 func (e *Engine) ReviewTranslationBatch(ctx context.Context, sources, translations []string, targetLang, stage string) []string {
+	// ★ 2026-12-11 工单149 C2.2：批量复核腿入口写降级档位（与单段腿同源）。
+	if rescueDegradedGuardEnabled(e) {
+		ctx = WithQualityTier(ctx, e.reviewCooling())
+	}
 	out := make([]string, len(translations))
 	copy(out, translations) // 缺省回退原值
 	// ★ 2026-11-21：复核链路开关关闭时整批不送审校（原样返回）。见 ReviewTranslation 同款注释。

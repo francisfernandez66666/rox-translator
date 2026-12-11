@@ -10,11 +10,54 @@ package engine
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
 	"translator/internal/gate"
 )
+
+// TestNumberContractInUserMessageNotSystem A1 核心接线锁：契约必须进 user 消息、
+// 绝不进 system 稳定前缀。B4 要求 system 前缀同租户同语言逐字节一致，
+// 契约随源文变，进 system 会一单换一次缓存桶（方案 §三 A1 修正项 2）。
+// 用源码形状锁钉死落点：注入语句必须出现在 callBatch 的 `sb`（user 消息）一侧，
+// 且 sysBatch 的构造表达式里不得出现 numberContractFromCtx。
+func TestNumberContractInUserMessageNotSystem(t *testing.T) {
+	src := readEngineSrcForContract(t)
+	// callBatch 内 user 消息一侧必须有契约注入。
+	if !strings.Contains(src, "if nc := numberContractFromCtx(ctx); nc != \"\" {\n\t\t\tsb.WriteString(nc)") {
+		t.Fatal("契约未注入 callBatch 的 user 消息（sb）")
+	}
+	// sysBatch 的 system 前缀构造里不得出现契约函数。
+	sysExpr := between(src, "sysBatch :=", "firstPassHighfreqNote(ctx)")
+	if strings.Contains(sysExpr, "numberContractFromCtx") {
+		t.Fatal("契约进了 system 稳定前缀，B4 缓存不变量被破坏")
+	}
+}
+
+// readEngineSrcForContract 读 engine.go 源码供形状锁使用；只在包内测试用，不写文件。
+// 名字与包内既有的 readEngineSource 区分开（后者签名不同）。
+func readEngineSrcForContract(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatalf("读 engine.go 失败：%v", err)
+	}
+	return string(b)
+}
+
+// between 取两标记之间的子串；找不到起点返回空串，找不到终点返回到文末。
+func between(s, from, to string) string {
+	i := strings.Index(s, from)
+	if i < 0 {
+		return ""
+	}
+	j := strings.Index(s[i:], to)
+	if j < 0 {
+		return s[i:]
+	}
+	return s[i : i+j]
+}
 
 // TestNumberContractCarriesExactValue 精确换算值必须出现在契约里。
 // 工单149 段196「65–120 万」的正确绝对值是 650000/1200000，模型自己算错成 500000。

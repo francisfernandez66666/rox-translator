@@ -11,6 +11,8 @@ package engine
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -70,6 +72,39 @@ func TestDegradedGuardSwitchFallback(t *testing.T) {
 	e.rescueMark(ctx, "he", src, "isProseInstructionEcho")
 	if e.rescueAllow(ctx, "he", src) {
 		t.Fatal("关档时回显应照旧计费，逐字节回到旧行为")
+	}
+}
+
+// TestQualityTierWiredAtAllEntries C2.2 接线锁：降级档位必须在所有会走到
+// 「跳过回落重试」判断的入口写入 ctx——translateWithFeedbackEx（核心实现，
+// 覆盖引擎主链与 review_rescue）、ReviewTranslation、ReviewTranslationBatch。
+// 只接一处会让另外两条腿的跳过判断恒不触发（本次审计抓到的半接线形态）。
+func TestQualityTierWiredAtAllEntries(t *testing.T) {
+	for _, tc := range []struct {
+		file, marker string
+	}{
+		{"engine.go", "func (e *Engine) translateWithFeedbackEx("},
+		{"engine.go", "func (e *Engine) ReviewTranslation("},
+		{"engine.go", "func (e *Engine) ReviewTranslationBatch("},
+		{"file.go", "func (e *Engine) retranslateWithContextTargets("},
+	} {
+		b, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatalf("读 %s 失败：%v", tc.file, err)
+		}
+		i := strings.Index(string(b), tc.marker)
+		if i < 0 {
+			t.Fatalf("%s 找不到入口 %s", tc.file, tc.marker)
+		}
+		// 取入口后固定 800 字符——打标写在函数体最前面，不会越过这段；
+		// 不做函数边界截断（注释里的 "func" 字样会误切）。
+		tail := string(b)[i:]
+		if len(tail) > 800 {
+			tail = tail[:800]
+		}
+		if !strings.Contains(tail, "WithQualityTier") {
+			t.Errorf("%s 的 %s 入口未写降级档位（半接线）", tc.file, tc.marker)
+		}
 	}
 }
 

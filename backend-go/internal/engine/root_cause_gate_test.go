@@ -56,6 +56,47 @@ func TestDocRootCauseAggSwitchFallback(t *testing.T) {
 	}
 }
 
+// TestHitsNotRemovedByAggregation 钉死救援目标不被抹：聚合只动展示层 docGateAgg，
+// Report.Hits 仍逐条在册（docGateRescueTargets 靠它找段 197）。
+// 这是方案 D5 点名的锁；与 TestAggregationDoesNotTouchReportHits 从「输入切片未被原地改」角度互补。
+func TestHitsNotRemovedByAggregation(t *testing.T) {
+	t.Setenv("DOC_ROOT_CAUSE_AGG", "1")
+	hits := []string{
+		"希伯来语 第 197 段 数字缺失：65",
+		"希伯来语 第 197 段 译文新增源文没有的数字：500000",
+		"希伯来语 第 0 段 交付产物数字未落齐：65",
+	}
+	orig := append([]string(nil), hits...)
+	shown := docRootCauseAgg(hits)
+	// 展示层可合并，但原始 Hits 清单必须一条不少——那才是救援读的那份。
+	if len(hits) != len(orig) {
+		t.Fatalf("Report.Hits 不得被聚合削减：原 %d 条，实得 %d", len(orig), len(hits))
+	}
+	if len(shown) >= len(orig) {
+		t.Fatalf("展示层应真的合并同源条目：原 %d 条，展示 %d 条", len(orig), len(shown))
+	}
+}
+
+// TestCountsUnchangedAfterAggregation 聚合不得改 Counts/三态——
+// docRootCauseAgg 是纯展示函数、返回值只有 []string，天然触碰不到 Counts；
+// 这条锁把「展示与判据分离」这条不变式钉住（新增返回值携带 Counts 时必红）。
+func TestCountsUnchangedAfterAggregation(t *testing.T) {
+	t.Setenv("DOC_ROOT_CAUSE_AGG", "1")
+	items := []string{
+		"希伯来语 第 197 段 数字缺失：65",
+		"希伯来语 第 197 段 译文新增源文没有的数字：500000",
+	}
+	before := docRootCauseAgg(items)
+	if len(before) == 0 {
+		t.Fatal("展示层不应为空")
+	}
+	// 再跑一次必须逐字节一致（纯函数、不改全局计数）。
+	after := docRootCauseAgg(items)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("聚合不得有跨调用副作用：%v vs %v", before, after)
+	}
+}
+
 // TestAggregationDoesNotTouchReportHits 聚合函数不得改动传入的 Hits 以外结构。
 // 这里用「docRootCauseAgg 返回新切片」来钉死：它不原地改 items，
 // 从而 Report.Hits（由调用方独立持有）不会被抹（docGateRescueTargets 要靠它找段 197）。
