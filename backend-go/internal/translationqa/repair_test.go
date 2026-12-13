@@ -107,8 +107,17 @@ func TestTermsForAndPromptConstraints(t *testing.T) {
 	if plain := PromptConstraints("这是一段没有异常的正文", "he"); strings.Contains(plain, "0901") {
 		t.Errorf("无关源文不应注入标题约束：%s", plain)
 	}
-	if PromptConstraints(src, "en") != "" {
-		t.Error("非 he 不应注入约束句")
+	// ★ 工单150 A1（二次核验）：非 he 有数据语种必须拿到通用约束句，
+	// 且标题保真用该语种 canonical，不借用 he 的 עותק；无数据语种仍 no-op。
+	en := PromptConstraints(src, "en")
+	if en == "" || !strings.Contains(en, "0901") || !strings.Contains(en, "Copy") {
+		t.Errorf("en 应注入通用约束句并用本语种定稿译法，实得 %q", en)
+	}
+	if strings.Contains(en, "עותק") {
+		t.Errorf("非 he 约束句借用了 he 的译法：%q", en)
+	}
+	if got := PromptConstraints(src, "xx-none"); got != "" {
+		t.Errorf("无数据语种应 no-op，实得 %q", got)
 	}
 }
 

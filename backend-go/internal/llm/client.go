@@ -1110,20 +1110,22 @@ func isRateLimit(err error) bool {
 	return strings.Contains(err.Error(), "429") // 兼容旧文案/透传错误
 }
 
-// keyFingerprint 只取密钥短指纹（末 6 位 + SHA 前 4 位），供排障定位是哪把 Key，
-// 绝不把明文密钥写进日志。空 Key 返回空串。
+// keyFingerprint 只取密钥短指纹（★ 工单150 §七 E1：sha256 前 8 位 hex），
+// 供排障定位是哪把 Key，绝不把明文密钥（含末几位）写进日志。空 Key 返回空串。
+// 调用方若需在拨号前按同一域等待，必须走 KeyFingerprint 这个导出出口，
+// 保证 Wait 与 Observe 算出的域键逐字相等（两把尺子会让退避永远打不到下一次请求）。
 func keyFingerprint(key string) string {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(key))
-	suffix := key
-	if len(suffix) > 6 {
-		suffix = suffix[len(suffix)-6:]
-	}
-	return fmt.Sprintf("%s…%s", hex.EncodeToString(sum[:2]), suffix)
+	return hex.EncodeToString(sum[:4])
 }
+
+// KeyFingerprint 是 keyFingerprint 的唯一导出出口（拨号前按域等待用）。
+// 指纹口径与 StatusError.KeyFingerprint 同一函数，禁止调用方自己拼 sha256 截断位数。
+func KeyFingerprint(key string) string { return keyFingerprint(key) }
 
 // parseRetryAfter 解析 Retry-After 头（整数秒或 HTTP-date）；无头/非法返回 0，钳 0–60s。
 func parseRetryAfter(v string) time.Duration {

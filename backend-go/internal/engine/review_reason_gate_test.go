@@ -403,17 +403,17 @@ func TestReviewSkippedBudgetCodeDoesNotExist(t *testing.T) {
 // 定稿术语此前只在初翻腿注入，复核腿没有 ⇒ 初翻正确的 `לידים` 被审校改回 `לידה`，
 // TERM-01 P0 整单驳回。这里钉住「同一份 TermsFor 字典也进两条复核腿」。
 func TestReviewLegsCarryGlossaryRAG(t *testing.T) {
-	block := reviewTermsBlock([]string{"曝光→线索→沟通→到店→成交"}, "he")
+	block := reviewTermsBlock(nil, []string{"曝光→线索→沟通→到店→成交"}, "he")
 	if !strings.Contains(block, "线索→לידים") {
 		t.Fatalf("复核 RAG 缺定稿译法：%q", block)
 	}
 	// ★ 工单150 §八：12 个目标语全部补齐定稿术语，en 也走同一条注入链（数据即开关）。
 	// 旧口径「非 he 不注入」已被本批作废——那正是「he 之外一条约束都没有」的缺口。
-	if other := reviewTermsBlock([]string{"线索"}, "en"); !strings.Contains(other, "线索→Lead") {
+	if other := reviewTermsBlock(nil, []string{"线索"}, "en"); !strings.Contains(other, "线索→Lead") {
 		t.Errorf("en 应注入该语种的定稿术语（线索→Lead），实得 %q", other)
 	}
 	// 真正未投放术语数据的语种仍须 no-op（不回退 he、不借用 en）。
-	if none := reviewTermsBlock([]string{"线索"}, "xx-unknown"); none != "" {
+	if none := reviewTermsBlock(nil, []string{"线索"}, "xx-unknown"); none != "" {
 		t.Errorf("无术语数据的语种必须 no-op，实得 %q", none)
 	}
 	raw, err := os.ReadFile("engine.go")

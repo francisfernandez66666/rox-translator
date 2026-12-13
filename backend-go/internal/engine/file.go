@@ -855,6 +855,16 @@ func (e *Engine) translateSegmentWithContext(ctx context.Context, seg, targetLan
 	}
 	v, err := e.SingleLangTranslate(cctx, seg, targetLang, nil, DetectSourceLang(seg), config.StageReview)
 	if err != nil || strings.TrimSpace(v) == "" {
+		// ★ 工单150 §七 E4（二次核验补接线）：404 模型准入 / 401 凭证失效是配置故障，
+		// SingleLangTranslate(StageReview) 内部虽已 fail-fast，本层过去仍按通用失败
+		// "回落初翻模型重试"——工单150 那 24 条 404 就是这样被成功译文掩盖的。
+		// 这里打降级标并直接判本段不可用，交 C 线跳过回落、账本按失败原因计。
+		if code, cfgFail := isUpstreamConfigFailure(err); cfgFail {
+			ctx = WithQualityTier(ctx, true)
+			observability.Warn(ctx, "上下文重译：复核阶段配置故障，跳过初翻回落", "lang", targetLang,
+				"code", code, "err", fmt.Sprint(err), "degraded", true, "reason", "upstream_config_failure")
+			return "", false
+		}
 		// ★ 2026-11-21：复核阶段不可用（现网实证：theturbo 那把 Key 返回 401）时，回落到初翻模型
 		// 带着**同一份语境**再翻一次。这一腿的价值主要在语境（这一格属于哪张表、旁边写的是什么量级），
 		// 不在换模型；让一个配置项把整条腿静默关掉，会让「上下文重译」在日志上看起来像
@@ -1598,9 +1608,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 			}
 			termIdx[p.Source] = 0
 		}
-		if lc == "he" {
-			ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
-		}
+		// ★ 工单150 A1（二次核验补接线）：不再 `lc == "he"` 早退；
+		// PromptConstraints 内部按 targets[lang] 数据启用，无数据语种自行 no-op。
+		ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
 	}
 	if glossaryProf != nil {
 		ctx = WithGlossary(ctx, glossaryProf, glossaryLim.MaxTerms)

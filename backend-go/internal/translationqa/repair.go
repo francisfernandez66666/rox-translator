@@ -13,6 +13,7 @@ package translationqa
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	segGate "translator/internal/gate"
@@ -172,8 +173,15 @@ func Repair(source, translation, lang string) (string, int) {
 
 // PromptConstraints 返回按源文实际命中情况拼出的“不越界补全”约束句。
 // 它只进本单提示词，不进 system 前缀，避免打碎稳定缓存前缀。
+//
+// ★ 工单150 A1（二次核验补接线）：旧的 `lang != "he"` 早退让 11 个目标语连通用约束都拿不到。
+// 现按数据启用：he 输出与改造前逐字一致；其它语种在 glossary 有该语种行时才送通用约束，
+// 且「副本」的定稿译法取该语种 canonical——绝不借用 he 的 עותק。无数据语种 no-op。
 func PromptConstraints(source, lang string) string {
-	if lang != "he" {
+	if lang == "" {
+		lang = "he"
+	}
+	if lang != "he" && !LangHasTermData(lang) {
 		return ""
 	}
 	var b strings.Builder
@@ -187,7 +195,11 @@ func PromptConstraints(source, lang string) string {
 	// 标题里的「0901 副本」是源文自带的版本标记，属源文异常保真项。
 	// 上游必须告诉模型定稿译法，否则下游 SRC-01 只能判死、模型却从未被教过。
 	if strings.Contains(source, "0901") && strings.Contains(source, "副本") {
-		b.WriteString("标题中的编号 0901 必须原样保留，「副本」按定稿译法 עותק 译出，不得改写成版本、影印或其它近义词；")
+		if lang == "he" {
+			b.WriteString("标题中的编号 0901 必须原样保留，「副本」按定稿译法 עותק 译出，不得改写成版本、影印或其它近义词；")
+		} else if pairs := TermsFor("副本", lang); len(pairs) > 0 {
+			b.WriteString(fmt.Sprintf("标题中的编号 0901 必须原样保留，「副本」按定稿译法 %s 译出，不得改写成版本、影印或其它近义词；", pairs[0].Target))
+		}
 	}
 	b.WriteString("空标题与空白单元格保持为空；导出标记与换行标记按源文保留。\n")
 	return b.String()

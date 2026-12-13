@@ -930,27 +930,12 @@ func sortedBoolKeys(m map[string]bool) []string {
 	return keys
 }
 
-// containsTerm 带词边界地判断译文是否出现某个词。
-// 希伯来语按 Unicode 字母边界，避免“מתים”命中“צמתים”这类子串误伤。
+// containsTerm 带词边界地判断译文是否出现某个词（Banned 反例的单条比较）。
+// ★ 工单150 A1.3（二次核验补统一）：旧实现与 gate.TermFollows 各写一份词边界逻辑，
+// 缺 gershayim 折叠与拉丁大小写折叠。现在直接委托唯一尺子——TERM-01 的 Banned、
+// TERM-02 的变体统计与 canonical/aliases 放行都走同一函数，不再出现第二份 contains。
 func containsTerm(text, term string) bool {
-	if term == "" {
-		return false
-	}
-	runes, pat := []rune(text), []rune(term)
-	for i := 0; i+len(pat) <= len(runes); i++ {
-		if string(runes[i:i+len(pat)]) != term {
-			continue
-		}
-		// 希伯来语常见单字母前缀（ל/ב/כ/מ/ש/ו/ה）粘在词首，不能因为前缀就漏判。
-		if isHebrewLetter(pat[0]) && i > 0 && isHebrewLetter(runes[i-1]) && !isHebrewPrefix(runes[i-1]) {
-			continue
-		}
-		if isHebrewLetter(pat[len(pat)-1]) && i+len(pat) < len(runes) && isHebrewLetter(runes[i+len(pat)]) {
-			continue
-		}
-		return true
-	}
-	return false
+	return segGate.TermFollows(text, term, nil)
 }
 
 // containsLoose 带空白折叠的包含判定，只用于品牌/专名这类多词短语。

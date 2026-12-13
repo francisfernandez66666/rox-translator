@@ -153,8 +153,9 @@ func formatTermContract(hard, soft []termPair) string {
 }
 
 // termContractNote 生成可拼进 user 尾（dynNotes）的术语契约块；全量源文、按语种、分层预算。
-func termContractNote(ctx context.Context, lang string, softBudget int) string {
-	if !termContractEnabled(nil) {
+// ★ 二次核验：开关必须带 Engine 读取（env > system_config），传 nil 会让库配置关档失效。
+func termContractNote(e *Engine, ctx context.Context, lang string, softBudget int) string {
+	if !termContractEnabled(e) {
 		return ""
 	}
 	hard, soft := termContractSplit(ctx, lang, softBudget)
@@ -163,8 +164,8 @@ func termContractNote(ctx context.Context, lang string, softBudget int) string {
 
 // termContractNoteForText 供逐段 dynNotes 用：以**本段源文**为口径取命中项（A3）。
 // 与全量载体互补：全量保证"判得到的都教到"，逐段保证长文中后段也被单独教一次。
-func termContractNoteForText(text, lang string) string {
-	if !termContractEnabled(nil) || strings.TrimSpace(text) == "" {
+func termContractNoteForText(e *Engine, text, lang string) string {
+	if !termContractEnabled(e) || strings.TrimSpace(text) == "" {
 		return ""
 	}
 	hard := make([]termPair, 0)

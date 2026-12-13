@@ -30,16 +30,12 @@ func hasLatinLetter(s string) bool {
 	return false
 }
 
-// termContains 判断 text 是否体现了术语 term。
-// 拉丁术语/文本走大小写不敏感子串；CJK 等保持原样逐字子串。
+// termContains 判断 text 是否体现了**单条**术语 term（Banned 反例等用）。
+// ★ 工单150 A1.3（二次核验补统一）：旧实现与 TermFollows 各写一份拉丁/CJK 判定，
+// 且没有 gershayim 折叠与希伯来词边界。现统一委托 termFollowOne——
+// canonical + aliases 走 TermFollows，单条比较走本函数，两者同源、不再各长一把尺子。
 func termContains(text, term string) bool {
-	if term == "" {
-		return false
-	}
-	if hasLatinLetter(term) && hasLatinLetter(text) {
-		return strings.Contains(strings.ToLower(text), strings.ToLower(term))
-	}
-	return strings.Contains(text, term)
+	return termFollowOne(text, term)
 }
 
 // foldGershayim 把希伯来语引号 "（U+05F4 gershayim）与 ASCII "（U+0022）折叠成同一种。

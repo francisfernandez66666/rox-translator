@@ -9,6 +9,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"translator/internal/adaptive"
+	"translator/internal/llm"
 )
 
 // TestTermContractSourceFullText A2：ctx 载体必须用全量源文（采样外的尾部术语也能命中）。
@@ -16,7 +20,7 @@ func TestTermContractSourceFullText(t *testing.T) {
 	head := strings.Repeat("普通内容 ", 1000) // >2000 rune
 	tail := "科目"
 	ctx := WithTermContractSource(context.Background(), []string{head, tail})
-	note := termContractNote(ctx, "he", 12)
+	note := termContractNote(nil, ctx, "he", 12)
 	if !strings.Contains(note, "科目→סעיף") {
 		t.Fatalf("尾部（采样外）术语必须进入契约，实得 %q", note)
 	}
@@ -24,12 +28,55 @@ func TestTermContractSourceFullText(t *testing.T) {
 
 // TestTermContractNoopWithoutData A2：未注入源文 / 无数据语种 no-op。
 func TestTermContractNoopWithoutData(t *testing.T) {
-	if got := termContractNote(context.Background(), "he", 12); got != "" {
+	if got := termContractNote(nil, context.Background(), "he", 12); got != "" {
 		t.Fatalf("未注入源文应 no-op，实得 %q", got)
 	}
 	ctx := WithTermContractSource(context.Background(), []string{"线索"})
-	if got := termContractNote(ctx, "xx-none", 12); got != "" {
+	if got := termContractNote(nil, ctx, "xx-none", 12); got != "" {
 		t.Fatalf("无数据语种应 no-op，实得 %q", got)
+	}
+}
+
+// TestTermContractSwitchOffIsNoop §三关档对照：TERM_CONTRACT_FULLTEXT=0 时三处注入一律空串，
+// 重新打开后同一夹具必须恢复——防止"关档恒空"的空转锁（反向对照）。
+func TestTermContractSwitchOffIsNoop(t *testing.T) {
+	ctx := WithTermContractSource(context.Background(), []string{"线索 科目"})
+	t.Setenv("TERM_CONTRACT_FULLTEXT", "0")
+	if got := termContractNote(nil, ctx, "he", 12); got != "" {
+		t.Fatalf("关档后批量 user 契约应为空，实得 %q", got)
+	}
+	if got := termContractNoteForText(nil, "科目", "he"); got != "" {
+		t.Fatalf("关档后逐段兜底契约应为空，实得 %q", got)
+	}
+	t.Setenv("TERM_CONTRACT_FULLTEXT", "1")
+	if got := termContractNote(nil, ctx, "he", 12); !strings.Contains(got, "线索→לידים") {
+		t.Fatalf("开档后同一夹具必须恢复，实得 %q", got)
+	}
+	// 形状锁：开关函数必须带 Engine，调用点不许再传 nil（否则 system_config 档位永远读不到）。
+	src, _ := os.ReadFile("term_contract.go")
+	if strings.Contains(string(src), "termContractEnabled(nil)") {
+		t.Fatal("开关调用传 nil，system_config 档位被短路（只剩 env 生效）")
+	}
+}
+
+// TestTermLegSwitchesOffIsNoop §三关档对照：两条降级/救援开关关档后判据消失，
+// 重开后恢复（反向对照，防恒假锁）。ADAPTIVE_RATE_LIMIT 由 adaptive/aimd_test.go 覆盖。
+func TestTermLegSwitchesOffIsNoop(t *testing.T) {
+	t.Setenv("TERM_CONSTRAINT_ALL_LEGS", "0")
+	if termConstraintAllLegsEnabled(nil) {
+		t.Error("TERM_CONSTRAINT_ALL_LEGS=0 时降级腿保约束应关闭")
+	}
+	t.Setenv("TERM_CONSTRAINT_ALL_LEGS", "1")
+	if !termConstraintAllLegsEnabled(nil) {
+		t.Error("TERM_CONSTRAINT_ALL_LEGS=1 时降级腿保约束应恢复")
+	}
+	t.Setenv("TERM_RESCUE_TARGET", "0")
+	if termRescueEnabled() {
+		t.Error("TERM_RESCUE_TARGET=0 时救援采纳术语条款应关闭")
+	}
+	t.Setenv("TERM_RESCUE_TARGET", "1")
+	if !termRescueEnabled() {
+		t.Error("TERM_RESCUE_TARGET=1 时救援采纳术语条款应恢复")
 	}
 }
 
@@ -38,7 +85,7 @@ func TestTermContractHardNotBudgeted(t *testing.T) {
 	// 造 19 词全命中（glossary 全部词），软预算给 1：硬约束仍须全部出现在契约里。
 	src := "线索 成交 到店 评分模型 分层分组引擎 归因 知识库 接口 科目 战败 沉睡 AI POC 阿联酋 欧美 第三方 越投越准 孵化池 副本"
 	ctx := WithTermContractSource(context.Background(), []string{src})
-	note := termContractNote(ctx, "he", 1)
+	note := termContractNote(nil, ctx, "he", 1)
 	hardSection := note
 	// 逐条硬约束（documentBlacklist 9 条）必须都在（不受软预算=1 影响）。
 	for _, term := range []string{"线索→לידים", "评分模型→מודל ניקוד", "科目→סעיף", "POC→"} {
@@ -60,15 +107,15 @@ func TestTermContractWiredAtAllEntries(t *testing.T) {
 	}
 	src := stripGoCommentsForGate(string(eng))
 	// 批量 user 消息（callBatch）：termContractNote 必须出现，且不在 sysBatch 构造里。
-	if !strings.Contains(src, `if tcn := termContractNote(ctx, targetLang, 12); tcn != "" {`) {
+	if !strings.Contains(src, `if tcn := termContractNote(e, ctx, targetLang, 12); tcn != "" {`) {
 		t.Fatal("批量首翻 user 消息缺术语契约")
 	}
 	// 逐段 dynNotes：termContractNoteForText 必须在 dynNotes 段。
-	if !strings.Contains(src, "dynNotes.WriteString(termContractNoteForText(zhText, targetLang))") {
+	if !strings.Contains(src, "dynNotes.WriteString(termContractNoteForText(e, zhText, targetLang))") {
 		t.Fatal("逐段兜底腿 dynNotes 缺术语契约")
 	}
 	// 改写腿 translateWithFeedbackEx：ctxNote 必须接契约。
-	if !strings.Contains(src, "ctxNote += termContractNoteForText(zhText, targetLang)") {
+	if !strings.Contains(src, "ctxNote += termContractNoteForText(e, zhText, targetLang)") {
 		t.Fatal("降级改写腿 ctxNote 缺术语契约")
 	}
 	// file.go 的 qaTerms 必须用全量 texts，不是 qaSample。
@@ -83,24 +130,116 @@ func TestTermContractWiredAtAllEntries(t *testing.T) {
 	}
 }
 
+// TestTermContractWiredAtRescueAndReviewEntries D2 补锁：方案点名的四条入口
+// （retranslateWithContextTargets / ReviewTranslation / ReviewTranslationBatch / DocP0 救援）
+// 必须各自接到术语读数或术语载荷，防"只改函数没接调用点"在救援/复核链复发。
+func TestTermContractWiredAtRescueAndReviewEntries(t *testing.T) {
+	eng, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := stripGoCommentsForGate(string(eng))
+	funcBody := func(s, sig string) string {
+		i := strings.Index(s, sig)
+		if i < 0 {
+			return ""
+		}
+		rest := s[i:]
+		if j := strings.Index(rest[1:], "\nfunc "); j > 0 {
+			return rest[:j+1]
+		}
+		return rest
+	}
+	for _, sig := range []string{
+		"func (e *Engine) ReviewTranslation(",
+		"func (e *Engine) reviewBatchChunkDepth(",
+	} {
+		body := funcBody(src, sig)
+		if body == "" {
+			t.Fatalf("缺复核入口 %s", sig)
+		}
+		if !strings.Contains(body, "reviewTermsBlock(e,") {
+			t.Fatalf("%s 未接同源术语载荷", sig)
+		}
+	}
+	file, err := os.ReadFile("file.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsrc := stripGoCommentsForGate(string(file))
+	body := funcBody(fsrc, "func (e *Engine) retranslateWithContextTargets(")
+	if body == "" {
+		t.Fatal("缺上下文重译入口")
+	}
+	if !strings.Contains(body, `termContractReadout(ctx, lc, "retranslate", 12)`) {
+		t.Fatal("救援腿 D1 读数未接线")
+	}
+	if !strings.Contains(body, "translationqa.TermP0Violation(tg.text") {
+		t.Fatal("救援采纳层未接术语判据")
+	}
+	if !strings.Contains(body, "WithSegmentTermExpectations") {
+		t.Fatal("DocP0 定点重译未接专名/术语期望")
+	}
+}
+
+// TestAdaptiveWaitObserveSameDomain E2/E3 行为锁：429 退避必须作用到同域的下一次 Wait。
+// 旧实现 Wait 按 (endpoint,model) 查、Observe 按 (+keyFP) 记，两次域键不同 ⇒
+// 形状锁全绿但 AIMD 在现网恒空转。这里用真实 StatusError + 真实控制器现跑一次。
+func TestAdaptiveWaitObserveSameDomain(t *testing.T) {
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "1")
+	const key = "sk-testing-key-123456"
+	d := adaptive.Domain{Endpoint: "https://gate.example/v1", Model: "review-model", KeyFP: llm.KeyFingerprint(key)}
+	adaptiveCtl.Reset(d)
+	t.Cleanup(func() { adaptiveCtl.Reset(d) })
+	se := &llm.StatusError{Code: 429, Endpoint: d.Endpoint, Model: d.Model,
+		KeyFingerprint: d.KeyFP, RetryAfter: 250 * time.Millisecond}
+	adaptiveObserve(context.Background(), d.Endpoint, d.Model, key, se)
+	if iv := adaptiveCtl.IntervalOf(d); iv <= 0 {
+		t.Fatalf("429 后同域间隔应增长，实得 %v", iv)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if werr := adaptiveWaitBefore(ctx, d.Endpoint, d.Model, key); werr == nil {
+		t.Fatal("退避未作用到同域下一次 Wait（域键不一致，AIMD 空转）")
+	}
+}
+
 // TestAdaptiveRateWired E3：自适应调速接进复核腿与批量链。
 func TestAdaptiveRateWired(t *testing.T) {
 	reason, err := os.ReadFile("review_reason.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(reason), "adaptiveWaitBefore(ctx, base, model)"); n < 2 {
+	if n := strings.Count(string(reason), "adaptiveWaitBefore(ctx, base, model, key)"); n < 2 {
 		t.Fatalf("复核腿流式/非流式两支都应按域调速，实得 %d 处", n)
 	}
-	if !strings.Contains(string(reason), "adaptiveObserve(ctx, base, model, err)") {
+	if !strings.Contains(string(reason), "adaptiveObserve(ctx, base, model, key, err)") {
 		t.Fatal("复核腿调用后须观测结果更新 AIMD")
 	}
 	eng, _ := os.ReadFile("engine.go")
-	if !strings.Contains(string(eng), "if werr := adaptiveWaitBefore(ctx, base, model); werr != nil {") {
+	if !strings.Contains(string(eng), "if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {") {
 		t.Fatal("批量链未按域调速")
+	}
+	// ★ 二次核验补锁：Wait 与 Observe 必须共用同一把域函数（含 key 指纹）。
+	// 旧实现 Wait 按 (endpoint,model)、Observe 按 (+keyFP)，429 退避写进另一把域键，
+	// 后续请求永远等不到——形状相似但语义空转，必须钉死。
+	rate, _ := os.ReadFile("adaptive_rate.go")
+	if !strings.Contains(string(rate), "KeyFP: llm.KeyFingerprint(key)") {
+		t.Fatal("Wait 域缺 key 指纹，与 Observe 不同域")
+	}
+	if n := strings.Count(string(rate), "adaptiveDomainFromStatus(endpoint, model, key"); n < 2 {
+		t.Fatalf("Wait/Observe 未共用同一域函数，实得 %d 处", n)
 	}
 	// E4：404 不回落初翻模型（cfgFail 分支必须在 single fallback 之前短路）。
 	if !strings.Contains(string(eng), "if err != nil && !cfgFail {") {
 		t.Fatal("404/401 配置故障未 fail-fast，仍会回落初翻模型掩盖")
+	}
+	// E4 二次核验补锁：file.go 的上下文重译腿（StageReview）拿到 404/401 后，
+	// 必须在"回落初翻模型"那一行之前打降级标并短路，不能只靠 SingleLangTranslate 内部。
+	file, _ := os.ReadFile("file.go")
+	iCfg := strings.Index(string(file), "if code, cfgFail := isUpstreamConfigFailure(err); cfgFail {")
+	iFallback := strings.Index(string(file), "e.SingleLangTranslate(cctx, seg, targetLang, nil, DetectSourceLang(seg), config.StageAIInitial)")
+	if iCfg < 0 || iFallback < 0 || iCfg > iFallback {
+		t.Fatal("文件救援腿的 404/401 配置故障未在初翻回落前短路打标")
 	}
 }

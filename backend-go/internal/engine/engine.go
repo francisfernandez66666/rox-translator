@@ -1308,7 +1308,7 @@ func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang
 	// SingleLangTranslate 的 dynNotes），此前只有专名期望、普通定稿术语整条绕开——
 	// 429/冷却/404 一降级硬约束随弱模型一起消失。以本段源文取命中项（与首翻/救援同源）。
 	if termConstraintAllLegsEnabled(e) {
-		ctxNote += termContractNoteForText(zhText, targetLang)
+		ctxNote += termContractNoteForText(e, zhText, targetLang)
 	}
 	var prompt string
 	if ref != "" {
@@ -1580,7 +1580,7 @@ func (e *Engine) ReviewTranslation(ctx context.Context, source, translation, tar
 		culture = e.cultureBlockFor(ctx, tid, targetLang, source)
 	}
 	// ★ 2026-12-06：定稿术语 RAG 与初翻同源，复核腿必须也拿到（工单 137 的「线索→לידה」根因）。
-	if tb := reviewTermsBlock([]string{source}, targetLang); tb != "" {
+	if tb := reviewTermsBlock(e, []string{source}, targetLang); tb != "" {
 		if culture != "" {
 			culture += "\n"
 		}
@@ -2432,7 +2432,7 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 	dynNotes.WriteString(numberContractFromCtx(ctx))
 	// ★ 工单150 A3：以本段源文取命中的定稿术语写进 dynNotes，长文中后段每段都被单独教到
 	// （不只批首一次）。与全量载体互补：全量保证"判得到的都教到"，逐段保证送达最后一公里。
-	dynNotes.WriteString(termContractNoteForText(zhText, targetLang))
+	dynNotes.WriteString(termContractNoteForText(e, zhText, targetLang))
 	ref := buildExamplesPrompt(zhText, targetLang, examples)
 
 	// ★ H2 双轨约束解码：供应商声明支持时，把 KB 命中术语随请求以扩展字段注入
@@ -2556,13 +2556,13 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 					return "", ctx.Err() // ★ D9：取消即止损，不再打后续供应商
 				}
 				// ★ 工单150 §七 E3：降级链备用候选同样按域调速（每把 Key 独立退避）。
-				if werr := adaptiveWaitBefore(ctx, r.APIBase, r.Model); werr != nil {
+				if werr := adaptiveWaitBefore(ctx, r.APIBase, r.Model, r.APIKey); werr != nil {
 					return "", werr
 				}
 				fStart := time.Now()
 				content, finishReason, err = e.LLM.CallChat(ctx, r.APIBase, r.APIKey, r.Model, messages, maxTokens, false, cfg.FallbackTemp)
 				e.observeRoute(r.APIBase, r.Model, time.Since(fStart), err) // ★ H7：降级链样本
-				adaptiveObserve(ctx, r.APIBase, r.Model, err)
+				adaptiveObserve(ctx, r.APIBase, r.Model, r.APIKey, err)
 				if err == nil {
 					model = r.Model
 					base = r.APIBase
@@ -2583,7 +2583,7 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 		}
 		if err != nil && cfgFail {
 			observability.Warn(ctx, "上游配置故障，已试阶段内候选仍失败，fail-fast 不回落初翻模型",
-				"code", cfgFailCode, "endpoint", base, "model", model, "key", adaptiveDomainFromStatus(base, model, err).Key)
+				"code", cfgFailCode, "endpoint", base, "model", model, "key", adaptiveDomainFromStatus(base, model, key, err).Key)
 		}
 	}
 	if err != nil {
@@ -3271,7 +3271,7 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 		}
 		// ★ 工单150 A2/A4：全量源文术语契约进 user 可变区（绝不进 sysBatch 稳定前缀，B4）。
 		// 硬约束不参与软预算截断，故软预算这里给 12（与 FileLimits.MaxTerms 同档）。
-		if tcn := termContractNote(ctx, targetLang, 12); tcn != "" {
+		if tcn := termContractNote(e, ctx, targetLang, 12); tcn != "" {
 			sb.WriteString(tcn)
 			sb.WriteString("\n")
 		}
@@ -3283,11 +3283,11 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			{"role": "user", "content": sb.String()},
 		}
 		// ★ 工单150 §七 E3：批量并发点同样按域调速（与主网关同控制器）。
-		if werr := adaptiveWaitBefore(ctx, base, model); werr != nil {
+		if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {
 			return "", "", werr
 		}
 		content, finish, err := e.LLM.CallChat(ctx, base, key, model, messages, maxTokens, hunyuan, cfg.FallbackTemp)
-		adaptiveObserve(ctx, base, model, err)
+		adaptiveObserve(ctx, base, model, key, err)
 		// 429/网络错误 → 429 先 sleep 5s 避峰，再用 fallback 模型重试一次
 		//（base/key 沿用解析结果，不再回退 cfg.Online* 常量）
 		if err != nil && (isRateLimited(err) || isNetworkError(err)) {
@@ -4289,7 +4289,7 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contex
 		culture = e.cultureBlockFor(ctx, tid, targetLang, strings.Join(sources, "\n"))
 	}
 	// ★ 2026-12-06：定稿术语 RAG 与初翻同源（单段腿已接，批量腿不能漏——工单 137 的 268 段走批量）。
-	if tb := reviewTermsBlock(sources, targetLang); tb != "" {
+	if tb := reviewTermsBlock(e, sources, targetLang); tb != "" {
 		if culture != "" {
 			culture += "\n"
 		}
@@ -4390,8 +4390,8 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contex
 // 复核却把它改回 `לידה`（分娩），TERM-01 P0 整单驳回——"RAG 有正解但审校没看到"。
 // 这里直接复用 TermsFor 的同一份字典（禁止在复核侧抄第二张表），上限 12 条与文件链
 // FileLimits.MaxTerms 同档；`线索` 在字典首位，长文也不会被截掉。
-func reviewTermsBlock(sources []string, lang string) string {
-	if !termContractEnabled(nil) {
+func reviewTermsBlock(e *Engine, sources []string, lang string) string {
+	if !termContractEnabled(e) {
 		return ""
 	}
 	pairs := translationqa.TermsFor(strings.Join(sources, "\n"), lang)
