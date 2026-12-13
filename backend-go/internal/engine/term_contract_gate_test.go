@@ -6,12 +6,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"translator/internal/adaptive"
+	"translator/internal/config"
 	"translator/internal/llm"
 )
 
@@ -193,13 +195,13 @@ func TestAdaptiveWaitObserveSameDomain(t *testing.T) {
 	t.Cleanup(func() { adaptiveCtl.Reset(d) })
 	se := &llm.StatusError{Code: 429, Endpoint: d.Endpoint, Model: d.Model,
 		KeyFingerprint: d.KeyFP, RetryAfter: 250 * time.Millisecond}
-	adaptiveObserve(context.Background(), d.Endpoint, d.Model, key, se)
+	(&Engine{}).adaptiveObserve(context.Background(), d.Endpoint, d.Model, key, se)
 	if iv := adaptiveCtl.IntervalOf(d); iv <= 0 {
 		t.Fatalf("429 后同域间隔应增长，实得 %v", iv)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	if werr := adaptiveWaitBefore(ctx, d.Endpoint, d.Model, key); werr == nil {
+	if werr := (&Engine{}).adaptiveWaitBefore(ctx, d.Endpoint, d.Model, key, 0); werr == nil {
 		t.Fatal("退避未作用到同域下一次 Wait（域键不一致，AIMD 空转）")
 	}
 }
@@ -210,14 +212,14 @@ func TestAdaptiveRateWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(reason), "adaptiveWaitBefore(ctx, base, model, key)"); n < 2 {
+	if n := strings.Count(string(reason), "e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM)"); n < 2 {
 		t.Fatalf("复核腿流式/非流式两支都应按域调速，实得 %d 处", n)
 	}
-	if !strings.Contains(string(reason), "adaptiveObserve(ctx, base, model, key, err)") {
+	if !strings.Contains(string(reason), "e.adaptiveObserve(ctx, base, model, key, err)") {
 		t.Fatal("复核腿调用后须观测结果更新 AIMD")
 	}
 	eng, _ := os.ReadFile("engine.go")
-	if !strings.Contains(string(eng), "if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {") {
+	if !strings.Contains(string(eng), "if werr := e.adaptiveWaitBefore(ctx, base, model, key, 0); werr != nil {") {
 		t.Fatal("批量链未按域调速")
 	}
 	// ★ 二次核验补锁：Wait 与 Observe 必须共用同一把域函数（含 key 指纹）。
@@ -241,5 +243,95 @@ func TestAdaptiveRateWired(t *testing.T) {
 	iFallback := strings.Index(string(file), "e.SingleLangTranslate(cctx, seg, targetLang, nil, DetectSourceLang(seg), config.StageAIInitial)")
 	if iCfg < 0 || iFallback < 0 || iCfg > iFallback {
 		t.Fatal("文件救援腿的 404/401 配置故障未在初翻回落前短路打标")
+	}
+}
+
+// TestAdaptiveSwitchEnvOverDB §7.4：调速总开关「env > system_config > 默认开」。
+//
+// 三条读数必须都在：库关 env 未表态 ⇒ 关；库关但 env=1 ⇒ 开（env 优先）；
+// 库开而 env=0 ⇒ 关。只测前两条会让「env 关不掉库里的开」这种半套优先级一路绿。
+func TestAdaptiveSwitchEnvOverDB(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetConfig("adaptive_rate_limit", "0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "")
+	if adaptiveRateLimitEnabled(&Engine{St: s}) {
+		t.Fatal("库里 adaptive_rate_limit=0 时应关闭")
+	}
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "1")
+	if !adaptiveRateLimitEnabled(&Engine{St: s}) {
+		t.Fatal("env=1 必须压过库里的 0（env > system_config）")
+	}
+	if err := s.SetConfig("adaptive_rate_limit", "1"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "off")
+	if adaptiveRateLimitEnabled(&Engine{St: s}) {
+		t.Fatal("env=off 必须压过库里的 1")
+	}
+	// 非法 env 不算表态：继续读库（拼错一个词不许把限流阀关掉）。
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "maybe")
+	if !adaptiveRateLimitEnabled(&Engine{St: s}) {
+		t.Fatal("非法 env 应回落到库内 1，实得关闭")
+	}
+}
+
+// TestAdaptiveRPMFromStageCandidates §7.3 E2：初始间隔必须按声明配额派生。
+//
+// 判据只看「能按 (端点,模型) 找到那个 RPM」与「端点末尾斜杠不同也算同一域」，
+// 不在测试里复制 60s/rpm 的换算（那是 Controller.Seed 的射程，见 adaptive 包用例）。
+func TestAdaptiveRPMFromStageCandidates(t *testing.T) {
+	s := newTestStore(t)
+	sm := config.StageModels{
+		"review": {
+			APIBase: "https://gw.example/v1/",
+			Model:   "review-model",
+			Candidates: []config.StageCandidate{
+				{APIBase: "https://gw.example/v1", Model: "review-model", RPM: 50},
+				{APIBase: "https://gw.example/v1", Model: "backup-model", RPM: 20},
+			},
+		},
+	}
+	raw, err := json.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetConfig("stage_models", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{St: s, Cfg: config.C}
+	if got := e.adaptiveRPMFor("https://gw.example/v1", "review-model"); got != 50 {
+		t.Fatalf("review-model 应读到声明 50 RPM，实得 %d", got)
+	}
+	if got := e.adaptiveRPMFor("https://gw.example/v1/", "backup-model"); got != 20 {
+		t.Fatalf("末尾斜杠不应影响同域匹配，实得 %d", got)
+	}
+	if got := e.adaptiveRPMFor("https://gw.example/v1", "undeclared"); got != 0 {
+		t.Fatalf("未声明的模型必须返回 0（保持不限速），实得 %d", got)
+	}
+}
+
+// TestAdaptiveWaitLogsDomain E1：真等待必须留一行带域标签的 `adaptive_wait_ms` 读数。
+//
+// 现网 41 条 429 无法定位是哪个端点/模型/Key 被限，就是因为旧日志没有域标签。
+// 这里按源码判（该行只在真等待分支里出现），行为侧由 adaptive 包的 Seed/Wait 用例承担。
+func TestAdaptiveWaitLogsDomain(t *testing.T) {
+	raw, err := os.ReadFile("adaptive_rate.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	if !strings.Contains(src, `"adaptive_wait_ms"`) {
+		t.Fatal("真等待后必须打 adaptive_wait_ms 读数（E1）")
+	}
+	for _, field := range []string{`"endpoint", d.Endpoint`, `"model", d.Model`, `"key", d.KeyFP`} {
+		if !strings.Contains(src, field) {
+			t.Fatalf("等待日志缺域标签 %s（排障无法定位是哪把 Key 被限）", field)
+		}
+	}
+	// 开关必须走 Engine（能读 system_config），不许退回包级 env-only 判定。
+	if !strings.Contains(src, "adaptiveRateLimitEnabled(e)") {
+		t.Fatal("调速开关未接 system_config（§7.4 env > system_config）")
 	}
 }

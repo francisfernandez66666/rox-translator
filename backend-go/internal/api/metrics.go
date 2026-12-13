@@ -262,6 +262,17 @@ func (s *Server) metricsText() string {
 		sb.WriteString(fmt.Sprintf("translator_llm_breaker_open %d\n", open))
 		sb.WriteString("# HELP translator_llm_error_rate LLM 调用窗口错误率(0~1)\n# TYPE translator_llm_error_rate gauge\n")
 		sb.WriteString(fmt.Sprintf("translator_llm_error_rate %v\n", s.Engine.ErrorRate()))
+
+		// ★ 工单150 §七 E1：429 自适应调速累计观测。
+		//   429 是突发型，单条日志会被采样丢掉；只有累计量能在「限流开始变多」那天被看板看见。
+		//   只出总数，不出端点/模型/Key（域内细节留在日志里按 trace_id 追）。
+		st := engine.AdaptiveStats()
+		sb.WriteString("# HELP translator_adaptive_rate_limited_total 429 触发的乘性减次数\n# TYPE translator_adaptive_rate_limited_total counter\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_rate_limited_total %d\n", st.RateLimited))
+		sb.WriteString("# HELP translator_adaptive_wait_ms_total 按域调速真等待毫秒累计\n# TYPE translator_adaptive_wait_ms_total counter\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_wait_ms_total %d\n", st.WaitMs))
+		sb.WriteString("# HELP translator_adaptive_wait_total 按域调速真等待次数\n# TYPE translator_adaptive_wait_total counter\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_wait_total %d\n", st.WaitCount))
 	}
 
 	// ★ B1（2026-09-19 流式与性能增强方案）：prompt 缓存命中 + 流式 TTFT 观测。

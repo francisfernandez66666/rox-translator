@@ -165,11 +165,11 @@ func (e *Engine) reviewChatOnce(ctx context.Context, base, key, model string,
 	callCtx := llm.WithUsageProbe(ctx, func(_, out int64) { completion = out })
 	if sink := streamSinkInnerFromCtx(callCtx); sink != nil {
 		// ★ 工单150 §七 E3：拨号前按域等待，回来按结果更新 AIMD（429 乘性减/成功加性增）。
-		if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {
+		if werr := e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM); werr != nil {
 			return "", "", werr, completion
 		}
 		c, f, serr := e.LLM.StreamChat(callCtx, base, key, model, messages, budget, e.Cfg.FallbackTemp, sink)
-		adaptiveObserve(ctx, base, model, key, serr)
+		e.adaptiveObserve(ctx, base, model, key, serr)
 		if serr == nil {
 			// ★ 2026-12-04 D7 第 3 道闸（接线点①）：复核回执进门就剥内联思考标签。
 			//   放在这里而不是各采纳点，是因为**三条复核腿（单段/批量/文件救援）都从这条函数取回执**；
@@ -183,11 +183,11 @@ func (e *Engine) reviewChatOnce(ctx context.Context, base, key, model string,
 			"err", serr.Error(), "budget", budget)
 	}
 	// ★ 工单150 §七 E3：非流式支同域等待 + 观测（与流式支同一把控制器）。
-	if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {
+	if werr := e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM); werr != nil {
 		return "", "", werr, completion
 	}
 	content, finish, err = e.LLM.CallChat(callCtx, base, key, model, messages, budget, false, e.Cfg.FallbackTemp)
-	adaptiveObserve(ctx, base, model, key, err)
+	e.adaptiveObserve(ctx, base, model, key, err)
 	// ★ 2026-12-04 D7 第 3 道闸（接线点①，非流式那一支）：与上面流式支同一口径。
 	return stripReasoningTags(content), finish, err, completion
 }

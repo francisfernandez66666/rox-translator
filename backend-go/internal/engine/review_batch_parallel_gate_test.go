@@ -5,8 +5,9 @@
 // 复核腿却发生 152 次调用、中位间隔 20s——因为 `ReviewTranslationBatch` 是**串行 for 循环**，
 // 且 15 段/批 ≈ 3750 字必撞旧上限 32768，思考链吃满后 `budget_exhausted` 拆半（9 次），
 // 调用数翻几倍。两处修法各有一条锁：
-//   M1 并发：批与批之间可真并行（不是"看起来并行了但仍串行"）
-//   M2 分档：待产出字符越长，预算上限档越高（32768 → 49152 → 65536）
+//
+//	M1 并发：批与批之间可真并行（不是"看起来并行了但仍串行"）
+//	M2 分档：待产出字符越长，预算上限档越高（32768 → 49152 → 65536）
 //
 // 方言口径（AGENTS §一·4）：本族固定内存 SQLite + 假上游，不碰外网。
 // ============================================
@@ -134,6 +135,12 @@ func TestReviewBatchRunsChunksInParallel(t *testing.T) {
 	// 设 0 ⇒ 每次现查库内配置（下面已把库内 online_api_base 指回假上游）。
 	t.Setenv("LLM_CONFIG_RELOAD_TTL_SEC", "0")
 	t.Setenv("REVIEW_BATCH_STAGGER_MS", "0") // 本条只测"能不能并行"，错峰另有用例 // 关流式首拨：否则每次批会多一次回退调用，干扰并发读数
+	// ★ 2026-12-13 工单150 §七 E3：按声明配额（复核档默认 50 RPM）派生的初始间隔是 1.2s，
+	//   远大于本用例假上游的 150ms 响应 ⇒ 按域调速会把 4 个批**顺序**放行，峰值恒 1。
+	//   那是调速腿的射程（由 adaptive 包 Seed/Wait 用例与 M0491 钉住），不是"并发结构退化成串行"。
+	//   本条要证的仍是「批与批之间是真并发」，故关掉调速隔离变量；反证 M0419（循环改回串行）
+	//   在本档下峰值同样恒 1，射程不变。
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "0")
 
 	u := &reviewParStub{delay: 150 * time.Millisecond}
 	e := reviewParEngine(t, u)
@@ -188,7 +195,6 @@ func TestReviewBudgetCeilingTiersByChars(t *testing.T) {
 		t.Fatalf("15 段/批（3750 字）应拿到高于旧上限 %d 的预算，实得 %d（分档没生效）", reviewBudgetCeilingTier1, got)
 	}
 }
-
 
 // TestReviewBatchStaggerKnob 错峰档位：0 合法（回滚）、默认 300、超限钳 2000、非法走默认。
 func TestReviewBatchStaggerKnob(t *testing.T) {

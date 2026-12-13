@@ -102,6 +102,72 @@ func TestAIMDDomainsIndependent(t *testing.T) {
 	}
 }
 
+// TestAIMDSeedFromDeclaredRPM 验证「声明配额 ⇒ 初始间隔」与「加性恢复不跌破声明档」。
+//
+// 旧控制器下限恒 0：既让「已知 50 RPM」的域在首次 429 前完全不限速（E2 要求按声明配额起），
+// 又会让几十次成功后把限流域洗回不限速。两半都必须在同一条测试里判，只判前一半会漏掉后一半。
+func TestAIMDSeedFromDeclaredRPM(t *testing.T) {
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "1")
+	c := New(Config{MaxInterval: 5 * time.Second, AddStep: 10 * time.Millisecond, MulFactor: 2})
+	d := Domain{Endpoint: "https://gw/v1", Model: "review", KeyFP: "abc"}
+
+	c.Seed(d, 50) // 60s / 50 = 1.2s
+	if got, want := c.IntervalOf(d), 1200*time.Millisecond; got != want {
+		t.Fatalf("50 RPM 的初始间隔应为 %v，实得 %v", want, got)
+	}
+	// 加性恢复不许跌破声明档：连成功 200 次仍应停在 base。
+	for i := 0; i < 200; i++ {
+		c.ObserveSuccess(d)
+	}
+	if got, want := c.IntervalOf(d), 1200*time.Millisecond; got != want {
+		t.Fatalf("加性恢复跌破声明配额（应 %v，实得 %v）⇒ 限流域会被成功样本洗白", want, got)
+	}
+	// 429 之后继续按乘性减，且 Seed 不许把它洗回初始值。
+	c.ObserveRateLimit(d, 0)
+	if iv := c.IntervalOf(d); iv <= 1200*time.Millisecond {
+		t.Fatalf("429 后间隔应大于声明档，实得 %v", iv)
+	}
+	c.Seed(d, 10000) // 已有状态，Seed 必须 no-op
+	if iv := c.IntervalOf(d); iv <= 1200*time.Millisecond {
+		t.Fatalf("已有调速状态时 Seed 必须 no-op，实得 %v", iv)
+	}
+}
+
+// TestAIMDSeedZeroRPMKeepsUnlimited 验证未声明配额（rpm<=0）时保持历史「不限速」行为。
+// 向后兼容是这条腿的全部意义：没有配额声明的部署不许因为本批而突然被限速。
+func TestAIMDSeedZeroRPMKeepsUnlimited(t *testing.T) {
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "1")
+	c := New(Config{MaxInterval: 5 * time.Second, AddStep: 10 * time.Millisecond})
+	d := Domain{Endpoint: "e", Model: "m"}
+	c.Seed(d, 0)
+	if got := c.IntervalOf(d); got != 0 {
+		t.Fatalf("未声明配额时不应产生初始间隔，实得 %v", got)
+	}
+	if err := c.Wait(context.Background(), d); err != nil {
+		t.Fatalf("未声明配额时 Wait 必须立即返回，实得 %v", err)
+	}
+}
+
+// TestAIMDWaitReservesNextSlot 验证等待后预约下一格（令牌桶等价形态）。
+// 只「等到点」不预约的话，并发请求会一起等到同一时刻再齐发，429 被摊成"每秒一波"。
+func TestAIMDWaitReservesNextSlot(t *testing.T) {
+	t.Setenv("ADAPTIVE_RATE_LIMIT", "1")
+	c := New(Config{MaxInterval: 5 * time.Second, AddStep: 10 * time.Millisecond})
+	d := Domain{Endpoint: "e", Model: "m"}
+	c.Seed(d, 100) // 600ms
+	if err := c.Wait(context.Background(), d); err != nil {
+		t.Fatalf("首格应立即可用，实得 %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := c.Wait(ctx, d); err == nil {
+		t.Fatal("第二格应被预约（同域并发不得齐发）")
+	}
+	if st := c.Stats(); st.RateLimited != 0 {
+		t.Fatalf("等待不是 429，不应计入 rate_limited，实得 %d", st.RateLimited)
+	}
+}
+
 // TestParseEnvDuration 验证毫秒环境变量的解析口径：合法数字按毫秒读取，
 // 非法/缺省值回落到给定的默认时长，杜绝脏配置把退避窗口设成 0 或负数。
 func TestParseEnvDuration(t *testing.T) {

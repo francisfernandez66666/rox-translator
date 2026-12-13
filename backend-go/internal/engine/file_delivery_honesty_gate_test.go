@@ -62,6 +62,14 @@ var fdhAllow = map[string]string{
 	//   救不回时由 retranslateMissingWithContext 的收尾块进 untranslated/gate_warnings，
 	//   客户面照常看到「未译出」那一节。本 WARN 只记成因（阶段模型失效），不是新增静默。
 	"上下文重译：复核模型不可用，回落初翻模型重试": "换腿不是换尺子：回落仍走 fileTranslationUsable，救不回时调用方进 untranslated/gate_warnings；本 WARN 只记成因",
+	// ★ 2026-12-13 工单150 §七 E4：复核阶段拿到 401/403/404（配置故障）时**跳过**「回落初翻模型」，
+	//   本函数返回 ("", false) ⇒ 调用方 retranslateMissingWithContext 把该段计入
+	//   untranslated/untranslatedSegments（客户可见「未译出」一节），不是静默交付。
+	//   本 WARN 补的是成因读数（哪一档配置坏了），不承担客户可见性。
+	"上下文重译：复核阶段配置故障，跳过初翻回落": "本函数返回不可用 ⇒ 调用方进 untranslated/gate_warnings；本 WARN 只记成因（配置故障），不静默",
+	// ★ 2026-12-11 工单149 C线：降级档（复核冷却/回落）不再用初翻模型接手高难重译。
+	//   同样返回 ("", false)，由调用方按原文回落并点名；本 WARN 只记「这一轮为什么没救」。
+	"上下文重译：降级档跳过回落重试": "本函数返回不可用 ⇒ 调用方进 untranslated/gate_warnings；本 WARN 只记成因（能力降级），不静默",
 	// ★ 2026-11-22 tv9：候选撞上 fileCtxRetryMax 时点名"被截掉几段、分属哪一档"。
 	//   这不是新增的静默退化：被截掉的那些段**状态与重译前完全一样**——缺失段紧随其后进
 	//   untranslated/untranslatedSegments（同函数收尾块），形态不过的段由紧随其后的

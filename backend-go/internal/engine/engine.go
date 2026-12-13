@@ -2556,13 +2556,13 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 					return "", ctx.Err() // ★ D9：取消即止损，不再打后续供应商
 				}
 				// ★ 工单150 §七 E3：降级链备用候选同样按域调速（每把 Key 独立退避）。
-				if werr := adaptiveWaitBefore(ctx, r.APIBase, r.Model, r.APIKey); werr != nil {
+				if werr := e.adaptiveWaitBefore(ctx, r.APIBase, r.Model, r.APIKey, 0); werr != nil {
 					return "", werr
 				}
 				fStart := time.Now()
 				content, finishReason, err = e.LLM.CallChat(ctx, r.APIBase, r.APIKey, r.Model, messages, maxTokens, false, cfg.FallbackTemp)
 				e.observeRoute(r.APIBase, r.Model, time.Since(fStart), err) // ★ H7：降级链样本
-				adaptiveObserve(ctx, r.APIBase, r.Model, r.APIKey, err)
+				e.adaptiveObserve(ctx, r.APIBase, r.Model, r.APIKey, err)
 				if err == nil {
 					model = r.Model
 					base = r.APIBase
@@ -3283,11 +3283,11 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			{"role": "user", "content": sb.String()},
 		}
 		// ★ 工单150 §七 E3：批量并发点同样按域调速（与主网关同控制器）。
-		if werr := adaptiveWaitBefore(ctx, base, model, key); werr != nil {
+		if werr := e.adaptiveWaitBefore(ctx, base, model, key, 0); werr != nil {
 			return "", "", werr
 		}
 		content, finish, err := e.LLM.CallChat(ctx, base, key, model, messages, maxTokens, hunyuan, cfg.FallbackTemp)
-		adaptiveObserve(ctx, base, model, key, err)
+		e.adaptiveObserve(ctx, base, model, key, err)
 		// 429/网络错误 → 429 先 sleep 5s 避峰，再用 fallback 模型重试一次
 		//（base/key 沿用解析结果，不再回退 cfg.Online* 常量）
 		if err != nil && (isRateLimited(err) || isNetworkError(err)) {

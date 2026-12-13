@@ -50,6 +50,54 @@ type Controller struct {
 	cfg  Config
 	next map[string]time.Time     // 域 → 下一次放行时间
 	iv   map[string]time.Duration // 域 → 当前间隔
+	// base 域 → 由声明配额派生出的初始间隔（RPM 下限）。
+	// 加性恢复只能回到这一档，不能一路回到 0——否则「声明 50 RPM」会被几十次成功
+	// 悄悄洗成不限速，下一次高峰又整片 429（E2「上限不超过声明配额」的反向）。
+	base map[string]time.Duration
+
+	// 进程级观测计数（/metrics 与排障日志共用，不参与调速决策）。
+	// 为什么不落日志单靠日志：429 是突发型，单条日志会被采样丢掉，只有累计量
+	// 能在「限流开始变多」那天被看板看见（口径同 llm 的 prompt_over_threshold）。
+	rateLimited int64 // 429 观测次数（每次乘性减记 1）
+	waitMs      int64 // 真等待毫秒合计
+	waitCount   int64 // 真等待次数
+}
+
+// Stats 自适应调速累计观测（进程级，单调递增）。
+type Stats struct {
+	RateLimited int64
+	WaitMs      int64
+	WaitCount   int64
+}
+
+// Seed 按声明配额给域一个初始间隔（60s / rpm），只在该域还没有状态时生效。
+//
+// 为什么初始值必须来自声明配额：旧控制器下限恒 0，首次 429 之前完全不限速，
+// 于是「复核账户 50 RPM」这种已知配额也要先撞一轮限流才收敛（E2）。
+// rpm<=0 表示未声明，不做任何事（保持历史「不限速」行为，向后兼容）。
+func (c *Controller) Seed(d Domain, rpm int) {
+	if c == nil || !Enabled() || rpm <= 0 {
+		return
+	}
+	iv := time.Duration(float64(time.Minute) / float64(rpm))
+	if iv <= 0 {
+		return
+	}
+	if iv > c.cfg.MaxInterval {
+		iv = c.cfg.MaxInterval
+	}
+	k := d.Key()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.base[k]; ok {
+		return // 已有状态（可能是 429 之后），不许用初始值把它洗回去
+	}
+	c.base[k] = iv
+	c.iv[k] = iv
+	// 首个请求立即放行；节拍由后续 ObserveSuccess 与 Wait 的预约推进。
+	if _, ok := c.next[k]; !ok {
+		c.next[k] = time.Now()
+	}
 }
 
 // New 建控制器；cfg 零值字段填默认。
@@ -66,7 +114,7 @@ func New(cfg Config) *Controller {
 	if cfg.MinInterval < 0 {
 		cfg.MinInterval = 0
 	}
-	return &Controller{cfg: cfg, next: map[string]time.Time{}, iv: map[string]time.Duration{}}
+	return &Controller{cfg: cfg, next: map[string]time.Time{}, iv: map[string]time.Duration{}, base: map[string]time.Duration{}}
 }
 
 // Enabled 总开关（env ADAPTIVE_RATE_LIMIT，默认开；0/off/false 关闭）。
@@ -81,12 +129,30 @@ func Enabled() bool {
 
 // Wait 在该域的下一次放行时间之前等待；尊重 ctx 取消/deadline。
 // 关闭开关或域未退避时立即返回 nil。
+//
+// ★ 2026-12-13 补腿（E2 令牌桶的等价形态）：等待后**预约下一格**（next += 当前间隔），
+// 否则并发请求会一起等到同一个时刻再齐发，429 只被摊到"每秒一波"而不是被真正限速。
+// 未声明配额且从未 429 的域 iv=0 ⇒ 仍是立即放行，与改造前逐字等价。
 func (c *Controller) Wait(ctx context.Context, d Domain) error {
 	if c == nil || !Enabled() {
 		return nil
 	}
+	k := d.Key()
 	c.mu.Lock()
-	when := c.next[d.Key()]
+	when := c.next[k]
+	iv := c.iv[k]
+	if !when.IsZero() {
+		now := time.Now()
+		slot := when
+		if slot.Before(now) {
+			slot = now
+		}
+		// 预约下一格：即使本次因 ctx 取消没有放行，也不把"这段时间"重复让给下一个请求
+		//（宁可偶发多退一次，也不要把同一窗口放给一批并发请求——那正是 429 的来源）。
+		if iv > 0 {
+			c.next[k] = slot.Add(iv)
+		}
+	}
 	c.mu.Unlock()
 	if when.IsZero() {
 		return nil
@@ -99,10 +165,29 @@ func (c *Controller) Wait(ctx context.Context, d Domain) error {
 	defer t.Stop()
 	select {
 	case <-t.C:
+		c.noteWait(delay)
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// noteWait 记一笔真等待（/metrics 用）。
+func (c *Controller) noteWait(d time.Duration) {
+	c.mu.Lock()
+	c.waitMs += d.Milliseconds()
+	c.waitCount++
+	c.mu.Unlock()
+}
+
+// Stats 读累计观测快照。
+func (c *Controller) Stats() Stats {
+	if c == nil {
+		return Stats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Stats{RateLimited: c.rateLimited, WaitMs: c.waitMs, WaitCount: c.waitCount}
 }
 
 // ObserveSuccess 成功一次：间隔加性恢复（interval − AddStep，下限 MinInterval），同时把
@@ -115,8 +200,14 @@ func (c *Controller) ObserveSuccess(d Domain) {
 	defer c.mu.Unlock()
 	k := d.Key()
 	iv := c.iv[k] - c.cfg.AddStep
-	if iv < c.cfg.MinInterval || iv < 0 {
-		iv = c.cfg.MinInterval
+	// 加性恢复的下限＝声明配额派生的初始间隔（base）与 MinInterval 的较大者。
+	// 没有这一档，「50 RPM」会在几十次成功后被洗成不限速。
+	floor := c.cfg.MinInterval
+	if b := c.base[k]; b > floor {
+		floor = b
+	}
+	if iv < floor || iv < 0 {
+		iv = floor
 	}
 	c.iv[k] = iv
 	if iv > 0 {
@@ -135,6 +226,7 @@ func (c *Controller) ObserveRateLimit(d Domain, retryAfter time.Duration) time.D
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	k := d.Key()
+	c.rateLimited++
 	iv := c.iv[k]
 	if iv <= 0 {
 		iv = c.cfg.AddStep
@@ -172,6 +264,7 @@ func (c *Controller) Reset(d Domain) {
 	defer c.mu.Unlock()
 	delete(c.next, d.Key())
 	delete(c.iv, d.Key())
+	delete(c.base, d.Key())
 }
 
 // IntervalOf 读某域当前间隔（观测/测试用，不持锁等待）。

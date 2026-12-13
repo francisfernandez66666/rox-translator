@@ -48,8 +48,17 @@ func TestDocGateBlockMessageIgnoresWarnings(t *testing.T) {
 func TestFileDeliveryBlockReturnsBlockAsIs(t *testing.T) {
 	src := dropGoComments(readEngineSource(t, "file.go"))
 	// 正向：正确形态在位。
-	if !strings.Contains(src, "return &FileTranslateResult{Skill: \"translation\", Error: block}") {
+	// ★ 2026-12-13 工单150 复核：原判据钉的是单行字面量
+	//   `return &FileTranslateResult{Skill: "translation", Error: block}`；
+	//   2026-12-09 起该分支为驳回单补了 Data（工单要留下"最后译成了什么"），
+	//   结构体变成多行 ⇒ 旧判据**恒红**（判据比实现先坏，不是产品缺陷）。
+	//   这里改钉语义：拒绝分支返回的 Error 必须就是 block 本身，且全文件只有这一处
+	//   直接交出 block（不许多拼前缀、也不许退化成别处另写一份）。排版不参与判定。
+	if !strings.Contains(src, "return &FileTranslateResult{") || !strings.Contains(src, "Error: block,") {
 		t.Fatal("file.go 的文档门禁拒绝分支必须直接返回 block（E1 的正确形态不见了）")
+	}
+	if n := strings.Count(src, "Error: block,"); n != 1 {
+		t.Fatalf("file.go 里直接交出 block 的分支应恰好 1 处，实得 %d 处（拒绝串可能被分裂成两套文案）", n)
 	}
 	// 负向：旧的双前缀写法不许回来。
 	if strings.Contains(src, "\"文档门禁阻断：\" + block") {

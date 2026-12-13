@@ -197,7 +197,7 @@ var termRulesByLang = map[string][]HebrewTermRule{
 		{Source: "欧美", Required: "أوروبا وأمريكا", Lang: "ar"},
 	},
 	"th": {
-		{Source: "线索", Required: "لีด", Lang: "th"},
+		{Source: "线索", Required: "ลีด", Lang: "th"},
 		{Source: "成交", Required: "ปิดการขาย", Lang: "th"},
 		{Source: "科目", Required: "หมวดบัญชี", Lang: "th"},
 		{Source: "漏斗", Required: "กรวยการขาย", Lang: "th"},

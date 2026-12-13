@@ -788,6 +788,12 @@ func (c *Client) CallChat(ctx context.Context, baseURL, apiKey, model string, me
 // 参数：baseURL/apiKey/model=请求配置，messages=消息，maxTokens=最大 token，
 // fallbackTemp=温度，onRateLimited=触发 429 时的回调（可选）。
 // 返回：content 与 finishReason；429 时自动换 cfg.HunyuanFallbackModel 重试。
+//
+// ⚠️ 2026-12-13 工单150 §7.2 登记：本函数**生产零调用方**（调用点仅 client_test.go 三例），
+// 刻意不再接线。它做的正是裁决否掉的那件事——429 后固定睡 2s 并换 HunyuanFallbackModel 重试；
+// 而 429 的正确对策是**按域自适应调速、不换初翻模型**（换模型不释放原上游配额，见 internal/adaptive）。
+// 现役 429 处理在 engine.adaptiveWaitBefore/adaptiveObserve（§七 E2/E3，接复核腿与批量链）。
+// 保留此函数只为既有单测的行为锁；新增调用点前先回答「为什么不走 adaptive」。
 func (c *Client) CallChatFallback(ctx context.Context, baseURL, apiKey, model string,
 	messages []map[string]string, maxTokens int, fallbackTemp float64,
 	onRateLimited func()) (content string, finishReason string, err error) {
