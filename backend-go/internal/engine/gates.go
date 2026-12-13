@@ -491,9 +491,11 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		}
 
 		// ★ 2026-11-30 文档级门禁改造：段落级闸门跑完后，再按源文行序跑一次整篇断言。
-		// 只对希伯来语首批数据生效（术语表与知识库都是 he 口径），其他语言维持既有行为。
+		// ★ 工单150 A2：从 `lc == "he"` 改为按语种档位选断言集——he 存量 + 任何在 glossary
+		// 有术语数据的语种都跑整篇断言；FID-04 长度比仍是 he 专属（RunDocument 内部 lang=="he" 守卫）。
+		// 非 he 语种新增的是术语/专名断言，不是把 he 的全套门禁整体搬过去。
 		// 行级断言依赖行号对齐，因此这里必须用 texts 的原始顺序，不能用 map 遍历顺序。
-		if lc == "he" {
+		if docGateLangEnabled(lc) {
 			orderedSrc := make([]string, 0, len(texts))
 			orderedTr := make([]string, 0, len(texts))
 			for _, s := range texts {
@@ -847,6 +849,16 @@ func docGateRescueEnabled() bool {
 	return true
 }
 
+// docGateLangEnabled 该语种是否跑整篇文档门禁（★ 工单150 A2：按语种档位选断言集）。
+// he 存量恒开；其它语种由 glossary 是否有该语种的定稿术语数据决定（数据即开关），
+// 避免给完全没有术语数据的语种凭空套上 he 口径的 STR/FID 全套断言。
+func docGateLangEnabled(lang string) bool {
+	if lang == "he" {
+		return true
+	}
+	return translationqa.LangHasTermData(lang)
+}
+
 // docGateAckEnabled ack 与兜底腿的 kill-switch（默认开）。
 // `DOC_GATE_ACK=0|off|false` ⇒ ack 恒空、兜底腿不执行（C3 回到"回退后仍被自己判死"的旧行为）。
 // 兜底腿与它同生共死：不许出现"标记了未译出却还是被拒"的半态。
@@ -936,6 +948,12 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 			addTarget(h.Line, h.ID, true) // 允许"重译仍不过 ⇒ 按原文兜底并点名"
 		case "FID-01", "SRC-02a":
 			addTarget(h.Line, h.ID, false) // 数字类：重译可试，绝不降级
+		case "TERM-01":
+			// ★ 工单150 C2：整篇门禁发现的术语 P0 此前走 default:continue，模型从未拿到反馈。
+			// TERM-01 是行级命中（Hit.Line>0），直接映射为段级重译目标；Subject 是命中的源词，
+			// 救援腿据此从 termContractNote 拿到该词的定稿译法（同源出口）。
+			// allow=true：术语重译仍不过 ⇒ 可按原文兜底并点名（不是数字/品牌的一票否决档）。
+			addTarget(h.Line, h.ID, true)
 		case "TERM-03":
 			if strings.TrimSpace(h.Subject) == "" {
 				continue // 历史构造命中无 Subject，保持旧行为

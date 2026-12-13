@@ -16,7 +16,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -848,7 +850,7 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	// ★ D15（2026-09-12）：改抛类型化 StatusError——限流/鉴权判定不再依赖
 	// 文案子串（供应商改措辞即失灵），errors.As 直达状态码。
 	if resp.StatusCode == 429 {
-		return failChat(ctx, endpoint, model, &StatusError{Code: 429})
+		return failChat(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, 429, ""))
 	}
 	// ★ 修法 E（2026-10-04 〇-AR 第 2 波 · 缺陷 ⑭/#13）：401/403 也改抛**类型化** StatusError。
 	//   旧形态这里退裸 fmt.Errorf("api key 无效 (401)")，于是两条判定同时失灵：
@@ -860,11 +862,11 @@ func (c *Client) doChat(ctx context.Context, endpoint, apiKey string, payload ch
 	//   见 deploy/check_upstream_401.sh 与其保鲜锁），响应体摘要非空时追加在后面。
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return failChat(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true})
+		return failChat(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, resp.StatusCode, string(b)))
 	}
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return failChat(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b)})
+		return failChat(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, resp.StatusCode, string(b)))
 	}
 
 	// 解析 OpenAI 兼容响应（限制读取 4MB 防异常大响应）
@@ -969,15 +971,16 @@ func (c *Client) StreamChat(ctx context.Context, baseURL, apiKey, model string,
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == 429:
-		return failStream(ctx, endpoint, model, &StatusError{Code: 429})
+		return failStream(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, 429, ""))
 	// ★ 修法 E：流式腿与同步腿同一口径（401/403 类型化，判定不靠文案子串），
 	//   否则「非流式已经短路重试了、流式还在三试」——对话面正是走这条腿。
+	// ★ 工单150 §七 E1：带域标签 + Retry-After，供 AIMD 定点调速。
 	case resp.StatusCode == 401, resp.StatusCode == 403:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return failStream(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b), Auth: true})
+		return failStream(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, resp.StatusCode, string(b)))
 	case resp.StatusCode != 200:
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return failStream(ctx, endpoint, model, &StatusError{Code: resp.StatusCode, Body: string(b)})
+		return failStream(ctx, endpoint, model, statusErrorFromResponse(resp, endpoint, model, apiKey, resp.StatusCode, string(b)))
 	}
 	// 非 SSE 响应（mock/不兼容端点返回 application/json）：不消费，判为不支持流式
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
@@ -1107,6 +1110,66 @@ func isRateLimit(err error) bool {
 	return strings.Contains(err.Error(), "429") // 兼容旧文案/透传错误
 }
 
+// keyFingerprint 只取密钥短指纹（末 6 位 + SHA 前 4 位），供排障定位是哪把 Key，
+// 绝不把明文密钥写进日志。空 Key 返回空串。
+func keyFingerprint(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	suffix := key
+	if len(suffix) > 6 {
+		suffix = suffix[len(suffix)-6:]
+	}
+	return fmt.Sprintf("%s…%s", hex.EncodeToString(sum[:2]), suffix)
+}
+
+// parseRetryAfter 解析 Retry-After 头（整数秒或 HTTP-date）；无头/非法返回 0，钳 0–60s。
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if sec, err := strconv.Atoi(v); err == nil {
+		d := time.Duration(sec) * time.Second
+		if d < 0 {
+			return 0
+		}
+		if d > 60*time.Second {
+			return 60 * time.Second
+		}
+		return d
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0
+		}
+		if d > 60*time.Second {
+			return 60 * time.Second
+		}
+		return d
+	}
+	return 0
+}
+
+// statusErrorFromResponse ★ 工单150 §七 E1：构造带域标签的类型化错误，字段全部来自本次真实请求/响应。
+func statusErrorFromResponse(resp *http.Response, endpoint, model, apiKey string, code int, body string) *StatusError {
+	return &StatusError{
+		Code:            code,
+		Body:            body,
+		Auth:            code == 401 || code == 403,
+		Endpoint:        endpoint,
+		Model:           model,
+		KeyFingerprint:  keyFingerprint(apiKey),
+		RetryAfter:      parseRetryAfter(resp.Header.Get("Retry-After")),
+		RateLimitLimit:  resp.Header.Get("X-RateLimit-Limit"),
+		RateLimitRemain: resp.Header.Get("X-RateLimit-Remaining"),
+		RateLimitReset:  resp.Header.Get("X-RateLimit-Reset"),
+	}
+}
+
 // StatusError ★ D15：LLM HTTP 非 2xx 的类型化错误（承载状态码供 errors.As 判定）。
 type StatusError struct {
 	Code int
@@ -1114,6 +1177,17 @@ type StatusError struct {
 	// Auth ★ 修法 E（2026-10-04）：401/403 这类「换键/换权限才有救」的失败标记。
 	// 判定一律走这个字段或 Code，不许再看文案子串（供应商改措辞即失灵）。
 	Auth bool
+
+	// ★ 工单150 §七 E1：域标签 + 限流读数。现网 429/404 日志此前不带这些字段，
+	// 排障只能靠配置反推是哪个上游哪把 Key 限流；带上后可定点定位与自适应调速。
+	// Endpoint / Model 是请求实际用的端点与模型；KeyFingerprint 只存短指纹（不泄漏密钥）。
+	Endpoint        string
+	Model           string
+	KeyFingerprint  string
+	RetryAfter      time.Duration // Retry-After 响应头（秒或 HTTP-date 已归一成时长）；无头为 0
+	RateLimitLimit  string        // X-RateLimit-Limit 原值
+	RateLimitRemain string        // X-RateLimit-Remaining 原值
+	RateLimitReset  string        // X-RateLimit-Reset 原值
 }
 
 // Error 实现 error 接口：429 统一归一化为 rate_limited 标记，便于上游限流识别。

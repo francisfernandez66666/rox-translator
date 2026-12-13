@@ -173,8 +173,10 @@ func RunWithTerms(source, target, translation string, terms []TermRequirement) *
 		if !termContains(source, tm.Source) {
 			continue // 源文不含该术语，不适用
 		}
-		if tr != "" && termContains(tr, tm.Target) {
-			continue // 译文已含规定译法（拉丁术语忽略大小写，见 term_match.go）
+		// ★ 工单150 A1.3：与 TERM-01 / 段级比较共用同一把尺子（TermFollows），
+		// canonical 或任一 alias 命中即视为已遵循；关掉别名时逐字等价于旧的 termContains。
+		if tr != "" && TermFollows(tr, tm.Target, tm.Aliases) {
+			continue // 译文已含规定译法（含 alias 放行，见 term_match.go）
 		}
 		res.Checks = append(res.Checks, Check{"术语遵循", false, fmt.Sprintf("知识库术语「%s」应译作 %s，译文未体现", tm.Source, tm.Target)})
 		res.Pass = false

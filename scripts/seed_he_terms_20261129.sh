@@ -31,6 +31,7 @@ TSV="${TSV:-$ROOT/backend-go/internal/engine/testdata/he_terms_20261129.tsv}"
 TENANT_ID="${TENANT_ID:-1}"
 PACKAGE_ID="${PACKAGE_ID:-1}"
 MODULE="${MODULE:-brand}"
+LANG_FILTER="${LANG_FILTER:-}"   # ★ 工单150：可选只投某一语种（空＝全部 12 语种）
 APPLY=0
 
 while [ $# -gt 0 ]; do
@@ -38,32 +39,41 @@ while [ $# -gt 0 ]; do
     --apply)   APPLY=1; shift ;;
     --tenant)  TENANT_ID="${2:?--tenant 需要数值}"; shift 2 ;;
     --package) PACKAGE_ID="${2:?--package 需要数值}"; shift 2 ;;
+    --lang)    LANG_FILTER="${2:?--lang 需要语种码}"; shift 2 ;;
     -h|--help)
       sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) echo "未知参数：${1}（支持 --apply/--tenant/--package）" >&2; exit 2 ;;
+    *) echo "未知参数：${1}（支持 --apply/--tenant/--package/--lang）" >&2; exit 2 ;;
   esac
 done
 
 [ -f "$TSV" ] || { echo "FATAL|读不到事实源 ${TSV}" >&2; exit 2; }
 
-# 解析 TSV：跳过 # 注释与空行；列数必须恰好 2（多一个 TAB 会让译法被截断而脚本照样写库）。
+# 解析 TSV：★ 工单150 §8.5 三列 lang/source/required（12 语种 × 段级规则）。
+# 列数必须恰好 3——少一列会让语种错位、多一列会让译法截断，而脚本照样写库。
 PAIRS=()
 while IFS= read -r line || [ -n "$line" ]; do
   line="${line%$'\r'}"
   case "$line" in ''|'#'*) continue ;; esac
-  src="${line%%$'\t'*}"
-  dst="${line#*$'\t'}"
-  if [ "$src" = "$line" ] || [ -z "$src" ] || [ -z "$dst" ]; then
-    echo "FATAL|TSV 行列数不是 2：${line}" >&2; exit 2
+  lang="${line%%$'\t'*}"
+  rest="${line#*$'\t'}"
+  src="${rest%%$'\t'*}"
+  dst="${rest#*$'\t'}"
+  if [ "$lang" = "$line" ] || [ "$rest" = "$line" ] || [ "$src" = "$rest" ] || [ -z "$lang" ] || [ -z "$src" ] || [ -z "$dst" ]; then
+    echo "FATAL|TSV 行列数不是 3（lang/source/required）：${line}" >&2; exit 2
   fi
-  PAIRS+=("${src}"$'\t'"${dst}")
+  if [ -n "$LANG_FILTER" ] && [ "$lang" != "$LANG_FILTER" ]; then
+    continue
+  fi
+  PAIRS+=("${lang}"$'\t'"${src}"$'\t'"${dst}")
 done < "$TSV"
 
 N="${#PAIRS[@]}"
-if [ "$N" -lt 16 ]; then
-  echo "FATAL|事实源只有 ${N} 条（少于 DOCX 表 1 的 16 条，闸门已失明）" >&2; exit 2
+MIN_N=204   # ★ 工单150：17 段级词 × 12 语种；单语种过滤时下限＝17。
+if [ -n "$LANG_FILTER" ]; then MIN_N=17; fi
+if [ "$N" -lt "$MIN_N" ]; then
+  echo "FATAL|事实源只有 ${N} 条（少于下限 ${MIN_N}，闸门已失明）" >&2; exit 2
 fi
-echo "PLAN|terms=${N} tenant=${TENANT_ID} package=${PACKAGE_ID} module=${MODULE} apply=${APPLY}"
+echo "PLAN|terms=${N} lang_filter=${LANG_FILTER:-all} tenant=${TENANT_ID} package=${PACKAGE_ID} module=${MODULE} apply=${APPLY}"
 
 if [ "$APPLY" != "1" ]; then
   echo "DRY|不写库。前 3 条预览："
@@ -89,20 +99,28 @@ trap 'rm -f "$SQL"' EXIT
   echo '\set ON_ERROR_STOP on'
   echo 'BEGIN;'
   for pair in "${PAIRS[@]}"; do
-    src="${pair%%$'\t'*}"
-    dst="${pair#*$'\t'}"
+    lang="${pair%%$'\t'*}"
+    rest="${pair#*$'\t'}"
+    src="${rest%%$'\t'*}"
+    dst="${rest#*$'\t'}"
     # 美元引用（$he$…$he$）避免 " 与 ' 的转义：数据里出现 ASCII 引号（אירופה וארה"ב）时
     # 单引号拼串必须自己转义，漏一处就是语法错或写坏值。
     cat <<SQL
 INSERT INTO kb_entries (tenant_id,package_id,layer,source_lang,source_text,target_lang,target_text,module,created_at,updated_at)
-SELECT ${TENANT_ID},${PACKAGE_ID},1,'zh',\$he\$${src}\$he\$,'he',\$he\$${dst}\$he\$,'${MODULE}',\$he\$${TS}\$he\$,\$he\$${TS}\$he\$
-WHERE NOT EXISTS (SELECT 1 FROM kb_entries WHERE tenant_id=${TENANT_ID} AND package_id=${PACKAGE_ID} AND source_lang='zh' AND source_text=\$he\$${src}\$he\$ AND target_lang='he');
+SELECT ${TENANT_ID},${PACKAGE_ID},1,'zh',\$he\$${src}\$he\$,\$he\$${lang}\$he\$,\$he\$${dst}\$he\$,'${MODULE}',\$he\$${TS}\$he\$,\$he\$${TS}\$he\$
+WHERE NOT EXISTS (SELECT 1 FROM kb_entries WHERE tenant_id=${TENANT_ID} AND package_id=${PACKAGE_ID} AND source_lang='zh' AND source_text=\$he\$${src}\$he\$ AND target_lang=\$he\$${lang}\$he\$);
 UPDATE kb_entries SET target_text=\$he\$${dst}\$he\$, module='${MODULE}', layer=1, updated_at=\$he\$${TS}\$he\$
-WHERE tenant_id=${TENANT_ID} AND package_id=${PACKAGE_ID} AND source_lang='zh' AND source_text=\$he\$${src}\$he\$ AND target_lang='he';
+WHERE tenant_id=${TENANT_ID} AND package_id=${PACKAGE_ID} AND source_lang='zh' AND source_text=\$he\$${src}\$he\$ AND target_lang=\$he\$${lang}\$he\$;
+SQL
+    # ★ tm_segments 现网只有 he 列（非 he 语种走 kb_entries 的 target_lang 投影），
+    #   只对 he 写 TM，避免把非 he 译法塞进 he 列造成串味。
+    if [ "$lang" = "he" ]; then
+      cat <<SQL
 INSERT INTO tm_segments (zh_hash, zh, tenant_id, priority, pack_id, he, module, updated_at)
 VALUES (md5(\$he\$${src}\$he\$), \$he\$${src}\$he\$, ${TENANT_ID}, 1, ${PACKAGE_ID}, \$he\$${dst}\$he\$, '${MODULE}', \$he\$${TS}\$he\$)
 ON CONFLICT(zh_hash, tenant_id, pack_id) DO UPDATE SET he=EXCLUDED.he, priority=EXCLUDED.priority, module=EXCLUDED.module, updated_at=EXCLUDED.updated_at;
 SQL
+    fi
   done
   echo 'COMMIT;'
 } > "$SQL"

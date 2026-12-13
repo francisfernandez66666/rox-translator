@@ -44,6 +44,7 @@ import (
 	"unicode"
 
 	"translator/internal/config"
+	"translator/internal/translationqa"
 )
 
 // ScriptTokens 按**书写体系**把文本折算成 token 数（只用于预估，不进任何扣费路径）。
@@ -99,7 +100,29 @@ func ChatLegFixedTokens(sourceLang, targetLang, uiLang string) (initial, review 
 	allow := CulturePromptAllowanceTokens(targetLang)
 	initial += allow
 	review += allow
+	// ★ 工单150 A5：术语契约块进 user 可变区（初翻/复核两腿都有），预估按代表性块计入。
+	// 用与发送侧**同一个 formatter**（formatTermContract）生成代表性块，杜绝"改提示词不改预估"。
+	termAllow := ScriptTokens(TermContractRepresentativeBlock(targetLang))
+	initial += termAllow
+	review += termAllow
 	return initial, review
+}
+
+// TermContractRepresentativeBlock 生成一条代表性术语契约块，专供成本预估（A5）。
+// 与真实注入共用 formatTermContract（唯一 formatter）；canonical 取 glossary 真实数据，
+// 长度量级与线上真实块一致（一条硬约束 + 一条软条目），不把整份术语表塞进固定开销。
+func TermContractRepresentativeBlock(lang string) string {
+	hard := make([]termPair, 0, 1)
+	soft := make([]termPair, 0, 1)
+	for _, p := range translationqa.TermsFor("科目 线索", lang) {
+		tp := termPair{Source: p.Source, Target: p.Target, Aliases: p.Aliases}
+		if translationqa.IsHardTerm(p.Source, lang) {
+			hard = append(hard, tp)
+		} else {
+			soft = append(soft, tp)
+		}
+	}
+	return formatTermContract(hard, soft)
 }
 
 // CulturePromptAllowanceTokens 文化规则块进 prompt 的 token 预估（按默认上限 2000 字符）。

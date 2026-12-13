@@ -233,6 +233,15 @@ func (e *Engine) rescueReasonIsNonCall(ctx context.Context, reason string) bool 
 		observability.Info(ctx, "救援尝试未计入账本（非有效调用）", "reason", reason,
 			"ticket", llm.TicketIDFromCtx(ctx))
 		return true
+	case ctxRetryReasonTermP0:
+		// ★ 工单150 B3：术语硬约束已随 ctx 送达、但复核腿处于降级档（弱模型产物），
+		// 这种"约束送达但上游不可用"的失败不该烧光两套账本（12-11 段197 的教训）。
+		// 满能力档的术语违例仍照常计费（真拨了强模型还写错，该记）。
+		if qualityDegradedFromCtx(ctx) && termConstraintAllLegsEnabled(e) {
+			observability.Info(ctx, "救援尝试未计入账本（降级档术语违例）", "reason", reason,
+				"ticket", llm.TicketIDFromCtx(ctx))
+			return true
+		}
 	}
 	return false
 }

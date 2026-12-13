@@ -15,6 +15,7 @@ package translationqa
 import (
 	"embed"
 	"encoding/json"
+	"strings"
 	"sync"
 )
 
@@ -30,13 +31,43 @@ type Glossary struct {
 	Entries   []GlossaryEntry `json:"entries"`   // 源词到唯一译法的映射
 }
 
+// GlossaryLangTarget 一个语种下的定稿译法（★ 工单150 A1：canonical 带语种维度）。
+//
+// Target 是该 (源词, 语种) 的唯一事实源；Aliases 只做放行匹配（命中即视为已遵循），
+// 不进任何 Banned 集。allow_inflection / scope 沿用各自语种的匹配口径。
+type GlossaryLangTarget struct {
+	Target          string   `json:"target"`
+	Aliases         []string `json:"aliases,omitempty"`
+	AllowInflection bool     `json:"allow_inflection"`
+	Scope           string   `json:"scope"`
+}
+
 // GlossaryEntry 一条术语定稿。
+//
+// ★ 工单150 A1：canonical 唯一事实源是 Targets[lang]（带语种维度）。
+// 扁平字段 Target/AllowInflection/Scope/AllowedAbbreviation 仅保留 he 基线投影，
+// 由 loadAll 从 Targets["he"] 派生，供尚未切到 TermFor(lang) 的旧读者逐字节兼容；
+// 任何新代码不得再直接读扁平字段决定目标语译法，一律走 TermFor(lang)。
 type GlossaryEntry struct {
-	Source              string `json:"source"`                         // 中文源词
-	Target              string `json:"target"`                         // 目标语唯一译法
-	AllowInflection     bool   `json:"allow_inflection"`               // 是否允许词形变化（只影响匹配，不影响定稿写法）
-	Scope               string `json:"scope"`                          // global 或 section（section 即 h2 小节）
-	AllowedAbbreviation string `json:"allowed_abbreviation,omitempty"` // 允许的缩写形态
+	Source  string                        `json:"source"`  // 中文源词
+	Targets map[string]GlossaryLangTarget `json:"targets"` // 各语种定稿（唯一事实源）
+
+	// 以下为 he 基线投影，loadAll 派生；不写进 JSON。
+	Target              string `json:"-"`
+	AllowInflection     bool   `json:"-"`
+	Scope               string `json:"-"`
+	AllowedAbbreviation string `json:"-"`
+}
+
+// TermFor 返回该源词在 lang 下的规范译法与别名；该语种没有行 ⇒ ok=false（no-op）。
+// ★ 不写 default、不回退 en、不借用 he：某语种没数据必须显式表现为"没数据"，
+// 否则"没数据"会被静默当成"有数据"，第二把尺子当场长出来（方案 §8.4）。
+func (g GlossaryEntry) TermFor(lang string) (target string, aliases []string, ok bool) {
+	t, found := g.Targets[lang]
+	if !found || strings.TrimSpace(t.Target) == "" {
+		return "", nil, false
+	}
+	return t.Target, append([]string(nil), t.Aliases...), true
 }
 
 // BrandKnowledge 是品牌与产品专名的知识库快照；它替代了静态白名单。
@@ -117,6 +148,7 @@ type RepairRule struct {
 	Right  string   `json:"right"`
 	Mode   string   `json:"mode"`
 	Guard  string   `json:"guard"`
+	Lang   string   `json:"lang,omitempty"` // ★ 工单150 A1.1：空＝he；其它语种按码匹配
 }
 
 // GateConfig 是门禁阈值与运行口径的定稿件。
@@ -251,6 +283,19 @@ func loadAll() error {
 			if err := json.Unmarshal(raw, dst); err != nil {
 				loadErr = err
 				return
+			}
+		}
+		// ★ 工单150 A1：把 targets["he"] 投影回扁平字段，供尚未切到 TermFor 的旧读者
+		// （TERM-05 覆盖率、repair_dict 约束句）逐字节保持改造前行为。唯一事实源仍是 Targets。
+		for i := range glossaryData.Entries {
+			e := &glossaryData.Entries[i]
+			if h, ok := e.Targets["he"]; ok {
+				e.Target = h.Target
+				e.AllowInflection = h.AllowInflection
+				e.Scope = h.Scope
+				if len(h.Aliases) > 0 {
+					e.AllowedAbbreviation = h.Aliases[0]
+				}
 			}
 		}
 	})

@@ -41,6 +41,12 @@ type HebrewTermRule struct {
 	Source   string
 	Required string
 	Banned   []string
+	// Lang ★ 工单150 A1.1：空＝he（历史兼容）；其它语种按码匹配。
+	// 段级独有的 8 词与各语种植入副本由 HebrewTermRulesFor(lang) 提供。
+	Lang string
+	// Aliases ★ 工单150 A1.3：允许的旧写法；命中即视为已遵循，不进 Banned。
+	// 与 canonical 共用 TermFollows 一把尺子（gate/term_match.go）。
+	Aliases []string
 }
 
 // hebrewTermRules 希伯来语术语纠错表（唯一事实源）。
@@ -52,7 +58,8 @@ type HebrewTermRule struct {
 //
 // 排序：按 Source 首次出现在现网交付里的行号粗排（线索/成交/科目…），保证失败清单稳定。
 var hebrewTermRules = []HebrewTermRule{
-	{Source: "线索", Required: "ליד", Banned: []string{"סימפטומים", "ניצולים", "לידה", "קווי ידיעה"}},
+	// ★ 工单150 §1.2：3 处 canonical 冲突按 glossary 统一；旧写法进 Aliases 放行（不判死旧译文）。
+	{Source: "线索", Required: "לידים", Banned: []string{"סימפטומים", "ניצולים", "לידה", "קווי ידיעה"}, Aliases: []string{"ליד"}},
 	{Source: "成交", Required: "סגירת עסקה", Banned: []string{"חסד"}},
 	{Source: "科目", Required: "סעיף", Banned: []string{"מדעים"}},
 	{Source: "漏斗", Required: "משפך המרה", Banned: []string{"פיפואיד"}},
@@ -62,13 +69,13 @@ var hebrewTermRules = []HebrewTermRule{
 	{Source: "接口清单", Required: "רשימת ממשקים", Banned: []string{"רשימת פרוטוקולים"}},
 	{Source: "知识库", Required: "מאגר ידע", Banned: []string{"אגן הידע"}},
 	{Source: "分层分组引擎", Required: "מנוע פילוח וקיבוץ", Banned: []string{"מנוע מחלקות מגובשות"}},
-	{Source: "评分模型", Required: "מודל ניקוד ללידים", Banned: []string{"מודל דירוג זיכרון"}},
+	{Source: "评分模型", Required: "מודל ניקוד", Banned: []string{"מודל דירוג זיכרון"}, Aliases: []string{"מודל ניקוד ללידים"}},
 	{Source: "核心编制", Required: "צוות ליבה", Banned: []string{"צוות חילוץ"}},
 	{Source: "第一个可用版本", Required: "הגרסה הזמינה הראשונה", Banned: []string{"ייצא הראשון"}},
 	{Source: "画像", Required: "פרופיל", Banned: []string{"תמונות"}},
 	{Source: "评论线程", Required: "שרשורי תגובות", Banned: []string{"סידור תווים"}},
 	{Source: "按席位", Required: "לפי מושב", Banned: []string{"לפי מיקום", "לפי מקום"}},
-	{Source: "欧美", Required: "אירופה וארה\"ב", Banned: []string{"המזרח התיכון"}},
+	{Source: "欧美", Required: "אירופה וארה״ב", Banned: []string{"המזרח התיכון"}, Aliases: []string{"אירופה וארה\"ב"}},
 }
 
 // HebrewTermRules 返回术语纠错表的**副本**（唯一事实源出口）。
@@ -81,32 +88,80 @@ func HebrewTermRules() []HebrewTermRule {
 	for i, r := range hebrewTermRules {
 		banned := make([]string, len(r.Banned))
 		copy(banned, r.Banned)
-		out[i] = HebrewTermRule{Source: r.Source, Required: r.Required, Banned: banned}
+		aliases := make([]string, len(r.Aliases))
+		copy(aliases, r.Aliases)
+		out[i] = HebrewTermRule{Source: r.Source, Required: r.Required, Banned: banned, Lang: r.Lang, Aliases: aliases}
 	}
 	return out
 }
 
-// HebrewTermViolations 返回"源文含该概念、译文却出现历史错译"的逐条说明。
+// HebrewTermRulesFor 返回某语种在段级术语纠错表的规则副本（★ 工单150 A1.1）。
+// he 与 HebrewTermRules() 同源逐字一致；非 he 从 termRulesByLang 取该语种的投放副本，
+// 查不到即返回 nil（no-op，不借用 he 的表）。
+func HebrewTermRulesFor(lang string) []HebrewTermRule {
+	if lang == "" || lang == "he" {
+		return HebrewTermRules()
+	}
+	rules, ok := termRulesByLang[lang]
+	if !ok {
+		return nil
+	}
+	out := make([]HebrewTermRule, len(rules))
+	copy(out, rules)
+	return out
+}
+
+// checkHebrewTermsKeep 执行「术语纠错」检查（检查 15）。
 //
-// 参数：
+// ★ 工单150 A1.1：不再 `target != "he"` 早退，改为按语种查表；查不到即 no-op（与今天非 he 一致）。
+// 非 he 语种的规则 Banned 为空（§8.3 不预造反例）⇒ 不会产生误杀，只在有实证错译时登记。
 //
-//	source      —— 源文（中文）。只用它判**语境**：不含该概念时整条规则跳过。
-//	translation —— 译文（希伯来语）。空串直接返回 nil（空译由检查 1 负责，不在这里重复判）。
-//
-// 返回空切片 ⇒ 通过。调用方（checkHebrewTermsKeep）负责把它收成 Check 项。
-// 纯函数：同一份输入永远同一串输出（顺序＝表顺序，不排序、不 map 遍历）。
+// 不适用时返回 nil（调用方跳过、不记 Check）：
+//   - 该语种没有段级术语规则（he 之外未投放的语种）；
+//   - 源文不含表中任何中文概念（没有语境，就没有"该概念被译错"这回事）。
+func checkHebrewTermsKeep(source, target, translation string) *Check {
+	rules := HebrewTermRulesFor(target)
+	if len(rules) == 0 {
+		return nil
+	}
+	// ★ §8.3：非 he 语种 Banned 为空是正常状态（不预造反例误杀正常译文）。
+	// 没有任何 Banned 可判时这条检查是空转，直接 no-op，不产出 Pass:true 噪音 Check；
+	// 一旦运营登记了实证错译（Banned 非空），这里自动激活。
+	hasBanned := false
+	for _, r := range rules {
+		if len(r.Banned) > 0 {
+			hasBanned = true
+			break
+		}
+	}
+	if !hasBanned || !hebrewTermsApplicableFor(source, rules) {
+		return nil
+	}
+	viols := hebrewTermViolationsFor(source, translation, rules)
+	if len(viols) == 0 {
+		return &Check{Name: CheckHebrewTerms, Pass: true}
+	}
+	return &Check{Name: CheckHebrewTerms, Pass: false, Detail: strings.Join(viols, "；")}
+}
+
+// HebrewTermViolations 返回 he 基线下的错译说明（兼容入口；等价于 HebrewTermViolationsFor(he)）。
 func HebrewTermViolations(source, translation string) []string {
+	return hebrewTermViolationsFor(source, translation, hebrewTermRules)
+}
+
+// hebrewTermViolationsFor 按给定规则集判错译（唯一实现，纯函数）。
+func hebrewTermViolationsFor(source, translation string, rules []HebrewTermRule) []string {
 	tr := strings.TrimSpace(translation)
 	if tr == "" {
 		return nil
 	}
 	var out []string
-	for _, r := range hebrewTermRules {
+	for _, r := range rules {
 		if strings.TrimSpace(r.Source) == "" || !strings.Contains(source, r.Source) {
-			continue // 语境闸：源文没提这个中文概念，不判（正常希伯来语用词不受影响）
+			continue // 语境闸：源文没提这个概念，不判
 		}
 		for _, bad := range r.Banned {
-			if bad == "" || !strings.Contains(tr, bad) {
+			if bad == "" || !termContains(tr, bad) {
 				continue
 			}
 			out = append(out, fmt.Sprintf("源文「%s」被误译为 %s（应为 %s）", r.Source, bad, r.Required))
@@ -115,30 +170,9 @@ func HebrewTermViolations(source, translation string) []string {
 	return out
 }
 
-// checkHebrewTermsKeep 执行「希伯来语术语纠错」检查（检查 15）。
-//
-// 不适用时返回 nil（调用方跳过、不记 Check）：
-//   - 目标语不是 he（这条判据是希伯来语专用，其他语种的错译归各自的数据/语义闸）；
-//   - 源文不含表中任何中文概念（没有语境，就没有"该概念被译错"这回事）。
-//
-// 与检查 14 同形：只在**真适用**时产生 Check 项，普通文本/其他语种零影响。
-func checkHebrewTermsKeep(source, target, translation string) *Check {
-	if target != "he" {
-		return nil
-	}
-	if !hebrewTermsApplicable(source) {
-		return nil
-	}
-	viols := HebrewTermViolations(source, translation)
-	if len(viols) == 0 {
-		return &Check{Name: CheckHebrewTerms, Pass: true}
-	}
-	return &Check{Name: CheckHebrewTerms, Pass: false, Detail: strings.Join(viols, "；")}
-}
-
-// hebrewTermsApplicable 判断源文是否命中表中至少一个中文概念（语境闸的唯一实现）。
-func hebrewTermsApplicable(source string) bool {
-	for _, r := range hebrewTermRules {
+// hebrewTermsApplicableFor 判断源文是否命中给定规则集里至少一个中文概念（语境闸唯一实现）。
+func hebrewTermsApplicableFor(source string, rules []HebrewTermRule) bool {
+	for _, r := range rules {
 		if strings.Contains(source, r.Source) {
 			return true
 		}

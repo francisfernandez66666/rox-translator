@@ -407,9 +407,14 @@ func TestReviewLegsCarryGlossaryRAG(t *testing.T) {
 	if !strings.Contains(block, "线索→לידים") {
 		t.Fatalf("复核 RAG 缺定稿译法：%q", block)
 	}
-	// 反向对照：非 he 不注入，否则会污染其它语种的提示词。
-	if other := reviewTermsBlock([]string{"线索"}, "en"); other != "" {
-		t.Errorf("非 he 不该注入定稿术语，实得 %q", other)
+	// ★ 工单150 §八：12 个目标语全部补齐定稿术语，en 也走同一条注入链（数据即开关）。
+	// 旧口径「非 he 不注入」已被本批作废——那正是「he 之外一条约束都没有」的缺口。
+	if other := reviewTermsBlock([]string{"线索"}, "en"); !strings.Contains(other, "线索→Lead") {
+		t.Errorf("en 应注入该语种的定稿术语（线索→Lead），实得 %q", other)
+	}
+	// 真正未投放术语数据的语种仍须 no-op（不回退 he、不借用 en）。
+	if none := reviewTermsBlock([]string{"线索"}, "xx-unknown"); none != "" {
+		t.Errorf("无术语数据的语种必须 no-op，实得 %q", none)
 	}
 	raw, err := os.ReadFile("engine.go")
 	if err != nil {

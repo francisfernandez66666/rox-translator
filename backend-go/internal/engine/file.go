@@ -908,6 +908,20 @@ const ctxRetryReasonMissing = "缺失"
 // 字面量必须与 segmentHintNote 的 case 串逐字一致（提示词档按它路由）。
 const ctxRetryReasonDocP0 = "文档门禁"
 
+// ctxRetryReasonTermP0 「救援候选违反术语硬约束」这一档的独立原因码（★ 工单150 C1）。
+// 只用于救援采纳层的账本分类，不改 fileTranslationRejectReason 的全局语义。
+const ctxRetryReasonTermP0 = "术语硬约束"
+
+// termRescueEnabled C1+C2 采纳术语条款 + 门禁转救援目标的开关（env TERM_RESCUE_TARGET，纯 env，
+// 因 engine/gates 该部分无 store 依赖；默认开）。关档逐字回到改造前的采纳与救援行为。
+func termRescueEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TERM_RESCUE_TARGET"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
 // formatNumberExpectations 把 gate 的换算结果拼成提示词里的短句。
 // 最多 6 条：长表格一格里可能挤着十几个数，全列出来会把提示词撑到盖过待译内容
 // （同 buildSegmentContext 的限长理由）；超出部分不提示也不会更坏——判据仍照旧判。
@@ -1093,9 +1107,13 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 	detFilled := 0
 	skipped := 0
 	defer func() {
+		// ★ 工单150 D1：术语契约读数与质量档位读数同级、同源，现网可追。
+		th, hard, soft, truncated, termDegraded := termContractReadout(ctx, lc, "retranslate", 12)
 		observability.Info(ctx, "上下文重译质量档位读数", "lang", lc,
 			"degraded", degraded, "targets", len(targets),
-			"skipped", skipped, "deterministic_filled", detFilled)
+			"skipped", skipped, "deterministic_filled", detFilled,
+			"term_contract", th, "term_hard", hard, "term_soft", soft,
+			"term_truncated", truncated, "term_degraded", termDegraded)
 	}()
 	if maxSegs <= 0 {
 		return out
@@ -1202,6 +1220,31 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 				"src", tg.text, "out", v, "reject", reject, "reason", tg.reason, "mark", ctxRetryMarker)
 			mark(ctx, lc, tg.text, reject)
 			continue
+		}
+		// ★ 工单150 C1：救援采纳层独立术语条款（不改全局 fileTranslationRejectReason 语义）。
+		// 只拦 TERM-01 黑名单级硬约束：候选缺 canonical/alias 即拒绝，记独立原因码；
+		// 判据与门禁/提示词同源（translationqa.TermP0Violation → TermFollows），关档消失。
+		if termRescueEnabled() {
+			if termReject := translationqa.TermP0Violation(tg.text, v, lc); termReject != "" {
+				// ★ 工单150 B2：降级档（复核不可用、弱模型产物）先走确定性术语回填——
+				// 只用 mode=auto 的唯一正确解规则做字面替换（Repair 的 auto 分支），不改 mode=context
+				// 的多义语境（表格表头交 C2 定点重译）。修后重新过同一判据；仍违规则拒绝。
+				if qualityDegradedFromCtx(ctx) && termConstraintAllLegsEnabled(e) {
+					if fixed, n := translationqa.Repair(tg.text, v, lc); n > 0 &&
+						translationqa.TermP0Violation(tg.text, fixed, lc) == "" {
+						v = fixed
+						detFilled++
+						observability.Info(ctx, "文件翻译：救援段确定性术语回填", "lang", lc,
+							"src", tg.text, "replacements", n, "reason", ctxRetryReasonTermP0)
+					}
+				}
+			}
+			if termReject := translationqa.TermP0Violation(tg.text, v, lc); termReject != "" {
+				observability.Info(ctx, "文件翻译：救援段译文违反术语硬约束", "lang", lc,
+					"src", tg.text, "out", v, "term", termReject, "reason", ctxRetryReasonTermP0, "mark", ctxRetryMarker)
+				mark(ctx, lc, tg.text, ctxRetryReasonTermP0)
+				continue
+			}
 		}
 		if tg.old != "" {
 			// 替换已有译文：内容没变、或新的仍然过不了那条判据 ⇒ 保留原译（见函数头第 3 条）。
@@ -1511,38 +1554,53 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	// 也不能放进下面 `for _, lc := range finalLangs` 的 he 分支内，否则非 he 语言拿不到契约。
 	// 用全量 texts 而非 qaSample：文档中部段落（如「65–120 万」）可能不在 2000 字采样里。
 	ctx = WithNumberContractSource(ctx, texts)
+	// ★ 工单150 A2：术语契约源文载体挂在本单语言循环之前（全语言可见）。
+	// 用全量 texts 而非 qaSample：定稿术语可能落在第 2000 rune 之后（本单「科目」在第 5984 rune），
+	// 采样外的命中此前完全不在射程内——判据按整篇判、首翻只按开头教，结构性不对称。
+	ctx = WithTermContractSource(ctx, texts)
 	if prof := e.glossaryProfile(ctx, e.tenantID(ctx), "file", qaSample, finalLangs, glossaryLim); prof != nil {
 		glossaryProf = prof
 	}
 	// ★ 2026-11-30 翻译系统改造：把翻译系统定稿的术语表与“不越界补全”约束注入本单。
-	// 只在 he 首批数据上生效；术语按源文实际命中挑选，不把整张表塞进提示词。
+	// ★ 工单150 A2：不再 `lc != "he"` 早退——按 glossary.targets[lang] 数据驱动：
+	// 某语种有行就注入该语种的定稿术语，没行就 no-op（TermsFor 返回 nil），不回退 he/en。
+	if glossaryProf == nil && len(finalLangs) > 0 {
+		glossaryProf = &domain.Profile{Code: "translation-qa", Label: "翻译系统术语表"}
+	}
+	// source → 在 glossaryProf.Terms 中的下标（★ 工单150 A2：多语种共用同一 Profile，
+	// 同一源词的各语种译法合并进同一个 TermTargets.Targets，不能被 he 的 seen 挡掉）。
+	termIdx := map[string]int{}
+	for i, t := range glossaryProf.Terms {
+		termIdx[t.Src] = i
+	}
 	for _, lc := range finalLangs {
-		if lc != "he" {
-			continue
-		}
-		if glossaryProf == nil {
-			glossaryProf = &domain.Profile{Code: "translation-qa", Label: "翻译系统术语表"}
-		}
-		seen := map[string]bool{}
-		for _, t := range glossaryProf.Terms {
-			seen[t.Src] = true
-		}
 		// ★ 2026-12-02 接线修复：翻译系统定稿的「保真类」术语必须前置。
 		// 文件链 MaxTerms=12（FileLimits），领域词表探测器先塞满 12 条后，
 		// 追加在末尾的定稿术语会被 TermsFor(lc, 12) 截掉——模型首翻根本收不到。
-		// 本次源件命中 18 条定稿术语，「副本→עותק」排末位，必然被截。
-		// 用逆序插队到最前：既保证关键术语入提示词，又不抬高上限/不多花 token；
-		// tm 指纹按排序后计算（tmGlossaryHash 有 sort.Strings），顺序变化不影响记忆键。
-		qaTerms := translationqa.TermsFor(qaSample, lc)
+		// ★ 工单150 A4：用全量 texts（不再是 qaSample），确保采样外的术语也前置；
+		//   A4 硬约束（TERM-01）另有 termContractNote 通道不占 12 条预算，两条并行互不挤占。
+		qaTerms := translationqa.TermsFor(strings.Join(texts, "\n"), lc)
 		for i := len(qaTerms) - 1; i >= 0; i-- {
 			p := qaTerms[i]
-			if seen[p.Source] {
+			if idx, ok := termIdx[p.Source]; ok {
+				// 已存在（领域词表或先前的语种）⇒ 只补本语种译法，不改顺序、不重复前置。
+				if glossaryProf.Terms[idx].Targets == nil {
+					glossaryProf.Terms[idx].Targets = map[string]string{}
+				}
+				glossaryProf.Terms[idx].Targets[lc] = p.Target
 				continue
 			}
-			seen[p.Source] = true
+			termIdx[p.Source] = 0
 			glossaryProf.Terms = append([]domain.TermTargets{{Src: p.Source, Targets: map[string]string{lc: p.Target}}}, glossaryProf.Terms...)
+			// 前置后所有既有下标右移一位。
+			for k := range termIdx {
+				termIdx[k]++
+			}
+			termIdx[p.Source] = 0
 		}
-		ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
+		if lc == "he" {
+			ctx = translationqa.WithPromptConstraints(ctx, qaSample, lc)
+		}
 	}
 	if glossaryProf != nil {
 		ctx = WithGlossary(ctx, glossaryProf, glossaryLim.MaxTerms)

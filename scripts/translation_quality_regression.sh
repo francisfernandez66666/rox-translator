@@ -184,6 +184,20 @@ run "12-11:C线降级态与账本保护" ./internal/engine/ -run 'TestEchoDoesNo
 run "12-11:D线展示层根因聚合" ./internal/engine/ -run 'TestSameNumberThreeHitsCollapseToOne|TestIndependentP0NotCollapsed|TestDocRootCauseAggSwitchFallback|TestHitsNotRemovedByAggregation|TestCountsUnchangedAfterAggregation|TestAggregationDoesNotTouchReportHits'
 run "12-11:D3历史P0回放集" ./internal/translationqa/ -run 'TestReplayCoversAllHistoricalIDs|TestReplayCasesActuallyFire'
 
+# ============================================================================
+# ★ 2026-12-13 工单150「术语约束全链通用闭环」（工单 T202612120350020O9 复盘）：
+#   A 术语契约唯一出口 + 多语种结构 + 全量送达 + 硬约束不截断；
+#   B 降级档保约束；C 救援采纳术语判据（不动全局可用性）+ 门禁 TERM-01 转救援目标；
+#   D 形状锁/行为锁/跨面等值锁；E 429/404 自适应调速（AIMD）+ StatusError 域标签。
+run "12-13:A线术语契约多结构与lang数据驱动" ./internal/translationqa/ -run 'TestGlossaryMultiLangShape|TestTermsForIsLangDataDriven|TestAliasFollowsSharedRuler'
+run "12-13:A线全量载体与硬约束不截断" ./internal/engine/ -run 'TestTermContractSourceFullText|TestTermContractHardNotBudgeted|TestTermContractNoopWithoutData|TestTermContractWiredAtAllEntries'
+run "12-13:C线救援采纳术语判据" ./internal/translationqa/ -run 'TestTermP0ViolationIsHardOnly'
+run "12-13:D6跨面canonical等值锁" ./internal/translationqa/ -run 'TestCrossFaceCanonicalEquality'
+run "12-13:E线StatusError域标签" ./internal/llm/ -run 'TestStatusErrorCarriesDomainFields|TestStatusErrorAuthStillWorks|TestParseRetryAfterShapes'
+run "12-13:E线AIMD自适应调速" ./internal/adaptive/ -run 'TestAIMDMultiplicativeDecreaseAndAdditiveRecovery|TestAIMDRetryAfterWinsAndClamps|TestAIMDWaitRespectsContextDeadline|TestAIMDDomainsIndependent|TestAIMDDisabledIsNoop|TestParseEnvDuration'
+run "12-13:E4复核腿自适应接线形状锁" ./internal/engine/ -run 'TestAdaptiveRateWired'
+run "12-13:D5历史回放集含TERM/FID04" ./internal/translationqa/ -run 'TestReplayCoversAllHistoricalIDs|TestReplayCasesActuallyFire'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

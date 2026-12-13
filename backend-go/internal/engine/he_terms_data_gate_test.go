@@ -26,42 +26,54 @@ var reHebrewLetter = regexp.MustCompile(`[\x{0590}-\x{05FF}]`)
 // reHanLetter 汉字（锁定译法里出现汉字＝没翻，或把源词抄进了译法列）。
 var reHanLetter = regexp.MustCompile(`\p{Han}`)
 
-// loadHeTermTSV 解析投放文件：跳过 # 注释与空行，按 TAB 切两列。
-// 列数不是 2 直接判错（多一个 TAB 会让译法被截断，而 seed 脚本照样写库）。
-func loadHeTermTSV(t *testing.T) [][2]string {
+// heTermRow 三列投放行：lang / source / required（★ 工单150 §8.5：TSV 按语种扩展）。
+type heTermRow struct{ Lang, Source, Required string }
+
+// loadHeTermTSV 解析投放文件：跳过 # 注释与空行，按 TAB 切三列。
+// 列数不是 3 直接判错（多/少 TAB 会让语种或译法错位，seed 脚本照样写库）。
+func loadHeTermTSV(t *testing.T) []heTermRow {
 	t.Helper()
 	raw, err := os.ReadFile(heTermTSVPath)
 	if err != nil {
 		t.Fatalf("读不到投放数据 %s：%v", heTermTSVPath, err)
 	}
-	var rows [][2]string
+	var rows []heTermRow
 	for i, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimRight(line, "\r")
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
 		cols := strings.Split(line, "\t")
-		if len(cols) != 2 {
-			t.Fatalf("第 %d 行列数=%d（必须恰好 2 列）：%q", i+1, len(cols), line)
+		if len(cols) != 3 {
+			t.Fatalf("第 %d 行列数=%d（必须恰好 3 列 lang/source/required）：%q", i+1, len(cols), line)
 		}
-		rows = append(rows, [2]string{strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1])})
+		rows = append(rows, heTermRow{strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])})
 	}
 	return rows
 }
 
-// TestHeTermTSVMatchesGateRules 两处落盘逐条等值（双向：条数、源词、规定译法）。
+// TestHeTermTSVMatchesGateRules 两处落盘逐条等值（★ 工单150 §8.5：12 语种 × 段级规则）。
 func TestHeTermTSVMatchesGateRules(t *testing.T) {
 	rows := loadHeTermTSV(t)
-	rules := gate.HebrewTermRules()
-	if len(rows) != len(rules) {
-		t.Fatalf("投放数据 %d 条 ≠ 闸门常量表 %d 条（少一条＝KB 拿不到规定译法）", len(rows), len(rules))
-	}
-	for i, r := range rules {
-		if rows[i][0] != r.Source {
-			t.Fatalf("第 %d 条源词不一致：TSV=%q 常量表=%q", i+1, rows[i][0], r.Source)
+	// 期望集：把全部 12 语种的 HebrewTermRulesFor 展开，按 (lang, source) 建索引。
+	want := map[string]string{}
+	langs := []string{"he", "en", "zh-hant", "ja", "ko", "de", "fr", "es", "pt", "ru", "ar", "th"}
+	for _, lang := range langs {
+		for _, r := range gate.HebrewTermRulesFor(lang) {
+			want[lang+"\t"+r.Source] = r.Required
 		}
-		if rows[i][1] != r.Required {
-			t.Fatalf("第 %d 条规定译法不一致（%s）：TSV=%q 常量表=%q", i+1, r.Source, rows[i][1], r.Required)
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("投放数据 %d 条 ≠ 闸门常量表展开 %d 条（少一条＝某语种 KB 拿不到规定译法）", len(rows), len(want))
+	}
+	for _, row := range rows {
+		key := row.Lang + "\t" + row.Source
+		req, ok := want[key]
+		if !ok {
+			t.Fatalf("TSV 有闸门表不存在的条目：%q（lang=%q source=%q）", key, row.Lang, row.Source)
+		}
+		if row.Required != req {
+			t.Fatalf("规定译法不一致（%s/%s）：TSV=%q 常量表=%q", row.Lang, row.Source, row.Required, req)
 		}
 	}
 }
@@ -71,24 +83,26 @@ func TestHeTermTSVMatchesGateRules(t *testing.T) {
 // 译法里混汉字则会把中文写进 KB 硬闸的规定译法，模型越译越坏。
 func TestHeTermTSVShape(t *testing.T) {
 	rows := loadHeTermTSV(t)
-	if len(rows) < 16 {
-		t.Fatalf("投放数据只有 %d 条，少于 DOCX 表 1 的 16 条（闸门已失明）", len(rows))
+	if len(rows) < 17*12 {
+		t.Fatalf("投放数据只有 %d 条，少于 17 词 × 12 语种的 %d 条", len(rows), 17*12)
 	}
 	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
-		src, dst := row[0], row[1]
-		if src == "" || dst == "" {
-			t.Fatalf("空字段：%q → %q", src, dst)
+		if row.Lang == "" || row.Source == "" || row.Required == "" {
+			t.Fatalf("空字段：%+v", row)
 		}
-		if seen[src] {
-			t.Fatalf("源词重复：%q（seed 的 WHERE NOT EXISTS 会静默跳过第二条）", src)
+		key := row.Lang + "\t" + row.Source
+		if seen[key] {
+			t.Fatalf("(语种,源词) 重复：%q", key)
 		}
-		seen[src] = true
-		if !reHebrewLetter.MatchString(dst) {
-			t.Fatalf("%q 的译法 %q 不含希伯来字母", src, dst)
+		seen[key] = true
+		if row.Lang == "he" && !reHebrewLetter.MatchString(row.Required) {
+			t.Fatalf("he 译法 %q 不含希伯来字母", row.Required)
 		}
-		if reHanLetter.MatchString(dst) {
-			t.Fatalf("%q 的译法 %q 混入汉字（没翻，或把源词抄进了译法列）", src, dst)
+		// 汉字在 zh-hant / ja（日文汉字）是合法目标语写法；只有非 CJK 语种出现汉字才是"抄了源词没翻"。
+		cjkTarget := row.Lang == "zh-hant" || row.Lang == "ja"
+		if reHanLetter.MatchString(row.Required) && !cjkTarget {
+			t.Fatalf("%s/%s 的译法 %q 混入汉字（没翻或抄源词）", row.Lang, row.Source, row.Required)
 		}
 	}
 }

@@ -1,9 +1,10 @@
 // ============ gate_regression_replay_test.go · 职责说明 ============
 // 工单149 D3「历史驳回 P0 回放集」的判据锁。两件事：
-//   1. 覆盖率：scripts/gate_regression_cases.tsv 必须覆盖历史 9 次驳回出现过的 10 个断言 ID，
-//      每行字段完整——新增断言不上登记就红（防「判据加了没人回放」）；
-//   2. 真触发抽查：能用单段最小夹具真触发的断言（FID-01/SRC-02a/TERM-03）
-//      现读跑一次 RunDocument，确认判据没被后续改动悄悄摘掉。
+//  1. 覆盖率：scripts/gate_regression_cases.tsv 必须覆盖历史 9 次驳回出现过的 10 个断言 ID，
+//     每行字段完整——新增断言不上登记就红（防「判据加了没人回放」）；
+//  2. 真触发抽查：能用单段最小夹具真触发的断言（FID-01/SRC-02a/TERM-03）
+//     现读跑一次 RunDocument，确认判据没被后续改动悄悄摘掉。
+//
 // 不追求每条都真触发：STR-01 需行数超阈值、FID-07 需 productText、
 // STR-03 需标题行形态（已由 heading_number_gate_test.go 专门覆盖），那类只做登记覆盖。
 // 夹具全为最小脱敏片段，不写库、不联网。
@@ -22,6 +23,8 @@ import (
 var historicalAssertionIDs = []string{
 	"SRC-01", "STR-04", "FID-01", "FID-02", "FID-05",
 	"SRC-02a", "TERM-03", "STR-01", "FID-07", "STR-03",
+	// ★ 工单150 D5：术语维度缺陷首次进回放集（工单150 唯一 P0＝TERM-01）。
+	"TERM-01", "TERM-05", "FID-04",
 }
 
 // readReplayCases 读回放集 TSV，跳过注释与空行；返回 (ID -> [源, 译, 期望, 工单])。
@@ -73,7 +76,7 @@ func TestReplayCoversAllHistoricalIDs(t *testing.T) {
 // TestReplayCasesActuallyFire 真触发抽查：单段最小夹具能触发的断言必须真的命中。
 func TestReplayCasesActuallyFire(t *testing.T) {
 	cases := readReplayCases(t)
-	for _, id := range []string{"FID-01", "SRC-02a", "TERM-03"} {
+	for _, id := range []string{"FID-01", "SRC-02a", "TERM-03", "TERM-01"} {
 		row := cases[id]
 		if len(row) < 2 {
 			t.Fatalf("回放集 %s 缺夹具", id)

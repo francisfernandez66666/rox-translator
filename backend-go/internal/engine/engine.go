@@ -1304,6 +1304,12 @@ func (e *Engine) translateWithFeedbackEx(ctx context.Context, zhText, targetLang
 	// ★ 2026-11-22 tv9：把这一段的数字换算结果直接给模型（见 segmentNumberExpectKey）。
 	ctxNote += segmentNumberExpectNote(segmentNumberExpectFromCtx(ctx))
 	ctxNote += segmentTermExpectNote(segmentTermExpectFromCtx(ctx))
+	// ★ 工单150 B1：冷却/降级改写腿同样带术语载荷。这条腿自己拨 reviewDial（不走
+	// SingleLangTranslate 的 dynNotes），此前只有专名期望、普通定稿术语整条绕开——
+	// 429/冷却/404 一降级硬约束随弱模型一起消失。以本段源文取命中项（与首翻/救援同源）。
+	if termConstraintAllLegsEnabled(e) {
+		ctxNote += termContractNoteForText(zhText, targetLang)
+	}
 	var prompt string
 	if ref != "" {
 		prompt = fmt.Sprintf("你是资深%s翻译。前一次翻译被驳回，驳回意见如下：%s。请严格按照意见修正重译。\n%s\n%s%s\n\n【原文】%s\n\n只输出修正后的%s译文：\n%s",
@@ -2323,6 +2329,11 @@ func (e *Engine) SingleLangTranslate(ctx context.Context, zhText, targetLang str
 	if stage == "" {
 		stage = config.StageAIInitial
 	}
+	// ★ 工单150 §七 E4：补 12-11 C2.2 没覆盖的入口——单语腿走 StageReview 时同样打降级档位。
+	// 现网 24 条 404 回落证明复核冷却态下这条入口的产物没被标降级，救援链据此误判为强模型产物。
+	if rescueDegradedGuardEnabled(e) && stage == config.StageReview && e.reviewCooling() {
+		ctx = WithQualityTier(ctx, true)
+	}
 	return e.singleLang(ctx, zhText, targetLang, examples, sourceLang, stage, 0)
 }
 
@@ -2419,6 +2430,9 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 	// ★ 2026-12-11 工单149 A线：逐段兜底腿与批量首翻同源拿精确换算值；
 	// 批量未命中/超长时走这一腿，若只有批量有契约，这里仍会漏掉同一类量级错译。
 	dynNotes.WriteString(numberContractFromCtx(ctx))
+	// ★ 工单150 A3：以本段源文取命中的定稿术语写进 dynNotes，长文中后段每段都被单独教到
+	// （不只批首一次）。与全量载体互补：全量保证"判得到的都教到"，逐段保证送达最后一公里。
+	dynNotes.WriteString(termContractNoteForText(zhText, targetLang))
 	ref := buildExamplesPrompt(zhText, targetLang, examples)
 
 	// ★ H2 双轨约束解码：供应商声明支持时，把 KB 命中术语随请求以扩展字段注入
@@ -2527,7 +2541,11 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 
 	// 主模型失败 → 记录熔断计数并降级到 fallback 模型
 	// ★ P1-6（2026-09-14）：5xx/401 一并纳入降级与熔断（isServerError）
-	if err != nil && (isRateLimited(err) || isNetworkError(err) || isServerError(err)) {
+	// ★ 工单150 §七 E4：404（模型准入失败）也进这一档，但**只走阶段内备用候选**，
+	//   绝不落到底部"单 fallback 回初翻模型"那条腿——404 是配置故障，回落初翻只是掩盖。
+	cfgFailCode, cfgFail := isUpstreamConfigFailure(err)
+	degradeErr := err != nil && (isRateLimited(err) || isNetworkError(err) || isServerError(err) || cfgFail)
+	if degradeErr {
 		if hunyuan && !mainOpen {
 			e.breaker.Fail(err.Error())
 		}
@@ -2537,9 +2555,14 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 				if isRateLimited(err) && !sleepCtx(ctx, 2*time.Second) {
 					return "", ctx.Err() // ★ D9：取消即止损，不再打后续供应商
 				}
+				// ★ 工单150 §七 E3：降级链备用候选同样按域调速（每把 Key 独立退避）。
+				if werr := adaptiveWaitBefore(ctx, r.APIBase, r.Model); werr != nil {
+					return "", werr
+				}
 				fStart := time.Now()
 				content, finishReason, err = e.LLM.CallChat(ctx, r.APIBase, r.APIKey, r.Model, messages, maxTokens, false, cfg.FallbackTemp)
 				e.observeRoute(r.APIBase, r.Model, time.Since(fStart), err) // ★ H7：降级链样本
+				adaptiveObserve(ctx, r.APIBase, r.Model, err)
 				if err == nil {
 					model = r.Model
 					base = r.APIBase
@@ -2548,7 +2571,8 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 			}
 		}
 		// 路由链全部失败或无路由配置 → 单 fallback（用主供应商基址/密钥，避免沿用已失败阶段模型所在供应商）
-		if err != nil {
+		// ★ E4：401/403/404 是配置故障，走完阶段内候选仍失败即 fail-fast，不回落初翻模型掩盖。
+		if err != nil && !cfgFail {
 			fbase, fkey, _ := e.resolveModel(ctx)
 			fallback := cfg.HunyuanFallbackModel
 			if isRateLimited(err) && !sleepCtx(ctx, 2*time.Second) {
@@ -2556,6 +2580,10 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 			}
 			content, finishReason, err = e.LLM.CallChat(ctx, fbase, fkey, fallback, messages, maxTokens, false, cfg.FallbackTemp)
 			e.NoteLLMResult(err == nil)
+		}
+		if err != nil && cfgFail {
+			observability.Warn(ctx, "上游配置故障，已试阶段内候选仍失败，fail-fast 不回落初翻模型",
+				"code", cfgFailCode, "endpoint", base, "model", model, "key", adaptiveDomainFromStatus(base, model, err).Key)
 		}
 	}
 	if err != nil {
@@ -3241,6 +3269,12 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			sb.WriteString(nc)
 			sb.WriteString("\n")
 		}
+		// ★ 工单150 A2/A4：全量源文术语契约进 user 可变区（绝不进 sysBatch 稳定前缀，B4）。
+		// 硬约束不参与软预算截断，故软预算这里给 12（与 FileLimits.MaxTerms 同档）。
+		if tcn := termContractNote(ctx, targetLang, 12); tcn != "" {
+			sb.WriteString(tcn)
+			sb.WriteString("\n")
+		}
 		for i, t := range chunk {
 			sb.WriteString(fmt.Sprintf("<s%d>%s</s%d>\n", i+1, t, i+1))
 		}
@@ -3248,7 +3282,12 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			{"role": "system", "content": sysBatch},
 			{"role": "user", "content": sb.String()},
 		}
+		// ★ 工单150 §七 E3：批量并发点同样按域调速（与主网关同控制器）。
+		if werr := adaptiveWaitBefore(ctx, base, model); werr != nil {
+			return "", "", werr
+		}
 		content, finish, err := e.LLM.CallChat(ctx, base, key, model, messages, maxTokens, hunyuan, cfg.FallbackTemp)
+		adaptiveObserve(ctx, base, model, err)
 		// 429/网络错误 → 429 先 sleep 5s 避峰，再用 fallback 模型重试一次
 		//（base/key 沿用解析结果，不再回退 cfg.Online* 常量）
 		if err != nil && (isRateLimited(err) || isNetworkError(err)) {
@@ -4352,20 +4391,37 @@ func (e *Engine) reviewBatchChunkDepth(ctx context.Context, sources, out, contex
 // 这里直接复用 TermsFor 的同一份字典（禁止在复核侧抄第二张表），上限 12 条与文件链
 // FileLimits.MaxTerms 同档；`线索` 在字典首位，长文也不会被截掉。
 func reviewTermsBlock(sources []string, lang string) string {
+	if !termContractEnabled(nil) {
+		return ""
+	}
 	pairs := translationqa.TermsFor(strings.Join(sources, "\n"), lang)
 	if len(pairs) == 0 {
 		return ""
 	}
-	if len(pairs) > 12 {
-		pairs = pairs[:12]
+	// ★ 工单150 A4：TERM-01 硬约束不参与 12 条截断；软条目继续受预算。
+	// 与初翻腿、逐段兜底共用同一分层口径（termContractSplit/formatTermContract 的判定）。
+	hard := make([]termPair, 0)
+	soft := make([]termPair, 0)
+	for _, p := range pairs {
+		tp := termPair{Source: p.Source, Target: p.Target, Aliases: p.Aliases}
+		if translationqa.IsHardTerm(p.Source, lang) {
+			hard = append(hard, tp)
+		} else if len(soft) < 12 {
+			soft = append(soft, tp)
+		}
 	}
+	// 复核腿的措辞沿用历史文案（存量日志/锁依赖）；仅把范围从"前 12 条"改成"硬约束 + 软预算"。
 	var b strings.Builder
 	b.WriteString("定稿术语（复核不得改成近义词或原样回吐源文）：")
-	for i, p := range pairs {
-		if i > 0 {
-			b.WriteString("；")
+	first := true
+	for _, group := range [][]termPair{hard, soft} {
+		for _, p := range group {
+			if !first {
+				b.WriteString("；")
+			}
+			first = false
+			fmt.Fprintf(&b, "%s→%s", p.Source, p.Target)
 		}
-		fmt.Fprintf(&b, "%s→%s", p.Source, p.Target)
 	}
 	return b.String()
 }

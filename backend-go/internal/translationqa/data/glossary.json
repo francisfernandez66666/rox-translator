@@ -1,27 +1,1255 @@
 {
-  "version": "he3-baseline-v1",
+  "version": "multi-lang-v1",
   "authority": "translation_system",
   "final": true,
-  "note": "唯一译法由翻译系统最终定稿；产品不参与逐词拍板。he-3 为基线，he-6 为反例集。品牌与专名走 brand_knowledge.json，不设白名单。",
+  "note": "唯一译法由翻译系统最终定稿；canonical 以本表 targets[lang] 为唯一事实源（带语种维度）。he 为定稿基线（3 处冲突按方案 §1.2 统一），其余 11 语种为待人工确认草案；Banned 按 doc/seg/repair 三档各留原面，不并入本表。品牌/专名走 brand_knowledge.json 与 properNounOptions。",
   "entries": [
-    {"source": "线索", "target": "לידים", "allow_inflection": true, "scope": "section"},
-    {"source": "成交", "target": "סגירת עסקה", "allow_inflection": false, "scope": "global"},
-    {"source": "到店", "target": "הגעה לחנות", "allow_inflection": true, "scope": "global"},
-    {"source": "评分模型", "target": "מודל ניקוד", "allow_inflection": false, "scope": "global"},
-    {"source": "分层分组引擎", "target": "מנוע פילוח וקיבוץ", "allow_inflection": false, "scope": "global"},
-    {"source": "归因", "target": "ייחוס", "allow_inflection": false, "scope": "global"},
-    {"source": "知识库", "target": "מאגר ידע", "allow_inflection": false, "scope": "global"},
-    {"source": "接口", "target": "ממשקים", "allow_inflection": true, "scope": "global"},
-    {"source": "科目", "target": "סעיף", "allow_inflection": false, "scope": "global"},
-    {"source": "战败", "target": "עסקה אבודה", "allow_inflection": false, "scope": "global"},
-    {"source": "沉睡", "target": "ליד רדום", "allow_inflection": true, "scope": "global"},
-    {"source": "AI", "target": "AI", "allow_inflection": false, "scope": "global"},
-    {"source": "POC", "target": "פיילוט (POC)", "allow_inflection": false, "scope": "global"},
-    {"source": "阿联酋", "target": "איחוד האמירויות", "allow_inflection": false, "scope": "global", "allowed_abbreviation": "איחו״ל"},
-    {"source": "欧美", "target": "אירופה וארה״ב", "allow_inflection": false, "scope": "global"},
-    {"source": "第三方", "target": "ממקורות צד שלישי", "allow_inflection": false, "scope": "global"},
-    {"source": "越投越准", "target": "ככל שמשקיעים יותר, כך הדיוק עולה", "allow_inflection": false, "scope": "global"},
-    {"source": "孵化池", "target": "בריכת אינקובציה", "allow_inflection": false, "scope": "global"},
-    {"source": "副本", "target": "עותק", "allow_inflection": false, "scope": "global"}
+    {
+      "source": "线索",
+      "targets": {
+        "en": {
+          "target": "Lead",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "zh-hant": {
+          "target": "線索",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "ja": {
+          "target": "リード",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "ko": {
+          "target": "리드",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "de": {
+          "target": "Lead",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "fr": {
+          "target": "Piste",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "es": {
+          "target": "Cliente potencial",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "pt": {
+          "target": "Lead",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "ru": {
+          "target": "Лид",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "ar": {
+          "target": "عميل محتمل",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "th": {
+          "target": "لีด",
+          "allow_inflection": true,
+          "scope": "section"
+        },
+        "he": {
+          "target": "לידים",
+          "allow_inflection": true,
+          "scope": "section",
+          "aliases": [
+            "ליד"
+          ]
+        }
+      }
+    },
+    {
+      "source": "成交",
+      "targets": {
+        "en": {
+          "target": "Closed deal",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "成交",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "成約",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "계약 성사",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Abschluss",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Vente conclue",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Venta cerrada",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Venda fechada",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Закрытая сделка",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "إتمام الصفقة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ปิดการขาย",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "סגירת עסקה",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "到店",
+      "targets": {
+        "en": {
+          "target": "Store visit",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "到店",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "来店",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "매장 방문",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Ladenbesuch",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Visite en magasin",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Visita a la tienda",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Visita à loja",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Визит в магазин",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "زيارة المتجر",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "th": {
+          "target": "เยี่ยมชมร้าน",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "he": {
+          "target": "הגעה לחנות",
+          "allow_inflection": true,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "评分模型",
+      "targets": {
+        "en": {
+          "target": "Scoring model",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "評分模型",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "スコアリングモデル",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "스코어링 모델",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Scoring-Modell",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Modèle de scoring",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Modelo de puntuación",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Modelo de pontuação",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Модель оценки",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "نموذج التقييم",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "โมเดลการให้คะแนน",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "מודל ניקוד",
+          "allow_inflection": false,
+          "scope": "global",
+          "aliases": [
+            "מודל ניקוד ללידים"
+          ]
+        }
+      }
+    },
+    {
+      "source": "分层分组引擎",
+      "targets": {
+        "en": {
+          "target": "Segmentation engine",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "分層分組引擎",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "階層グループエンジン",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "계층 그룹 엔진",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Segmentierungs-Engine",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Moteur de segmentation",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Motor de segmentación",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Mecanismo de segmentação",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Механизм сегментации",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "محرك التصنيف الهرمي",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "เอนจินแบ่งกลุ่มตามระดับ",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "מנוע פילוח וקיבוץ",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "归因",
+      "targets": {
+        "en": {
+          "target": "Attribution",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "歸因",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "アトリビューション",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "기여도 분석",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Attribution",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Attribution",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Atribución",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Atribuição",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Атрибуция",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "الإسناد",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "การระบุแหล่งที่มา",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "ייחוס",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "知识库",
+      "targets": {
+        "en": {
+          "target": "Knowledge base",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "知識庫",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "ナレッジベース",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "지식 베이스",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Wissensdatenbank",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Base de connaissances",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Base de conocimiento",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Base de conhecimento",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "База знаний",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "قاعدة المعرفة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ฐานความรู้",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "מאגר ידע",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "接口",
+      "targets": {
+        "en": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "介面",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Schnittstelle",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "es": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "واجهة برمجية",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "th": {
+          "target": "API",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "he": {
+          "target": "ממשקים",
+          "allow_inflection": true,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "科目",
+      "targets": {
+        "en": {
+          "target": "Subject",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "科目",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "科目",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "계정과목",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Sachkonto",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Compte",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Cuenta",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Conta",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Счёт",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "بند",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "หมวดบัญชี",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "סעיף",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "战败",
+      "targets": {
+        "en": {
+          "target": "Lost deal",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "戰敗",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "失注",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "실주",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Verlorener Auftrag",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Affaire perdue",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Oportunidad perdida",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Negócio perdido",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Проигранная сделка",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "صفقة خاسرة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ดีลที่แพ้",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "עסקה אבודה",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "沉睡",
+      "targets": {
+        "en": {
+          "target": "Dormant lead",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "沉睡",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "休眠",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "휴면 리드",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Inaktiver Lead",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Piste inactive",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Cliente inactivo",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Lead inativo",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Спящий лид",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "عميل خامل",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ลีดที่ไม่ได้ใช้งาน",
+          "allow_inflection": true,
+          "scope": "global"
+        },
+        "he": {
+          "target": "ליד רדום",
+          "allow_inflection": true,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "AI",
+      "targets": {
+        "en": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "KI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "IA",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "IA",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "IA",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "ИИ",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "الذكاء الاصطناعي",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "AI",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "POC",
+      "targets": {
+        "en": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "POC",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "פיילוט (POC)",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "阿联酋",
+      "targets": {
+        "en": {
+          "target": "UAE",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "阿聯酋",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "UAE",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "UAE",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "VAE",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Émirats arabes unis",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Emiratos Árabes Unidos",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Emirados Árabes Unidos",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "ОАЭ",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "الإمارات العربية المتحدة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "สหรัฐอาหรับเอมิเรตส์",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "איחוד האמירויות",
+          "allow_inflection": false,
+          "scope": "global",
+          "aliases": [
+            "איחו״ל"
+          ]
+        }
+      }
+    },
+    {
+      "source": "欧美",
+      "targets": {
+        "en": {
+          "target": "Europe and America",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "歐美",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "欧米",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "구미",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Europa und Amerika",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Europe et Amérique",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Europa y América",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Europa e América",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Европа и Америка",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "أوروبا وأمريكا",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ยุโรปและอเมริกา",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "אירופה וארה״ב",
+          "allow_inflection": false,
+          "scope": "global",
+          "aliases": [
+            "אירופה וארה\"ב"
+          ]
+        }
+      }
+    },
+    {
+      "source": "第三方",
+      "targets": {
+        "en": {
+          "target": "Third party",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "第三方",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "サードパーティ",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "서드파티",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Drittanbieter",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Tiers",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Terceros",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Terceiros",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Третья сторона",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "طرف ثالث",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "บุคคลที่สาม",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "ממקורות צד שלישי",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "越投越准",
+      "targets": {
+        "en": {
+          "target": "The more you invest, the more accurate",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "越投越準",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "投資するほど精度が上がる",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "투자할수록 정확해짐",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Je mehr investiert wird, desto präziser",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Plus on investit, plus c'est précis",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Cuanto más se invierte, más preciso",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Quanto mais se investe, mais preciso",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Чем больше вкладываете, тем точнее",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "كلما استثمرت أكثر، زادت الدقة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ยิ่งลงทุนมาก ยิ่งแม่นยำขึ้น",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "ככל שמשקיעים יותר, כך הדיוק עולה",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "孵化池",
+      "targets": {
+        "en": {
+          "target": "Incubation pool",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "孵化池",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "インキュベーションプール",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "인큐베이션 풀",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Inkubationspool",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Vivier d'incubation",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Fondo de incubación",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Viveiro de incubação",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Инкубационный пул",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "حاضنة الأعمال",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "ฟักตัว",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "בריכת אינקובציה",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    },
+    {
+      "source": "副本",
+      "targets": {
+        "en": {
+          "target": "Copy",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "zh-hant": {
+          "target": "副本",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ja": {
+          "target": "コピー",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ko": {
+          "target": "사본",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "de": {
+          "target": "Kopie",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "fr": {
+          "target": "Copie",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "es": {
+          "target": "Copia",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "pt": {
+          "target": "Cópia",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ru": {
+          "target": "Копия",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "ar": {
+          "target": "نسخة",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "th": {
+          "target": "สำเนา",
+          "allow_inflection": false,
+          "scope": "global"
+        },
+        "he": {
+          "target": "עותק",
+          "allow_inflection": false,
+          "scope": "global"
+        }
+      }
+    }
   ]
 }

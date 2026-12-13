@@ -67,11 +67,13 @@ func TestScriptTokensByScript(t *testing.T) {
 func TestChatLegFixedTokensDeriveFromRealPrompts(t *testing.T) {
 	initial, review := ChatLegFixedTokens("", "zh", "zh")
 	allow := CulturePromptAllowanceTokens("zh")
-	wantInitial := ScriptTokens(translateInstruction("", "zh", "zh")+outputContractNote("zh")) + ScriptTokens("【原文】") + allow
+	// ★ 工单150 A5：术语契约块进两条腿，与发送侧共用 formatTermContract；预估必须计入。
+	termAllow := ScriptTokens(TermContractRepresentativeBlock("zh"))
+	wantInitial := ScriptTokens(translateInstruction("", "zh", "zh")+outputContractNote("zh")) + ScriptTokens("【原文】") + allow + termAllow
 	if initial != wantInitial {
-		t.Fatalf("初翻腿固定开销不再等于真实指令+文化 allowance 的长度（提示词改了但预估抄了旧字面量？）: got %d want %d", initial, wantInitial)
+		t.Fatalf("初翻腿固定开销不再等于真实指令+文化 allowance+术语契约 的长度（提示词改了但预估抄了旧字面量？）: got %d want %d", initial, wantInitial)
 	}
-	wantReview := ScriptTokens(fmt.Sprintf(reviewPromptFmt, config.LangNames["zh"], "", "", "", contractNoteZh())) + allow
+	wantReview := ScriptTokens(fmt.Sprintf(reviewPromptFmt, config.LangNames["zh"], "", "", "", contractNoteZh())) + allow + termAllow
 	if review != wantReview {
 		t.Fatalf("校对腿固定开销不再等于 reviewPromptFmt+文化 allowance 的长度: got %d want %d", review, wantReview)
 	}
@@ -103,7 +105,7 @@ var costModelLockSpec = []struct {
 	anchor  string   // 函数声明锚点（找不到即判「锁失明」）
 	mustRef []string // 函数体代码行里必须出现的引用（真实提示词／折算腿）
 }{
-	{"func ChatLegFixedTokens", []string{"ScriptTokens(", "translateInstruction(", "outputContractNote(", "reviewPromptFmt", "CulturePromptAllowanceTokens("}},
+	{"func ChatLegFixedTokens", []string{"ScriptTokens(", "translateInstruction(", "outputContractNote(", "reviewPromptFmt", "CulturePromptAllowanceTokens(", "TermContractRepresentativeBlock("}},
 	{"func EstimateChatTokens", []string{"ScriptTokens(", "ChatLegFixedTokens(", "reviewOutFloorTokens("}},
 }
 

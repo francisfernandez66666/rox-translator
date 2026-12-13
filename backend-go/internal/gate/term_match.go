@@ -42,6 +42,75 @@ func termContains(text, term string) bool {
 	return strings.Contains(text, term)
 }
 
+// foldGershayim 把希伯来语引号 "（U+05F4 gershayim）与 ASCII "（U+0022）折叠成同一种。
+// ★ 工单150 A1.3：`欧美` canonical 是 גרשיים 版 `אירופה וארה״ב`，历史合法写法里
+// 还有 ASCII 引号版 `אירופה וארה"ב`；匹配时折叠引号，两边都视为已遵循。只影响判定，不改产物写法。
+func foldGershayim(s string) string {
+	return strings.ReplaceAll(s, "\u05f4", `"`)
+}
+
+// TermFollows 术语命中的**唯一尺子**（★ 工单150 A1.3）：译文含 canonical 或任一 alias
+// 即视为已遵循。canonical 与 aliases 走同一个匹配函数，禁止在别名之外另造第二张匹配表。
+//
+// 匹配语义合并了两条历史判据（不再各写一份）：
+//   - gate 检查 9 的 termContains：拉丁字母大小写不敏感、CJK/其它逐字子串；
+//   - translationqa containsTerm：希伯来语词边界（前缀 ל/ב/כ/מ/ש/ו/ה 粘连不漏判、后缀不误命中）；
+//   - gershayim 折叠（"↔"）。
+//
+// aliases 只做放行（命中即通过），不进任何 Banned 集。
+func TermFollows(text, canonical string, aliases []string) bool {
+	if termFollowOne(text, canonical) {
+		return true
+	}
+	for _, a := range aliases {
+		if termFollowOne(text, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// termFollowOne 是 TermFollows 的单条比较（canonical 或单个 alias）。
+func termFollowOne(text, term string) bool {
+	if strings.TrimSpace(term) == "" {
+		return false
+	}
+	text, term = foldGershayim(text), foldGershayim(term)
+	if hasLatinLetter(term) && hasLatinLetter(text) {
+		return strings.Contains(strings.ToLower(text), strings.ToLower(term))
+	}
+	// 希伯来语走词边界：与 translationqa.containsTerm 同口径。
+	if isHebrewRune([]rune(term)[0]) {
+		runes, pat := []rune(text), []rune(term)
+		for i := 0; i+len(pat) <= len(runes); i++ {
+			if string(runes[i:i+len(pat)]) != term {
+				continue
+			}
+			if isHebrewRune(pat[0]) && i > 0 && isHebrewRune(runes[i-1]) && !isHebrewPrefixRune(runes[i-1]) {
+				continue
+			}
+			if isHebrewRune(pat[len(pat)-1]) && i+len(pat) < len(runes) && isHebrewRune(runes[i+len(pat)]) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	return strings.Contains(text, term)
+}
+
+// isHebrewRune r 是否希伯来字母（gate 包内唯一口径，供 TermFollows 用）。
+func isHebrewRune(r rune) bool { return r >= '\u0590' && r <= '\u05ff' }
+
+// isHebrewPrefixRune 希伯来常见单字母前缀（ל/ב/כ/מ/ש/ו/ה）：粘在词首不算词边界。
+func isHebrewPrefixRune(r rune) bool {
+	switch r {
+	case 'ל', 'ב', 'כ', 'מ', 'ש', 'ו', 'ה':
+		return true
+	}
+	return false
+}
+
 // CheckTermConsistency 术语一致性后检（2026-11-20 P3）：同一源术语在全篇译文里
 // 译出多种写法即判失败。用于高频词表（非 KB 词）——KB 词由 ForceTerms/RunWithTerms 强制管，
 // 不进本检查（调用方只传 FromHighfreq=true 的词）。

@@ -63,23 +63,32 @@ const (
 
 // 黑名单规则：源文出现 Source 时，译文出现任一 Banned 即判 TRANS P0。
 // 这是文档级唯一事实源；段落级 internal/gate 的希伯来词表只管段落，不在此汇总。
+//
+// ★ 工单150 A1.1：每条加 Lang 维度与 Aliases。
+// Lang 为空表示仅 he（历史行为）；Required 凡 glossary 收录的词必须与 glossary.targets[lang].target
+// 逐字相等（D6 跨面等值锁）。Aliases 只放行（用 segGate.TermFollows 判），不进 Banned。
+// Banned 按射程留在本面、不并集、不继承——`科目` 文档级含 תחומים、段级只有 מדעים 是有意的。
 var documentBlacklist = []struct {
 	Source   string
 	Required string
 	Banned   []string
+	Lang     string   // 空＝he（历史兼容）；其它语种按码匹配
+	Aliases  []string // 允许的旧写法/词干/超串；命中即视为已遵循，不进 Banned
 }{
-	{"线索", "לידים", []string{"רמזים", "סימפטומים", "ניצולים", "לידה"}},
-	{"评分模型", "מודל ניקוד", []string{"דיפלוי זיכרון", "מודל דירוג זיכרון"}},
-	{"分层分组引擎", "מנוע פילוח וקיבוץ", []string{"מחלקות מפורגנות", "מחלקות מגובשות"}},
-	{"归因", "ייחוס", []string{"תפרידה", "להצבעה", "תפעול"}},
-	{"孵化池", "בריכת אינקובציה", []string{"מאגר הדגירה", "בריכת הפרית"}},
-	{"第三方", "ממקורות צד שלישי", []string{"משלושה צדדים"}},
-	{"POC", "פיילוט (POC)", []string{"פיור-טוסט", "פיור-פרוק"}},
-	{"科目", "סעיף", []string{"מדעים", "תחומים"}},
-	{"ROX LEAD-AI", "ROX LEAD-AI", []string{"רוקס ליד־איי"}},
+	{"线索", "לידים", []string{"רמזים", "סימפטומים", "ניצולים", "לידה"}, "he", []string{"ליד"}},
+	{"评分模型", "מודל ניקוד", []string{"דיפלוי זיכרון", "מודל דירוג זיכרון"}, "he", []string{"מודל ניקוד ללידים"}},
+	{"分层分组引擎", "מנוע פילוח וקיבוץ", []string{"מחלקות מפורגנות", "מחלקות מגובשות"}, "he", nil},
+	{"归因", "ייחוס", []string{"תפרידה", "להצבעה", "תפעול"}, "he", nil},
+	{"孵化池", "בריכת אינקובציה", []string{"מאגר הדגירה", "בריכת הפרית"}, "he", nil},
+	{"第三方", "ממקורות צד שלישי", []string{"משלושה צדדים"}, "he", nil},
+	{"POC", "פיילוט (POC)", []string{"פיור-טוסט", "פיור-פרוק"}, "he", nil},
+	{"科目", "סעיף", []string{"מדעים", "תחומים"}, "he", nil},
+	{"ROX LEAD-AI", "ROX LEAD-AI", []string{"רוקס ליד־איי"}, "he", nil},
 }
 
 // 专名对照：源文专名允许的目标语写法。缺一即 FID-05 P0。
+// 这张表保留 he 基线写法（含历史合法变体），供 ProperNounCanonicalsFor 与存量测试逐字读取；
+// 其它语种的专名由 glossary.targets[lang] 经 properNounOptionsFor 提供（D6 等值锁覆盖交集词）。
 var properNounOptions = map[string][]string{
 	"阿联酋": {"איחוד האמירויות", "איחו״ל", "איחו\"ל"},
 	"欧美":  {"אירופה וארה״ב", "אירופה/אמריקה", "באירופה ובארה״ב", "אירופה/ארה״ב", "באירופה ובארה\"ב"},
@@ -89,13 +98,46 @@ var properNounOptions = map[string][]string{
 // ProperNounCanonicalsFor 返回源段命中的专名 → 允许译法副本；无命中返回空 map。
 // 与 FID-05 的判据共用 properNounOptions 这一张表；map 与 slice 都深拷贝，
 // 调用方修改返回值不得污染判据表（单一事实源仍在本文件）。
+//
+// ★ 本签名是 he 基线的兼容入口（历史调用方与存量测试逐字不变）。
+// 需要按语种取值时用 ProperNounCanonicalsForLang。
 func ProperNounCanonicalsFor(src string) map[string][]string {
-	out := make(map[string][]string, len(properNounOptions))
-	for name, vals := range properNounOptions {
+	return properNounCanonicalsFor(src, "", true)
+}
+
+// ProperNounCanonicalsForLang 按语种返回专名允许译法（★ 工单150 A1.1）。
+// lang=he 与 ProperNounCanonicalsFor 逐字一致；其它语种从 glossary.targets[lang] 取专名词的
+// canonical + aliases，查不到即 no-op（不回退 he、不回退 en）。
+func ProperNounCanonicalsForLang(src, lang string) map[string][]string {
+	return properNounCanonicalsFor(src, lang, false)
+}
+
+// properNounNames 专名词集合（FID-05 与 glossary 专名条目的交集由 D6 锁钉）。
+var properNounNames = []string{"阿联酋", "欧美", "奇瑞"}
+
+func properNounCanonicalsFor(src, lang string, legacyHe bool) map[string][]string {
+	out := make(map[string][]string, len(properNounNames))
+	for _, name := range properNounNames {
 		if !strings.Contains(src, name) {
 			continue
 		}
-		out[name] = append([]string(nil), vals...)
+		if legacyHe || lang == "he" {
+			if vals, ok := properNounOptions[name]; ok {
+				out[name] = append([]string(nil), vals...)
+			}
+			continue
+		}
+		// 非 he：只从 glossary 专名词取该语种 canonical + aliases。
+		for _, e := range glossaryData.Entries {
+			if e.Source != name {
+				continue
+			}
+			if target, aliases, ok := e.TermFor(lang); ok {
+				vals := append([]string{target}, aliases...)
+				out[name] = vals
+			}
+			break
+		}
 	}
 	return out
 }
@@ -365,6 +407,14 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 
 		// TERM-01 / TERM-02：黑名单带语境；同一小节内出现两种以上译法才升级为 P0。
 		for _, rule := range documentBlacklist {
+			// ★ 工单150 A1.1：按语种档位启用。Lang 为空＝he；其它语种按码匹配。
+			ruleLang := rule.Lang
+			if ruleLang == "" {
+				ruleLang = "he"
+			}
+			if ruleLang != lang {
+				continue
+			}
 			if !strings.Contains(src, rule.Source) {
 				continue
 			}
@@ -374,7 +424,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 				}
 				r.Hits = append(r.Hits, Hit{ID: idTERM01, Class: "TRANS", Line: line, Severity: "P0",
 					Detail: fmt.Sprintf("源文「%s」被误译为 %s（应为 %s）", rule.Source, bad, rule.Required),
-					Action: "按术语表替换"})
+					Action: "按术语表替换", Subject: rule.Source}) // ★ 工单150 C2：补 Subject 供门禁转救援目标
 			}
 			sec := sectionOfLine[i]
 			if termVariants[rule.Source] == nil {
@@ -383,7 +433,9 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 			if termVariants[rule.Source][sec] == nil {
 				termVariants[rule.Source][sec] = map[string]bool{}
 			}
-			if containsTerm(tr, rule.Required) {
+			// ★ 工单150 A1.3：canonical + aliases 共用同一把尺子（alias 命中即已遵循），
+			// 避免统一后的 canonical 把旧译法判死、制造 TERM-02 假漂移。
+			if segGate.TermFollows(tr, rule.Required, rule.Aliases) {
 				termVariants[rule.Source][sec][rule.Required] = true
 			}
 			for _, bad := range rule.Banned {
@@ -429,8 +481,8 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 			}
 		}
 
-		// FID-05：专名与地区核对。
-		for srcName, allowed := range properNounOptions {
+		// FID-05：专名与地区核对（★ 工单150 A2：按语种档位启用；he 与 legacy 逐字一致）。
+		for srcName, allowed := range properNounCanonicalsFor(src, lang, lang == "he") {
 			if !strings.Contains(src, srcName) {
 				continue
 			}
@@ -489,22 +541,22 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 			Detail: "战败类词出现字面直译风险", Action: "人工改写，禁用直译"})
 	}
 
-	// TERM-05：术语覆盖率按唯一源术语数统计。
+	// TERM-05：术语覆盖率按唯一源术语数统计（★ 工单150 A2：按语种档位统计）。
+	// 某语种在 glossary 没有行 ⇒ 该词不进分子分母（no-op，与改造前非 he 行为一致）。
 	covered, total := 0, 0
 	for _, e := range glossaryData.Entries {
-		if !strings.Contains(source, e.Source) {
+		target, aliases, ok := e.TermFor(lang)
+		if !ok || !strings.Contains(source, e.Source) {
 			continue
 		}
 		total++
-		coveredByTarget := strings.Contains(translation, e.Target) ||
-			(e.AllowedAbbreviation != "" && strings.Contains(translation, e.AllowedAbbreviation))
+		// ★ A1.3：canonical + aliases 共用同一把尺子（alias 命中即已覆盖）。
+		coveredByTarget := segGate.TermFollows(translation, target, aliases)
 		// 专名按 FID-05 同一套对照表认领，避免“覆盖判不认、专名判认”两把尺子。
-		if opts, ok := properNounOptions[e.Source]; ok {
-			for _, v := range opts {
-				if strings.Contains(translation, v) {
-					coveredByTarget = true
-					break
-				}
+		for _, v := range properNounCanonicalsFor(e.Source, lang, lang == "he")[e.Source] {
+			if strings.Contains(translation, v) {
+				coveredByTarget = true
+				break
 			}
 		}
 		if coveredByTarget {
