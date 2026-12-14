@@ -15,8 +15,8 @@ package api
 import (
 	"net/http"
 	"strconv"
-	"strings"
 	"translator/internal/auth"
+	"translator/internal/secret"
 	"translator/internal/store"
 )
 
@@ -77,7 +77,11 @@ func maskKey(k string) string {
 
 // hasMask 判断字符串是否已含脱敏标记 ****（用于避免对已脱敏值重复处理）。
 // 参数 k: 待检查字符串；返回: true=已脱敏。
-func hasMask(k string) bool { return strings.Contains(k, "****") }
+//
+// ★ 方案 F4 第 2 条（2026-12-13 工单152）：**薄委托** internal/secret.IsSecretMasked。
+// 旧形态在这里自带一份实现、llmsource 判路由掩码用的是 secret 那一份——全仓两个
+// "什么是掩码"的定义，改一处另一处不动，就是 AGENTS §一「多把尺子」那一族。
+func hasMask(k string) bool { return secret.IsSecretMasked(k) }
 
 // atol 解析 int64（非法返回 0）
 func atol(s string) int64 {

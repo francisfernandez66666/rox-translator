@@ -4,7 +4,10 @@
 # scripts/uat/mock_llm.py — UAT 专用 mock LLM 服务
 # 提供 OpenAI 兼容 /v1/chat/completions 与 /v1/embeddings：
 #   - chat：按行保留行号前缀、内容换成**纯拉丁**假译文载荷（latin_payload：
-#     `TranslatedEN item <md8>`；源文本就全 ASCII 时原样透传）
+#     `TranslatedEN item <8 个字母>`；源文本就全 ASCII 时原样透传）
+#     ★ 后缀必须是**字母**（P0-10②，2026-12-13）：旧写法取 md5 十六进制前 8 位，
+#     hex 自带 0-9 ⇒ 译文凭空多出源文没有的数字，撞 translationqa 的 SRC-02a（行级）＝
+#     一整片 53 红里的第二条独立成因。后缀只影响"长得像不像一次翻译"，锁认的是前缀字面。
 #     ★ 载荷里**不许嵌源文汉字**：引擎出栈链的 `PostProcessTranslation`（en 腿）本来就要剥掉
 #     残留汉字，旧写法 `TranslatedEN(源文前 20 字)` 会被剥成 `TranslatedEN(，。)` 空壳，
 #     再被 DEF-01 的指令回显判据判"不可用"⇒ 写入点不落键 ⇒ 文件链 0 产物（A16/T34/T39 红过两次，
@@ -17,7 +20,7 @@
 #   - embeddings：确定性伪向量（1024 维，L2 归一化），用于 KB 检索链路
 # 用法：python3 mock_llm.py [port]   # 默认 8901
 # ============================================================================
-import json, re, hashlib, math, sys, threading
+import json, re, hashlib, math, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NUM = re.compile(r'^(\s*)(\d+)([.、\)])\s*(.*)$')
@@ -31,7 +34,7 @@ PRODUCT_FACT_MARK = '【产品事实】'
 
 # ★ 2026-11-29 S1/S2/S3/S4 的定点判腿锚点（方案 §19.9 T98–T101）。
 # 为什么按「提示词锚点 + 源文标记」分派而不是全局改写载荷：矩阵里几十条老锁认的是
-# 通用 `TranslatedEN item <md8>` 形态，任何全局变化都会把它们一起染红。
+# 通用 `TranslatedEN item <字母后缀>` 形态，任何全局变化都会把它们一起染红。
 # 四条载荷各自只制造一条判据要观测的现场：
 #   UATENUM   —— ①–⑥ 缺 ⑥、重复 ⑤（编号/枚举标记守恒）；
 #   UATNUMDROP—— 纯拉丁无数字（结构观测「数字个数少于原文」）；
@@ -93,6 +96,39 @@ def _stats_reset():
     with _STATS_LOCK:
         _STATS['dials'] = {}
         _STATS['batches'] = []
+
+# ---------------------------------------------------------------------------
+# ★ 2026-12-14 T108/T109（方案 §L2 / §L3）· `GET /v1/models` 的可控桩
+#
+# 为什么需要它：`llm_key_probe`（F1/F2）是**按 Key 指纹缓存**的健康读数，
+# 现网唯一能证明它的地方就是"上游那一个端点回什么"。UAT 里 Key 固定为 env `mock-key`，
+# 改库不生效（llmsource 的 env>db 口径）⇒ 要翻探针档位只能让**上游端点**换脸。
+#   ok        ⇒ 200（探针应得 `ok`）
+#   401/403   ⇒ 探针应得 `invalid`
+#   429/500/404 ⇒ 探针应得 `unreachable`（★ 映射边界：只有 401/403 才是 `invalid`）
+#   timeout   ⇒ 不回包、睡过探针的 10s 客户端超时 ⇒ `unreachable`
+#   drop      ⇒ 直接断连（模拟网关半开）⇒ `unreachable`
+# 控制面只有本进程的 `/uat/models-mode` 一条（GET 读 / POST 设 / DELETE 复位），
+# 刻意不落任何文件：它是测试夹具的即时状态，不是配置。
+# ---------------------------------------------------------------------------
+_MODELS_MODES = ('ok', '401', '403', '429', '500', '404', 'timeout', 'drop')
+_MODELS_LOCK = threading.Lock()
+_MODELS_MODE = {'m': 'ok'}
+
+
+def _models_mode():
+    with _MODELS_LOCK:
+        return _MODELS_MODE['m']
+
+
+def _set_models_mode(mode):
+    mode = (mode or '').strip().lower()
+    if mode not in _MODELS_MODES:
+        return False
+    with _MODELS_LOCK:
+        _MODELS_MODE['m'] = mode
+    return True
+
 
 # ---------------------------------------------------------------------------
 # ★ 0AR 第 8 波（㊶）· 译文脚本纯度触发器（UAT T70 段的耗材，别的段一个都不碰）
@@ -174,7 +210,14 @@ def latin_payload(src):
     t = (src or '').strip()
     if t and all(ord(c) < 128 for c in t):
         return t
-    return 'TranslatedEN item ' + hashlib.md5(t.encode('utf-8')).hexdigest()[:8]
+    # ★ P0-10②（2026-12-13）：后缀只取**字母**，不取十六进制——
+    #   hexdigest 前 8 位里平均有 ~3 个数字，译文于是"新增了源文没有的数字"，
+    #   translationqa 的 SRC-02a 行级判据（gate.go 的数字单尺）会把它判成结构不守恒，
+    #   一整片 UAT 于是红在**桩的数字**而不是产品缺陷上。映射仍是确定性的
+    #   （同一源文 → 同一后缀，矩阵里的等值锁照旧可复现）。
+    digest = hashlib.md5(t.encode('utf-8')).hexdigest()
+    suffix = ''.join('abcdefghijklmnop'[int(c, 16)] for c in digest[:8])
+    return 'TranslatedEN item ' + suffix
 
 
 def han_payload(src):
@@ -255,10 +298,23 @@ def docgate_payload(body):
     """T103 文档门禁夹具：命中 UATDOCGATE 时回一条**不带 `④`、不带数字**的希伯来语正文。
 
     为什么必须整串定点回包、且刻意丢掉 `④`：T103 要观测的正是「模型译得可用、但把枚举序号弄丢了」
-    这条现网形态（工单 T20261202163403KCP 的真实成因）。用通用 `TranslatedEN item <md8>` 载荷
-    会在 md5 里随机带数字，先撞 SRC-02a（译文多出原文没有的数字），把判据引到另一条腿上。
+    这条现网形态（工单 T20261202163403KCP 的真实成因）。用通用 `TranslatedEN item <字母后缀>` 载荷
+    会带一串与源文无关的字母（P0-10② 已把后缀从十六进制改成纯字母，不会再凭空多出数字撞 SRC-02a），
+    但仍不是"恰好丢 ④"这一份形态，所以这里仍整串定点回包。
     """
     return DOCGATE_HE if DOCGATE in body else None
+
+
+def _pinned_line(body):
+    """按 T98–T103 的定点触发器取回包；返回 (payload, 是否命中)。
+
+    两处触发器的射程必须**一起**算进 pinned_hits：只数 uat_pin 会让 T103
+    （docgate）在审校腿上被当成"零命中 ⇒ 没改"，那一单就永久测不到文档门禁。"""
+    p = uat_pin(body)
+    if p is not None:
+        return p, True
+    p = docgate_payload(body)
+    return p, p is not None
 
 
 def fake_translate(text, prompt_all=''):
@@ -269,14 +325,22 @@ def fake_translate(text, prompt_all=''):
     # ★ 载荷形态按目标语脚本分派（判据只看提示词，不看源文——源文脚本与目标语无关）
     payload = pick_payload(prompt_all)
     out = []
+    # ★ P0-10①（2026-12-13）：记「本轮真的命中过定点触发器」的次数。
+    #   审校腿的提示词里本来就带着待审原文，旧实现把它**当源文**逐行套 payload()，
+    #   于是回执是一份"新造的译文"而不是"这一轮没改"——A16 出「源译行数 2/8」
+    #   （文档门禁判「源译行数不守恒」），而真身是桩把审校请求当成了翻译请求。
+    #   ⇒ 审校腿零命中 ⇒ 回空串（＝这一轮没改，初翻保留；调用计数仍照记）。
+    #   ⚠️ 不能在本函数首行短路：逐行定点触发器（uat_pin／docgate_payload）必须先有机会命中，
+    #      首行短路会把 T98–T103 那批"模型必须回这一份"的腿一起变成"没改"。
+    pinned_hits = 0
     for line in text.split('\n'):
         b = BATCH_MARK.match(line)
         if b:
             # 批量腿：标记必须原样保留，只换标记体内的正文（契约见上方 BATCH_MARK 注释）
             body = b.group(3)
-            pinned = uat_pin(body)
-            if pinned is None:
-                pinned = docgate_payload(body)
+            pinned, hit = _pinned_line(body)
+            if hit:
+                pinned_hits += 1
             inner = (pinned if pinned is not None else
                      ('<target>UAT-PSEUDO-CLEANSSED></target>' if 'UATPSEUDO' in body
                       else payload(body)))
@@ -284,9 +348,9 @@ def fake_translate(text, prompt_all=''):
             continue
         m = NUM.match(line)
         if m:
-            pinned = uat_pin(m.group(4))
-            if pinned is None:
-                pinned = docgate_payload(m.group(4))
+            pinned, hit = _pinned_line(m.group(4))
+            if hit:
+                pinned_hits += 1
             if pinned is not None:
                 # 编号前缀属于源文件骨架，必须逐字保留（否则结构观测会先红在别的维上）
                 out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {pinned}")
@@ -299,9 +363,9 @@ def fake_translate(text, prompt_all=''):
             else:
                 out.append(f"{m.group(1)}{m.group(2)}{m.group(3)} {payload(m.group(4))}")
         elif line.strip():
-            pinned = uat_pin(line)
-            if pinned is None:
-                pinned = docgate_payload(line)
+            pinned, hit = _pinned_line(line)
+            if hit:
+                pinned_hits += 1
             if pinned is not None:
                 out.append(pinned)
             elif 'UATPSEUDO' in line:
@@ -310,6 +374,9 @@ def fake_translate(text, prompt_all=''):
                 out.append(payload(line))
         else:
             out.append(line)
+    if kind == 'review' and pinned_hits == 0:
+        # 审校腿没命中任何定点触发器 ⇒ 回"这一轮没改"（空串），不把提示词原文回吐成译文。
+        return ''
     return '\n'.join(out)
 
 class H(BaseHTTPRequestHandler):
@@ -329,12 +396,42 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.endswith('/uat/stats'):
             return self._send(_stats_snapshot())
+        if self.path.endswith('/uat/models-mode'):
+            return self._send({'mode': _models_mode()})
+        if self.path.endswith('/models'):
+            return self._models_response()
         self._send({'error': 'not found'}, 404)
+
+    def _models_response(self):
+        """`GET /v1/models` 的可控回包（T108/T109 的探针现场）。
+
+        形态尽量贴近 OpenAI 的模型清单（`object:list` + `data[].id`）：探针只判状态码，
+        但别让"假的形状"成为下一个读这个端点的人的新困惑。
+        """
+        mode = _models_mode()
+        if mode == 'ok':
+            return self._send({'object': 'list',
+                               'data': [{'id': 'mock-llm', 'object': 'model', 'owned_by': 'uat'}]})
+        if mode == 'timeout':
+            # 探针的客户端超时是 10s（llm_key_probe.go）；睡满 11.5s 让它自己放弃。
+            # 刻意不做 200 兜底：那会把"超时"读成"ok"，是本节最坏的假绿形态。
+            time.sleep(11.5)
+            return self._send({'object': 'list', 'data': []})
+        if mode == 'drop':
+            # 半开连接：不发任何响应直接断开，客户端会拿到 EOF/连接错误。
+            self.close_connection = True
+            return
+        code = int(mode)
+        return self._send({'error': {'message': 'mock models mode %s' % mode,
+                                     'type': 'mock_control', 'code': mode}}, code)
 
     def do_DELETE(self):
         if self.path.endswith('/uat/stats'):
             _stats_reset()
             return self._send({'ok': True})
+        if self.path.endswith('/uat/models-mode'):
+            _set_models_mode('ok')
+            return self._send({'ok': True, 'mode': 'ok'})
         self._send({'error': 'not found'}, 404)
 
     # _send_sse —— 流式回执（★ 2026-11-01 DEF-P1-04/05 批新增）。
@@ -385,9 +482,16 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get('Content-Length', 0))
         raw = self.rfile.read(n)
         try:
-            req = json.loads(raw)
+            req = json.loads(raw) if raw else {}
         except Exception:
             return self._send({'error': 'bad json'}, 400)
+
+        # ★ 2026-12-14 T108：`GET /v1/models` 的档位控制（ok/401/403/429/500/404/timeout/drop）。
+        #   必须排在一切业务分派之前：它是夹具控制面，不是被翻译的请求。
+        if self.path.endswith('/uat/models-mode'):
+            if not _set_models_mode(req.get('mode')):
+                return self._send({'error': 'bad mode', 'allowed': list(_MODELS_MODES)}, 400)
+            return self._send({'ok': True, 'mode': _models_mode()})
 
         # ★ 2026-11-29 S5/T102：模型名即故障注入开关。为什么改请求模型而不是改库里的
         #   online_model：env `ONLINE_MODEL=mock-llm` 优先于库配置（llmsource 的 env>db 口径），

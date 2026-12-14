@@ -254,18 +254,19 @@ func clipRunes(s string, n int) string {
 // （② 丢掉审校、④ 剥掉尾段都不报错、不退 5xx），现网排障与「改完有没有真生效」只能靠这里。
 // 口径沿用 §一·12／§一·13 的纪律：**只出动作档与语种，绝不出原文／译文／上游地址／Key**。
 //
-// 三个档名同为对外排障契约，逐字钉在单测与 /metrics 里：
+// 四个档名同为对外排障契约，逐字钉在单测与 /metrics 里：
 //
 //	review_rejected        —— ② 单段审校产物脚本不纯，整份丢弃、保留初翻
 //	review_batch_rejected  —— ② 批量审校里某一行脚本不纯，该行不采纳（其余行照采）
 //	tail_stripped          —— ④ 出栈尾段整句异脚本，剥掉尾段保留正文
+//	prompt_echo_stripped   —— ⑤ 续翻回执回吐「继续翻译：」提示词尾巴，剥掉保留正文（F-05）
 var (
 	purityMu     sync.Mutex
 	purityCounts = map[string]int64{}
 )
 
 // recordPurityAction 累加一次「纯度动作」计数。
-// 参数 lang 目标语种（空串归一成 "unknown"，别让一条腿静默消失在报表里）；action 上面三个档名之一。
+// 参数 lang 目标语种（空串归一成 "unknown"，别让一条腿静默消失在报表里）；action 上面四个档名之一。
 func recordPurityAction(lang, action string) {
 	if lang == "" {
 		lang = "unknown"

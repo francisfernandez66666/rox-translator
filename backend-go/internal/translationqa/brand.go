@@ -36,6 +36,7 @@ type TenantBrandEntry struct {
 	Lang      string
 }
 
+// brandKey 品牌词条的复合键（源词+语种），确保跨语种不串译法。
 type brandKey struct {
 	source string
 	lang   string
@@ -59,11 +60,13 @@ func BaselinePolicy() BrandPolicy {
 		e := BrandExpectation{
 			Source:    b.Name,
 			Canonical: b.Canonical,
-			Lang:      "",
-			Verbatim:  b.Name == b.Canonical,
-			Origin:    "baseline",
+			// ★ J1（2026-12-13 工单152）：基线条目带语言维度。旧形态硬写空串，
+			// 于是 `For(source, lang)` 对基线**结构性无效**——一条 he 专用的写法也被 en 判据要求。
+			Lang:     strings.TrimSpace(b.Lang),
+			Verbatim: b.Name == b.Canonical,
+			Origin:   "baseline",
 		}
-		p.entries[brandKey{source: e.Source, lang: ""}] = e
+		p.entries[brandKey{source: e.Source, lang: e.Lang}] = e
 	}
 	return p
 }
@@ -93,33 +96,42 @@ func ResolveBrands(tenant []TenantBrandEntry) BrandPolicy {
 
 // For 返回源段命中、且适用于 lang 的品牌期望副本。
 // lang 为空表示汇总全部写法（只用于生成语言无关提示词）；排序保证提示词逐字节稳定。
+//
+// ★ J1 附带修（2026-12-13 工单152）：同一个源词可能同时有「语言无关基线」与「某语言覆盖」两条，
+// 旧实现按 map 迭代顺序抢占 `seen`，于是到底返回覆盖还是基线**取决于本次迭代顺序**
+// （Go 的 map 迭代顺序每次随机）——同一份输入两次调用可能给出不同判据，是比"口径分叉"更坏的形态。
+// 现在改成"先按源词归并、再在同一源词内优先同语言"，与迭代顺序无关。
 func (p BrandPolicy) For(source, lang string) []BrandExpectation {
 	if strings.TrimSpace(source) == "" {
 		return nil
 	}
-	exact := make([]BrandExpectation, 0, len(p.entries))
-	generic := make([]BrandExpectation, 0, len(p.entries))
-	seen := map[string]bool{}
+	best := make(map[string]BrandExpectation, len(p.entries))
 	for _, e := range p.entries {
 		if !containsLoose(source, e.Source) {
 			continue
 		}
+		// 目标语明确时，别语种的专用条目直接不参与（不拿 he 写法要求 en 译文）。
 		if lang != "" && e.Lang != "" && e.Lang != lang {
 			continue
 		}
-		if lang != "" && e.Lang == lang {
-			if !seen[e.Source] {
-				exact = append(exact, e)
-				seen[e.Source] = true
+		if cur, ok := best[e.Source]; ok {
+			// 同一源词只留一条（旧行为）：同语言条目优先于语言无关基线；
+			// lang 为空时优先语言无关基线（那一档是"生成语言无关提示词"，基线才是通用写法）。
+			if lang != "" {
+				if e.Lang == lang && cur.Lang != lang {
+					best[e.Source] = e
+				}
+			} else if e.Lang == "" && cur.Lang != "" {
+				best[e.Source] = e
 			}
 			continue
 		}
-		if !seen[e.Source] {
-			generic = append(generic, e)
-			seen[e.Source] = true
-		}
+		best[e.Source] = e
 	}
-	out := append(exact, generic...)
+	out := make([]BrandExpectation, 0, len(best))
+	for _, e := range best {
+		out = append(out, e)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Source != out[j].Source {
 			return out[i].Source < out[j].Source
@@ -206,7 +218,10 @@ func BrandMissLines(source, translation, name, canonical string) []int {
 	return out
 }
 
+// brandPolicyKey 品牌策略的 ctx 载体键（注入门禁判据用）。
 type brandPolicyKey struct{}
+
+// brandPromptKey 品牌提示词的 ctx 载体键（注入提示词用）。
 type brandPromptKey struct{}
 
 // WithBrandPolicy 把本次单的品牌 policy 挂进 ctx，供门禁与救援腿共享。

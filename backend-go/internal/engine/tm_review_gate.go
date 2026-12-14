@@ -1,26 +1,29 @@
 // ============ tm_review_gate.go · 复核后才写译文记忆（2026-12-10 用户令） ============
 //
 // 用户令：「长期记忆加一个开关我来控制，我不想一直让错误记忆污染我的翻译能力」、
-//        「复核校对的翻译结果才进记忆，初翻的不进」。
+//
+//	「复核校对的翻译结果才进记忆，初翻的不进」。
 //
 // 病灶（工单 T20261209231842Z8D 实证）：
-//   初翻腿把一段「评分因子配置」译成串台的 glossary 说明（段内 6 个换行），当场就过
-//   tmWriteUsable 写进 translation_memory（id=981d2d1b…，2026-12-09 23:23），
-//   此后每单命中它、整篇被门禁拒——错误记忆自我复制。此时复核腿还没跑。
+//
+//	初翻腿把一段「评分因子配置」译成串台的 glossary 说明（段内 6 个换行），当场就过
+//	tmWriteUsable 写进 translation_memory（id=981d2d1b…，2026-12-09 23:23），
+//	此后每单命中它、整篇被门禁拒——错误记忆自我复制。此时复核腿还没跑。
 //
 // 本文件把写回改成两段式：
-//   1. 初翻（批量腿/逐段兜底腿）的产物只放进请求级暂存账本，**不入 A/B 两层**；
-//   2. 复核链跑完后（file.go 两处主批量循环，!fast 分支）调 tmCommitReviewed
-//      把终稿按初翻时的作用域写回；没进复核的初翻随请求结束作废。
+//  1. 初翻（批量腿/逐段兜底腿）的产物只放进请求级暂存账本，**不入 A/B 两层**；
+//  2. 复核链跑完后（file.go 两处主批量循环，!fast 分支）调 tmCommitReviewed
+//     把终稿按初翻时的作用域写回；没进复核的初翻随请求结束作废。
 //
 // 三条硬口径：
-//   ① 作用域不漂移：暂存 (tmScope, src, draft)，提交时沿用**同一份 scope**——
-//      复核终稿按初翻时的租户/语种/口径指纹/模型指纹入库，下次初翻同键命中。
-//      禁止在提交点另造 scope（那会让复核写进去的记忆永远命中不到）。
-//   ② 键口径：暂存键用初翻腿收到的源文（品牌保护后的 protSrc）；提交点必须用
-//      **同一个** protSrc 作键，不能用未保护的 texts[idx]（两者在品牌段不同）。
-//   ③ 判据同源：提交前仍过 tmWriteUsable（九类 + 回显 + 数字等价 + 品牌），
-//      并新增「含换行段级译文一律拒写」——串台/多行产物本身就是不可信信号。
+//
+//	① 作用域不漂移：暂存 (tmScope, src, draft)，提交时沿用**同一份 scope**——
+//	   复核终稿按初翻时的租户/语种/口径指纹/模型指纹入库，下次初翻同键命中。
+//	   禁止在提交点另造 scope（那会让复核写进去的记忆永远命中不到）。
+//	② 键口径：暂存键用初翻腿收到的源文（品牌保护后的 protSrc）；提交点必须用
+//	   **同一个** protSrc 作键，不能用未保护的 texts[idx]（两者在品牌段不同）。
+//	③ 判据同源：提交前仍过 tmWriteUsable（九类 + 回显 + 数字等价 + 品牌），
+//	   并新增「含换行段级译文一律拒写」——串台/多行产物本身就是不可信信号。
 //
 // 开关只退新增腿：TM_REVIEW_WRITE=0 或 system_config tm_review_write=0 ⇒
 // 退回旧行为（初翻直接写、复核不额外写）；缺省开启复核门（用户令的新默认）。
@@ -56,6 +59,7 @@ type tmReviewLedger struct {
 	commits map[string]bool // 已提交过的键，防复核多轮重复写
 }
 
+// newTMReviewLedger 建一份空的 TM 复核账本（按语种+源文去重）。
 func newTMReviewLedger() *tmReviewLedger {
 	return &tmReviewLedger{
 		drafts:  map[string]tmDraft{},
@@ -63,6 +67,7 @@ func newTMReviewLedger() *tmReviewLedger {
 	}
 }
 
+// tmReviewKey 用 NUL 分隔拼账本键，避免源文含分隔符时串键。
 func tmReviewKey(lang, src string) string { return lang + "\x00" + src }
 
 // withTMReviewLedger 在请求入口注入一份空账本。

@@ -61,6 +61,7 @@ const STEP_KEYS: Record<string, string> = {
 // ★ F2：步骤名经 STEP_KEYS→词典取词（渲染期调用 t，随语言切换生效）
 const stepName = (step: string): string => { const k = STEP_KEYS[step]; return k ? t(k) : step }
 
+// 用量明细的阶段展示顺序：与后端各阶段口径一一对应，改动需同步后端。
 const USAGE_STAGE_ORDER = [
   'kb_match', 'domain_detect', 'kb_embed', 'ai_initial', 'evals_initial', 'review', 'evals_review',
   'gate', 'culture_gate', 'semantic_gate', 'qa', 'file_extract', 'file_initial', 'file_review', 'file_repair',
@@ -1203,6 +1204,19 @@ export default function TicketsPage() {
             <Icon n="alert" /> {tpl('tk.gateWarningCount', { n: gateWarnings.length })}
           </div>
         )}
+        {/* ★ F-04（2026-12-13）：诚实拒绝的原因必须让客户看见。
+            旧形态数据早已随详情出栈（ticket.reject_reason），界面却没有位置渲染它——
+            客户只看到「已驳回」三个字，不知道缺的是译文、还是写回失败。
+            文案一律取接口原文：前端不做二次解释（「是哪一族」的诚实表达权在后端），
+            只在非空时渲染（completed 正常单的界面一字不动）。 */}
+        {String(detail?.ticket?.reject_reason || '') ? (
+          <div
+            data-testid="tk-reject-reason"
+            style={{ marginTop: 10, fontSize: 13.5, color: 'var(--lc-danger, #F85149)', lineHeight: 1.5 }}
+          >
+            <Icon n="alert" /> {tpl('tk.rejectReasonTitle', { reason: String(detail?.ticket?.reject_reason || '') })}
+          </div>
+        ) : null}
         {/* ★ 2026-11-30：文档级门禁的阻断/警告单独露出，避免被普通闸门计数淹没 */}
         <DocGateNoticeBlock warnings={gateWarnings} />
         {/* ★ 2026-10-26 九-1：上游那一族的客户面诚实块（逐语种、三档各一句；读不到键＝整块不渲染） */}

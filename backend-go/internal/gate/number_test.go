@@ -503,3 +503,64 @@ func TestNumberExpectationsAgreeWithJudge(t *testing.T) {
 		}
 	}
 }
+
+// TestNumberAuditIdentifierNumbersIgnored I1（2026-12-13 工单152）：
+// 标识符里的数字（`B2B`/`H100`/`COVID-19`/`ISO9001`）不是可翻译数值，两侧都不参与判定。
+// 反证：把边界检查摘掉 ⇒ `B 端 → B2B` 会多出一个 2（变异体 M0514）。
+func TestNumberAuditIdentifierNumbersIgnored(t *testing.T) {
+	cases := []struct{ name, src, tr string }{
+		{"B2B_对应B端", "面向 B 端客户", "Serving B2B customers"},
+		{"H100_原样", "H100 型芯片", "H100 chip"},
+		{"COVID-19_原样", "COVID-19 影响", "COVID-19 impact"},
+		{"ISO9001_原样", "通过 ISO9001 认证", "ISO9001 certified"},
+	}
+	for _, c := range cases {
+		miss, extra := NumberAudit(c.src, c.tr)
+		if len(miss) != 0 || len(extra) != 0 {
+			t.Errorf("%s：应零命中，实得 missing=%v extra=%v", c.name, miss, extra)
+		}
+	}
+	// 成对：真正的数字错仍要报（I3 方向不变）。
+	if miss, _ := NumberAudit("覆盖 100% 场景", "covers all scenarios"); len(miss) == 0 {
+		t.Errorf("100%%→all 必须仍报缺失（不许被 I1 放宽成放过）")
+	}
+	if miss, _ := NumberAudit("4–8 周交付", "delivered in 2 Weeks"); len(miss) == 0 {
+		t.Errorf("4–8 周→2 Weeks 必须仍报缺失（真错不许被放过）")
+	}
+}
+
+// TestNumberAuditLangLexicon I2：目标语数字词单向认领（`1 个市场 → one market`）。
+// 三条方向一起判：
+//   - lang=en 认 `one`；lang=zh 不认 `one`（词表不许跨语种乱认）；
+//   - 词表外语种（含 qa 的占位串 "_"）退回阿拉伯数字口径；
+//   - 关档 NUM_LANG_LEXICON=0 退回阿拉伯数字口径（回滚 I2）。
+func TestNumberAuditLangLexicon(t *testing.T) {
+	const src, tr = "1 个市场", "one market"
+	if miss, _ := NumberAuditLang(src, tr, "en"); len(miss) != 0 {
+		t.Errorf("lang=en 应认领 one，实得缺失 %v", miss)
+	}
+	if miss, _ := NumberAuditLang(src, tr, "zh"); len(miss) == 0 {
+		t.Errorf("lang=zh 不应认领英文 one（词表跨语种乱认）")
+	}
+	if miss, _ := NumberAuditLang(src, tr, "_"); len(miss) == 0 {
+		t.Errorf("占位语种 \"_\" 必须走缺语种 fail-soft，实得 %v", miss)
+	}
+	if miss, _ := NumberAudit("1 个市场", "one market"); len(miss) == 0 {
+		t.Errorf("旧两参 NumberAudit 必须保持阿拉伯数字口径")
+	}
+
+	t.Setenv("NUM_LANG_LEXICON", "0")
+	if miss, _ := NumberAuditLang(src, tr, "en"); len(miss) == 0 {
+		t.Errorf("NUM_LANG_LEXICON=0 应退回旧口径（one 不再认领）")
+	}
+
+	// 词边界：`money` 里不许命中 `one`。
+	t.Setenv("NUM_LANG_LEXICON", "1")
+	if miss, _ := NumberAuditLang("1 个市场", "money market", "en"); len(miss) == 0 {
+		t.Errorf("one 必须过词边界，money 不算认领")
+	}
+	// 俄语（西里尔）子串形态。
+	if miss, _ := NumberAuditLang("1 个市场", "один рынок", "ru"); len(miss) != 0 {
+		t.Errorf("lang=ru 应认领 один，实得 %v", miss)
+	}
+}

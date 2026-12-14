@@ -877,7 +877,11 @@ ck A16d-srt-error-shape '"error":' "$SRT_RESP"
 ckn A16d-srt-not-shipped '"files":' "$SRT_RESP"
 rm -rf "$TMPD"
 
-echo "==A-PASS=$PASS FAIL=$FAIL=="
+# ★ P0-8（2026-12-13）：A 段结束后捕获并**复位**计数器——B 段旧写法直接把累计值当自身读数，
+#   于是 `B-PASS=170` 含 A 的 152、A 段的 FAIL 也被 B 继承（报告里「B 段自身 0 红」是假的）。
+A_PASS=$PASS; A_FAIL=$FAIL
+PASS=0; FAIL=0
+echo "==A-PASS=$A_PASS FAIL=$A_FAIL=="
 
 # ============================================================================
 # B 阶段：运营策略引擎（计费因子流程引擎配置）+ P1/P2 回归（2026-09-05）
@@ -1004,4 +1008,4 @@ B8B2=$(curl -s "$B/api/billing/balance" -H "$H1" | pv '.get("points_available") 
 [ -n "$B8B1" ] && [ "$B8B1" = "$B8B2" ] && { PASS=$((PASS+1)); echo "PASS|B8-window-override-no-deduct($B8B1==$B8B2)"; } || { FAIL=$((FAIL+1)); echo "FAIL|B8-window-override($B8B1->$B8B2)"; }
 
 echo "==B-PASS=$PASS FAIL=$FAIL=="
-echo "==TOTAL-PASS=$PASS FAIL=$FAIL=="
+echo "==TOTAL-PASS=$((A_PASS + PASS)) FAIL=$((A_FAIL + FAIL))=="

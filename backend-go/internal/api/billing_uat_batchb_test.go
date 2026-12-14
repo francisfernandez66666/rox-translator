@@ -7,7 +7,8 @@
 //	   max_daily_chars 受 system_config quota_max_daily_chars 钳制（B6 收敛口径补齐）；
 //	   字符墙置 0（不限）时积分墙同步撤销，不留幽灵墙；
 //	② F-21③（闸门拒绝出参）：writeGateError 把闸门拒绝统一成 4xx 结构化错误体——
-//	   insufficient_balance → 402，其余（QPS/并发/日限额/预算墙/余额预检）→ 400，
+//	   ★ F-07（2026-12-13）起三档：daily_quota_exceeded → 429 + Retry-After、
+//	   insufficient_balance → 402、其余（QPS/并发/预算墙/余额预检）→ 400，
 //	   文案原样保留（前端 toast 读 message 的既有链路零改动）。
 //
 // 方言：自钉 SQLite 内存库并显式钉死 config.C（AGENTS.md §一·4）。
@@ -20,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -142,7 +144,8 @@ func TestUATBatchB_F21_QuotaSaveDualWallLinkage(t *testing.T) {
 }
 
 // TestUATBatchB_F21_GateErrorStructured4xx ②：闸门拒绝统一 4xx——
-// 402 只留给余额耗尽，其余配额类 400；文案原样透出（前端 toast 链路零改动）。
+// 402 只留给余额耗尽、日墙 429（★ F-07 翻转：对外契约与前端分支早就写 429），
+// 其余配额类 400；文案原样透出（前端 toast 链路零改动）。
 func TestUATBatchB_F21_GateErrorStructured4xx(t *testing.T) {
 	s := &Server{}
 	cases := []struct {
@@ -152,7 +155,9 @@ func TestUATBatchB_F21_GateErrorStructured4xx(t *testing.T) {
 		wantCode   string
 	}{
 		{"余额耗尽→402", billing.NewQuotaErr("组织积分已耗尽，请联系管理员及时充值", "insufficient_balance"), 402, "INSUFFICIENT_BALANCE"},
-		{"日限额→400", billing.NewQuotaErr("已达到今日用量上限", "daily_quota_exceeded"), 400, "QUOTA_EXCEEDED"},
+		// ★ F-07（2026-12-13）：日用量墙的期望值由 400/QUOTA_EXCEEDED 翻成 429/daily_quota_exceeded，
+		//   翻转理由＝对外契约（openapi.v1.json、内置文档、useChat 的 code 分支）本就承诺 429。
+		{"日限额→429", billing.NewQuotaErr("已达到今日用量上限", "daily_quota_exceeded"), 429, "daily_quota_exceeded"},
 		{"QPS 裸文案→400", &apiErr{"请求过于频繁，请稍后再试"}, 400, "QUOTA_EXCEEDED"},
 		{"预算墙→400", &apiErr{"部门月度预算已用尽"}, 400, "QUOTA_EXCEEDED"},
 	}
@@ -173,6 +178,17 @@ func TestUATBatchB_F21_GateErrorStructured4xx(t *testing.T) {
 			}
 			if body["message"] != c.gerr.Error() {
 				t.Fatalf("文案必须原样透出，got %q want %q", body["message"], c.gerr.Error())
+			}
+			// ★ F-07：日墙必须带 Retry-After（1..86400）；其余三档**不许**带——
+			//   给"没配冷却"的错误凭空加一个退避头，客户端会白等（同 WithRetryAfter 的零值语义）。
+			ra := rec.Header().Get("Retry-After")
+			if c.wantStatus == 429 {
+				n, err := strconv.Atoi(ra)
+				if err != nil || n < 1 || n > 86400 {
+					t.Fatalf("429 必须带 1..86400 的 Retry-After，got %q", ra)
+				}
+			} else if ra != "" {
+				t.Fatalf("非日墙错误不许带 Retry-After，got %q", ra)
 			}
 			// 旧「200 + success:false」口径已死：状态码不得再出现 200
 			if rec.Code == 200 {

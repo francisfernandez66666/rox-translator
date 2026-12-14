@@ -90,6 +90,10 @@ func ApplyAlignedText(ext, srcPath, outPath string, translations map[string]stri
 			lines[i] = mdApplyLine(raw, ctx, translations)
 			// 源自带 `****：` 骨架时，模型常把中间那对标记归一掉；按源 token 数定点补回。
 			lines[i] = mdRestoreAdjacentBoldSkeleton(raw, lines[i])
+			// ★ 2026-12-13 工单152 K2 结论：写回层**不需要**额外补粗体标记——
+			// mdApplyLine 的 span 模型已由 mdRestoreMarkers 按源 sp.key 的 `**` 计数回填，
+			// 实测 `**3\.7 清单**` 译成 `3.7 System API List` 后交付仍是 `**3.7 System API List**`。
+			// 真正的缺陷在**门禁侧**（拿交付前的原始译文判粗体），已由 K1 修掉；见 heading_number_gate_test.go。
 			continue
 		}
 		t := strings.TrimSpace(raw)

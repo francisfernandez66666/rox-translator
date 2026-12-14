@@ -285,10 +285,21 @@ func (s *Server) precheckTicketBalance(tid int64, srcChars int64, langCount int,
 // writeGateError ★ F-21③（2026-09-25 UAT 修复批）：把 gateUsage / precheckTicketBalance
 // 的拒绝统一出成 4xx + 结构化错误体（writeError），替换旧「HTTP 200 + success:false」口径——
 // 客户端（含 SDK 与 run_uat 断言）终于可按状态码分支，而不是解析中文文案。
-// 映射：billing quotaErr 稳定码 insufficient_balance → 402（ErrInsufficientBalance）；
-// 其余闸门拒绝（日限额/QPS/并发/预算墙/余额预检）→ 400（ErrQuotaExceeded）。
+// 映射三档（★ F-07（2026-12-13）补第三档）：
+//   - daily_quota_exceeded → 429（OpenAPIDailyQuota）＋ `Retry-After`（距下一个 UTC 日界的秒数）；
+//   - insufficient_balance → 402（ErrInsufficientBalance）；
+//   - 其余闸门拒绝（QPS/并发/预算墙/余额预检）→ 400（ErrQuotaExceeded）。
+//
+// 为什么日墙必须是 429：对外契约（openapi.v1.json 与 admin 内置文档）早就写了 429，
+// 前端 useChat 也按 `code === 'daily_quota_exceeded'` 分支；先前落进"其余 400"是契约裂开。
+// 退避秒数只许走 store.SecondsUntilUTCDayEnd 那一个算法（日界与日计数器同源，§一·11）。
 // 文案原样保留（组织墙/充值引导话术前端已在展示），仅状态码与错误码收口。
 func (s *Server) writeGateError(w http.ResponseWriter, r *http.Request, gerr error) {
+	if billing.QuotaErrCode(gerr) == "daily_quota_exceeded" {
+		n := store.SecondsUntilUTCDayEnd(time.Now())
+		s.writeError(w, r, apierrors.New(apierrors.OpenAPIDailyQuota, gerr.Error()).WithRetryAfter(int(n)))
+		return
+	}
 	code := apierrors.ErrQuotaExceeded
 	if billing.QuotaErrCode(gerr) == "insufficient_balance" {
 		code = apierrors.ErrInsufficientBalance
@@ -486,6 +497,13 @@ func (s *Server) handleTicketCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, apierrors.New(apierrors.ErrUnauthorized, "未登录"))
 		return
 	}
+	// ★ F3（2026-12-13 工单152）：上游凭证**确定无效**（探针 401/403）时建单即拒。
+	//   位置钉在鉴权之后、任何解码/闸门/落库之前：这一档零建单、零消耗并发名额，
+	//   也不给客户一个"先排队再失败"的假希望。unknown/unreachable 一律放行（软档）。
+	if e := s.preflightUpstreamCredential(r.Context()); e != nil {
+		s.writeError(w, r, e)
+		return
+	}
 	var req struct {
 		Title       string `json:"title"`        // 工单标题
 		SourceText  string `json:"source_text"`  // 待翻译源文本（必填）
@@ -515,6 +533,15 @@ func (s *Server) handleTicketCreate(w http.ResponseWriter, r *http.Request) {
 	var tid int64
 	var gerr error
 	if tid, release, gerr = s.gateUsage(r); gerr != nil {
+		// ★ F-06（2026-12-13）：闸门拒绝必须归还并发名额。日限额/余额/预算墙三支回的是
+		//   **真 release 闭包**（billing_api.go 的 gateUsageDepth），而旧形态只 return
+		//   ⇒ 每被拒一次吃掉该租户一个槽位；SetConcurrent(tid,1) 下第一条被日墙拒绝即
+		//   把唯一槽位锁死，此后所有请求都回「并发请求过多」而不是日墙错误。
+		//   ⚠️ 这里**不能**改成 defer release()：precheckTicketBalance 内部已 defer 接管
+		//   成功/预检失败路径，两处都 defer 会对空 channel 双释放＝goroutine 永久阻塞。
+		if release != nil {
+			release()
+		}
 		s.writeGateError(w, r, gerr) // ★ F-21③：400/402 + 稳定错误码（旧 200+success:false 语义保留在文案里）
 		return
 	}
@@ -558,6 +585,13 @@ func (s *Server) handleTicketCreateFile(w http.ResponseWriter, r *http.Request) 
 	u := s.authUser(r)
 	if u == nil {
 		s.writeError(w, r, apierrors.New(apierrors.ErrUnauthorized, "未登录"))
+		return
+	}
+	// ★ F3（2026-12-13 工单152）：与文本建单同一条预检，必须**两个入口各挂一次**——
+	//   只给文本口挂时，文件口照样在 Key 确定无效时收单、落盘、入队，然后整单翻译全失败。
+	//   位置在 multipart 解析之前：拒单时一个字节都不落盘（含 UploadDir/tickets 下的中间件）。
+	if e := s.preflightUpstreamCredential(r.Context()); e != nil {
+		s.writeError(w, r, e)
 		return
 	}
 	// 上传上限与 multipart 解析（与即时翻译对齐：translateUploadMax=40MB，多文件共享总上限）
@@ -659,6 +693,11 @@ func (s *Server) handleTicketCreateFile(w http.ResponseWriter, r *http.Request) 
 	var release func()
 	var gerr error
 	if tid, release, gerr = s.gateUsage(r); gerr != nil {
+		// ★ F-06（2026-12-13）：与文本工单同一条纪律——闸门拒绝分支必须归还并发名额，
+		//   且**不能**用 defer（precheckTicketBalance 内部已 defer 接管，双释放会永久阻塞）。
+		if release != nil {
+			release()
+		}
 		s.writeGateError(w, r, gerr) // ★ F-21③：文件工单与文本工单同一出参口径
 		return
 	}
@@ -1035,30 +1074,12 @@ func parseTicketQuality(finalResult string) ticketQualityView {
 // （api_openapi_tasks.go 任务详情状态映射、handleTicketDownload 下载校验）共用本函数，
 // 避免「对外契约已修、租户界面还在发空文件」的第二轮事故。
 // 参数：t=工单对象（nil 视为无产物），files=该单文件行（文本工单可传 nil）。
+// ★ F-03（2026-12-13 字节级 UAT 批）：判据已**下沉 store 单实现**
+// （store.TicketDeliverable），本处只做薄委托——service 完成态守卫与这里共用同一个函数，
+// 禁止任何一侧再写第二份「有没有产物」的判断（AGENTS §一·11「多把尺子」）。
+// 两参数形态保留是为了让四个既有调用点零改动（artifacts 该支在本口不参与，传 nil 语义等价）。
 func ticketDeliverable(t *store.Ticket, files []*store.TicketFile) bool {
-	if t == nil {
-		return false
-	}
-	if t.FilePath != "" {
-		for _, f := range files {
-			if f != nil && (f.ResultPath != "" || f.TextResultPath != "") {
-				return true
-			}
-		}
-		return t.ResultPath != "" || t.TextResultPath != ""
-	}
-	var p struct {
-		Translations map[string]string `json:"translations"`
-	}
-	if err := json.Unmarshal([]byte(t.FinalResult), &p); err != nil {
-		return false
-	}
-	for _, tr := range p.Translations {
-		if strings.TrimSpace(tr) != "" {
-			return true
-		}
-	}
-	return false
+	return store.TicketDeliverable(t, files, nil)
 }
 
 // ticketHasDeliverable 取数版包装：文件工单现读 ticket_files 行（与 ticket_artifacts 行）后判定。
@@ -1073,17 +1094,13 @@ func (s *Server) ticketHasDeliverable(t *store.Ticket) bool {
 		return false
 	}
 	var files []*store.TicketFile
+	var arts []*store.TicketArtifact
 	if t.FilePath != "" && s.Store != nil {
 		files, _ = s.Store.TicketFiles(t.ID)
-		if arts, err := s.Store.ListTicketArtifacts(t.ID); err == nil {
-			for _, a := range arts {
-				if a != nil && a.Path != "" {
-					return true
-				}
-			}
-		}
+		arts, _ = s.Store.ListTicketArtifacts(t.ID)
 	}
-	return ticketDeliverable(t, files)
+	// ★ F-03：判据统一走 store.TicketDeliverable（artifacts 支只在该函数的文件单分支参与）。
+	return store.TicketDeliverable(t, files, arts)
 }
 
 // handleTicketDownload 下载工单翻译结果（创建者或超管）。
@@ -1127,7 +1144,9 @@ func (s *Server) handleTicketDownload(w http.ResponseWriter, r *http.Request) {
 		// ★ F-64②（批 I-10）：原 200 承载失败 → 409：状态位写着 completed 但产物为空
 		//   （鬼 completed），仍是「资源当前状态与请求冲突」，不是服务端这次出错；
 		//   载荷里带不出文件，客户端需要的是「重新发起翻译」而不是重试本请求。
-		s.writeError(w, r, apierrors.New(apierrors.ErrConflict, "该工单没有可用译文产物（可能因余额不足或流程中断），请重新发起翻译"))
+		// ★ F-04（2026-12-13）：正文引用引擎侧的唯一措辞常量，确保「详情 reject_reason」
+		//   与「下载 409」说的是同一件事（旧形态两处各写一句同义话，客户读成两个缺陷）。
+		s.writeError(w, r, apierrors.New(apierrors.ErrConflict, engine.NoDeliverableDownloadMessage))
 		return
 	}
 	baseName := t.TicketNo

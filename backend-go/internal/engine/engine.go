@@ -2552,7 +2552,9 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 		// 优先尝试多供应商路由降级链
 		if len(routeFallbacks) > 0 {
 			for _, r := range routeFallbacks {
-				if isRateLimited(err) && !sleepCtx(ctx, 2*time.Second) {
+				// ★ 工单150 §七 E3：AIMD 已按域退避过（`adaptiveWaitBefore` 就在下一行），
+				//   这里再睡固定 2s 等于"白等两遍"；关档（回滚）时逐字恢复旧行为。
+				if isRateLimited(err) && !adaptiveRateLimitEnabled(e) && !sleepCtx(ctx, 2*time.Second) {
 					return "", ctx.Err() // ★ D9：取消即止损，不再打后续供应商
 				}
 				// ★ 工单150 §七 E3：降级链备用候选同样按域调速（每把 Key 独立退避）。
@@ -2575,7 +2577,8 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 		if err != nil && !cfgFail {
 			fbase, fkey, _ := e.resolveModel(ctx)
 			fallback := cfg.HunyuanFallbackModel
-			if isRateLimited(err) && !sleepCtx(ctx, 2*time.Second) {
+			// ★ 工单150 §七 E3：同上——AIMD 开档时不再固定睡 2s，回滚档逐字恢复。
+			if isRateLimited(err) && !adaptiveRateLimitEnabled(e) && !sleepCtx(ctx, 2*time.Second) {
 				return "", err // ★ D9：取消即返回原始错误，不再重试
 			}
 			content, finishReason, err = e.LLM.CallChat(ctx, fbase, fkey, fallback, messages, maxTokens, false, cfg.FallbackTemp)
@@ -2583,7 +2586,7 @@ func (e *Engine) singleLangRaw(ctx context.Context, zhText, targetLang string, e
 		}
 		if err != nil && cfgFail {
 			observability.Warn(ctx, "上游配置故障，已试阶段内候选仍失败，fail-fast 不回落初翻模型",
-				"code", cfgFailCode, "endpoint", base, "model", model, "key", adaptiveDomainFromStatus(base, model, key, err).Key)
+				"code", cfgFailCode, "endpoint", base, "model", model, "key", adaptiveDomainFromStatus(base, model, key, err).KeyFP)
 		}
 	}
 	if err != nil {
@@ -2752,9 +2755,16 @@ func (e *Engine) autoCompleteTranslation(ctx context.Context, zhText, targetLang
 	messages := []map[string]string{{"role": "user", "content": cont}}
 	content, _, err := e.LLM.CallChat(ctx, base, key, model, messages, 4096, false, e.Cfg.FallbackTemp)
 	if err == nil && content != "" {
-		merged := mergeContinuation(partial, content)
-		if !e.isTranslationIncomplete(merged, zhText, targetLang) {
-			return PostProcessTranslation(merged, targetLang)
+		// ★ F-05 A（2026-12-13）：模型会在续翻回执里**回吐提示词尾巴**「继续翻译：」，
+		//   旧形态直接交给 mergeContinuation 当正文拼接 ⇒ 交付译文尾部多一行。
+		//   主剥离必须在 merge 之前（治本）；剥完为空＝本轮回执没有有效内容，判废不 merge，
+		//   交给下面的全量重翻（不许把只有提示词的字符串当"续翻成功"）。
+		content = stripContinuationPromptEcho(content)
+		if content != "" {
+			merged := mergeContinuation(partial, content)
+			if !e.isTranslationIncomplete(merged, zhText, targetLang) {
+				return PostProcessTranslation(merged, targetLang)
+			}
 		}
 	}
 	// 全量重翻（★ 2026-09-03 长文本丢内容修复：上限 8192→16384，避免超长源文仍被截断）
@@ -3283,18 +3293,33 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 			{"role": "user", "content": sb.String()},
 		}
 		// ★ 工单150 §七 E3：批量并发点同样按域调速（与主网关同控制器）。
+		// ★ 方案 C（2026-12-13）：TPM 预算闸，估入口径与复核腿同一把 ScriptTokens。
+		est := int(ScriptTokens(sysBatch) + ScriptTokens(sb.String()))
+		if !e.adaptiveTokenBudget(ctx, base, model, key, est) {
+			return "", "", errAdaptiveTPMBudget()
+		}
+		// ★ 方案 D3：域级并发闸（拿槽在 Wait 之前，返回时释放）。
+		release, aerr := e.adaptiveAcquire(ctx, base, model, key)
+		if aerr != nil {
+			return "", "", aerr
+		}
+		if release != nil {
+			defer release()
+		}
 		if werr := e.adaptiveWaitBefore(ctx, base, model, key, 0); werr != nil {
 			return "", "", werr
 		}
-		content, finish, err := e.LLM.CallChat(ctx, base, key, model, messages, maxTokens, hunyuan, cfg.FallbackTemp)
+		content, finish, err := e.adaptiveCallWithUsage(ctx, base, key, model, messages, maxTokens, hunyuan, cfg.FallbackTemp)
 		e.adaptiveObserve(ctx, base, model, key, err)
 		// 429/网络错误 → 429 先 sleep 5s 避峰，再用 fallback 模型重试一次
 		//（base/key 沿用解析结果，不再回退 cfg.Online* 常量）
 		if err != nil && (isRateLimited(err) || isNetworkError(err)) {
-			if isRateLimited(err) && !sleepCtx(ctx, 5*time.Second) {
+			// ★ 工单150 §七 E3：`adaptiveWaitBefore` 已在上一枪前等过（按域退避），
+			//   这里再固定睡 5s ＝ 白等两遍；AIMD 关档时逐字恢复旧行为。
+			if isRateLimited(err) && !adaptiveRateLimitEnabled(e) && !sleepCtx(ctx, 5*time.Second) {
 				return "", "", err // ★ D9：批量链取消止损（该块计 0 命中）
 			}
-			content, finish, err = e.LLM.CallChat(ctx, base, key, cfg.HunyuanFallbackModel, messages, maxTokens, false, cfg.FallbackTemp)
+			content, finish, err = e.adaptiveCallWithUsage(ctx, base, key, cfg.HunyuanFallbackModel, messages, maxTokens, false, cfg.FallbackTemp)
 		}
 		if err == nil {
 			// 记录批量路径实际使用的供应商与模型（usageRecord 已加锁，多 chunk 并发安全）

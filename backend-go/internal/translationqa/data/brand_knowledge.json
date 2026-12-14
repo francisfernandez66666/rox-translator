@@ -20,6 +20,6 @@
     {"name": "HubSpot AI", "canonical": "HubSpot AI", "source_line": 181},
     {"name": "Coze", "canonical": "Coze", "source_line": 184},
     {"name": "Dify", "canonical": "Dify", "source_line": 184},
-    {"name": "奇瑞", "canonical": "צ'רי", "source_line": 183, "note": "中文车企名按知识库译法保留音译，不判为中文残留"}
+    {"name": "奇瑞", "canonical": "צ'רי", "lang": "he", "source_line": 183, "note": "中文车企名的希伯来语译法（J1：只对 he 生效，旧形态对全部目标语生效）"}
   ]
 }

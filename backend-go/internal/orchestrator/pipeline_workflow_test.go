@@ -74,6 +74,11 @@ func (s *pwStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
+		// ★ P0-3（2026-12-13）：OpenAI 流式开关。夹具旧形态没有这一维、恒回 JSON，
+		//   `llm.Client.StreamChat` 一见 Content-Type 不是 text/event-stream 就判「端点不支持流式」
+		//   并**透明回退非流式** ⇒ 每次逻辑调用打两次上游，四例期望计数恰好翻倍。
+		//   这不是产品缺陷（回退是对的），是夹具不认流式协议。
+		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(body, &req)
 	prompt := ""
@@ -95,11 +100,33 @@ func (s *pwStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		content = s.reply(prompt)
 	}
 	enc, _ := json.Marshal(content) // 用 JSON 字符串编码，保证换行/引号安全回传
-	w.Header().Set("Content-Type", "application/json")
 	finish := s.finish
 	if finish == "" {
 		finish = "stop" // 既有全部用例的默认档，零改动
 	}
+	// ★ P0-3：`stream:true` 回 SSE（帧序列照 scripts/uat/mock_llm.py:_send_sse：
+	//   data: {"choices":[{"delta":{"content":"…"}}]} + 尾包 usage + [DONE]，按 24 字节切片）。
+	//   非流式请求保持原 JSON（正向对照：普通腿一字不动）。
+	if req.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for i := 0; i < len(content); i += 24 {
+			j := i + 24
+			if j > len(content) {
+				j = len(content)
+			}
+			part, _ := json.Marshal(content[i:j])
+			fr := "null"
+			if j == len(content) {
+				fr = `"` + finish + `"`
+			}
+			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s},\"finish_reason\":%s}]}\n\n", part, fr)
+		}
+		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":5}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 	_, _ = fmt.Fprintf(w, `{"choices":[{"message":{"content":%s},"finish_reason":"%s"}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`, enc, finish)
 }
 
@@ -287,6 +314,7 @@ func pwTMFeedbackRows(t *testing.T, h *pwHarness, zh string) int {
 	return n
 }
 
+// 回放用例期望值：错误码与是否写库成组钉死，防回放把语义改掉。
 const (
 	pwSource      = "本系统支持 45 种多格式文件翻译能力"
 	pwBad         = "本系统支持多格式文件翻译能力的说明"                                             // 脏译文：中文残留 + 丢了数字 45 ⇒ 必过不了硬闸

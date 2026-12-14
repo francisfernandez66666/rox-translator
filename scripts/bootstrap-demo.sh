@@ -348,6 +348,13 @@ ${DEMO_DOMAIN} {
 		Referrer-Policy "strict-origin-when-cross-origin"
 		# ★ 2026-10-17：与生产主站同口径放开 microphone=(self)（演示站此前 () 全禁，录音必失败）。
 		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
+		# ★ F-02（2026-12-13 字节级 UAT 批）：演示站此前**零 CSP**（只有上面五项头），
+		#   是「部署缺口而非代码缺陷」——本文件就是演示站 conf 的唯一事实源，这里没有，
+		#   线上那份自然也没有。取值与 deploy/caddy/translator.conf 的主站严格 CSP **逐字同源**
+		#   （三处域名：CF 挑战 / 极验 static / 极验 gcaptcha4；WASM 与朗读 blob 那几档同口径）。
+		#   ⚠️ 改这一段必须同时核 caddy_security_header_gate_test.go 的 L3–L10——
+		#   它按「文件里有没有 CSP」派生射程，本脚本自此也在射程内。
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://challenges.cloudflare.com https://static.geetest.com https://appsforoffice.microsoft.com https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' blob: data: https://challenges.cloudflare.com https://static.geetest.com https://gcaptcha4.geetest.com; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' https://challenges.cloudflare.com https://static.geetest.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 		-Server
 	}
 

@@ -6,6 +6,8 @@
 package fileproc
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode"
@@ -61,6 +63,7 @@ func destructivePseudo(s string) string {
 	return b.String()
 }
 
+// mdApplyDestructive 用真实的破坏性对齐路径跑一次 Markdown，验标记守恒。
 func mdApplyDestructive(t *testing.T, md string) string {
 	t.Helper()
 	keys := mdKeys(t, md)
@@ -113,5 +116,60 @@ func TestMdRestoreMarkers(t *testing.T) {
 		if got := mdRestoreMarkers(c.src, c.tr); got != c.want {
 			t.Errorf("mdRestoreMarkers(%q, %q) = %q, want %q", c.src, c.tr, got, c.want)
 		}
+	}
+}
+
+// TestBoldHeadingMarksSurviveAlignedWriteback（K2 结论锁，2026-12-13 工单152）
+//
+// 方案原文假设「写回层丢了粗体标题标记」，实测**不成立**：ApplyAlignedText 的 span 模型
+// 已按源 key 里的 `**` 计数回填（mdRestoreMarkers 在 mdApplyLine 内），模型把
+// `**3.7 清单**` 译成 `3.7 List`（丢掉标记）之后，交付仍是 `**3.7 List**`。
+// 真正的缺陷在**门禁侧**（拿交付前的原始译文判粗体守恒，见 translationqa 的 K1 修法）。
+//
+// ⇒ 本批刻意**不**加 `MD_HEADING_MARK_RESTORE` 开关：写回层再加一层就是死档（永远不生效），
+// 而且对已经成对的 `**` 再补一次会变成 `****`（把正确的产物改坏）。
+// 本锁钉住"现网写回已经正确"这一事实，将来有人按旧方案回补开关时会被它拦下。
+func TestBoldHeadingMarksSurviveAlignedWriteback(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, src string, tr map[string]string) string {
+		t.Helper()
+		in := filepath.Join(dir, name+".in.md")
+		if err := os.WriteFile(in, []byte(src), 0o644); err != nil {
+			t.Fatalf("写夹具失败：%v", err)
+		}
+		out := filepath.Join(dir, name+".out.md")
+		if err := ApplyAlignedText(".md", in, out, tr); err != nil {
+			t.Fatalf("ApplyAlignedText(%s) 失败：%v", name, err)
+		}
+		b, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatalf("读产物失败：%v", err)
+		}
+		return string(b)
+	}
+
+	// ① 模型把标题粗体丢了 ⇒ 写回层按源标记回填（这正是现网交付形态）。
+	if got := write("h1", "**3.7 系统接口清单**\n", map[string]string{
+		"**3.7 系统接口清单**": "3.7 System API List",
+	}); got != "**3.7 System API List**\n" {
+		t.Fatalf("粗体标题丢标记时写回层必须回填：got %q want %q", got, "**3.7 System API List**\n")
+	}
+	// ② 模型自己保留了粗体 ⇒ 一个字节都不许多补（`****` 是把正确产物改坏）。
+	if got := write("h2", "**3.7 系统接口清单**\n", map[string]string{
+		"**3.7 系统接口清单**": "**3.7 System API List**",
+	}); got != "**3.7 System API List**\n" {
+		t.Fatalf("模型已保留粗体时不许再补一层：got %q", got)
+	}
+	// ③ 行内粗体（非标题）同样守恒：标记位置以译文为准，计数与源一致。
+	if got := write("inline", "开头 **重点** 结尾\n", map[string]string{
+		"开头 **重点** 结尾": "Start **key** end",
+	}); got != "Start **key** end\n" {
+		t.Fatalf("行内粗体应原样保留：got %q", got)
+	}
+	// ④ 源文本来没有标记 ⇒ 写回层不许"凭空加粗"（只按源计数补，不按译文猜测）。
+	if got := write("plain", "普通一行\n", map[string]string{
+		"普通一行": "**plain** line",
+	}); got != "**plain** line\n" {
+		t.Fatalf("源无标记时应逐字使用译文（不剥不补）：got %q", got)
 	}
 }

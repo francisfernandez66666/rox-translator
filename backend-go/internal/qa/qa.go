@@ -101,7 +101,7 @@ func checkOne(source, target, lang string) []Issue {
 	//   missing 非空 ⇒ error；extra 非空且不是「从 1 开始的连续枚举序号」⇒ error，是 ⇒ warning
 	//   （★ 2026-09-09 枚举序号豁免：模型追加术语对照/编辑注释的序号残留，由后处理注释块截断兜底清理，
 	//    不应因序号把整条合法译文标成 error）。
-	if missing, extra := gate.NumberAudit(src, tgt); len(missing) > 0 || len(extra) > 0 {
+	if missing, extra := gate.NumberAuditLang(src, tgt, lang); len(missing) > 0 || len(extra) > 0 {
 		if len(missing) > 0 || !isContiguousEnumer(extra) {
 			out = append(out, Issue{Lang: lang, Rule: "number", Level: "error",
 				Detail: fmt.Sprintf("数字不一致：缺失=%v 多出=%v", missing, extra)})

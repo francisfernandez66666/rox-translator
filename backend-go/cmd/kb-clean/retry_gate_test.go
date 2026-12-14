@@ -14,6 +14,7 @@ import (
 	"translator/internal/qualityjudge"
 )
 
+// TestRetryDecisionDeleteOnlyAfterAllFail 全数判错才允许删除——少一轮"对"就保住数据。
 func TestRetryDecisionDeleteOnlyAfterAllFail(t *testing.T) {
 	// 3 轮都判错且修不好 ⇒ 删除
 	v, _, reason := retryDecision([]oneRound{
@@ -26,6 +27,7 @@ func TestRetryDecisionDeleteOnlyAfterAllFail(t *testing.T) {
 	}
 }
 
+// TestRetryDecisionRepairWins 任意一轮修复成功即判"修复胜出"，不删。
 func TestRetryDecisionRepairWins(t *testing.T) {
 	// 第1轮修不好，第2轮修正成功 ⇒ 回写（不是等到第3轮）
 	v, fixed, _ := retryDecision([]oneRound{
@@ -37,6 +39,7 @@ func TestRetryDecisionRepairWins(t *testing.T) {
 	}
 }
 
+// TestRetryDecisionPassWins 出现"通过"档即判保留，修复不能盖过通过。
 func TestRetryDecisionPassWins(t *testing.T) {
 	// 第1轮判据报错，第2轮达标 ⇒ 保留
 	v, _, _ := retryDecision([]oneRound{
@@ -48,6 +51,7 @@ func TestRetryDecisionPassWins(t *testing.T) {
 	}
 }
 
+// TestRetryDecisionAllErrorsNeverDelete 全错档（错误而非 wrong）绝不删——区分"判错"与"跑崩"。
 func TestRetryDecisionAllErrorsNeverDelete(t *testing.T) {
 	// 3 轮全是判据报错 ⇒ 跳过不删（绝不把网络抖动当错译）
 	v, _, reason := retryDecision([]oneRound{
@@ -60,6 +64,7 @@ func TestRetryDecisionAllErrorsNeverDelete(t *testing.T) {
 	}
 }
 
+// TestRetryDecisionMixedErrorBreaksWrongStreak 错误档打断连续错链，防偶发抖动累积成误删。
 func TestRetryDecisionMixedErrorBreaksWrongStreak(t *testing.T) {
 	v, _, reason := retryDecision([]oneRound{
 		{reason: "term=30"},
@@ -113,30 +118,45 @@ func TestApplyBackupPrecedesMutationAndCheckpointFollows(t *testing.T) {
 	deletePos := strings.Index(sqlCode, "deleteKBEntryTx(tx, e)")
 	syncPos := strings.Index(sqlCode, "syncTMSegment(tx, e, fixed)")
 	updatePos := strings.Index(sqlCode, "updateKBEntryTx(tx, e, fixed)")
-	commitPos := strings.Index(sqlCode, "return tx.Commit()")
+	if updatePos < 0 {
+		t.Fatal("找不到 updateKBEntryTx 调用点（锚点漂了，闸门已失效）")
+	}
+	// ★ P0-4（2026-12-13）：sql.go 里有两处 `return tx.Commit()`——demoteLayerTx 那一处在前、
+	//   真提交在 updateKBEntryTx 之后。从 0 起 strings.Index 会取到前者 ⇒ commitPos < updatePos 恒红。
+	//   必须从 updatePos 之后再找，并把相对下标**加回偏移**（只拿相对下标比会恒 0 < updatePos，同样恒红）。
+	commitPos := updatePos + strings.Index(sqlCode[updatePos:], "return tx.Commit()")
 	if clearPos < 0 || deletePos < clearPos || syncPos < 0 || updatePos < syncPos || commitPos < updatePos {
 		t.Fatal("TM/KB 必须同事务且提交收尾：删除先清 TM，回写先同步 TM")
 	}
 }
 
+// repairErrorJudge 固定返回"修复阶段报错"的判定桩。
 type repairErrorJudge struct{}
 
+// Evaluate 恒报错：模拟修复判据自己跑挂。
 func (repairErrorJudge) Evaluate(context.Context, string, string, string) (qualityjudge.Result, error) {
 	return qualityjudge.Result{Pass: false, Conclusive: true, Reason: "term=30"}, nil
 }
+
+// Repair 修复桩的空实现（本族断言只看判据，不看修复产物）。
 func (repairErrorJudge) Repair(context.Context, string, string) (string, bool, error) {
 	return "", false, errors.New("429")
 }
 
+// inconclusiveJudge 固定返回"结论不明确"的判定桩。
 type inconclusiveJudge struct{}
 
+// Evaluate 恒 inconclusive：既非对也非错。
 func (inconclusiveJudge) Evaluate(context.Context, string, string, string) (qualityjudge.Result, error) {
 	return qualityjudge.Result{Pass: false, Conclusive: false, Reason: "两腿都不可用"}, nil
 }
+
+// Repair 不明确桩的空实现。
 func (inconclusiveJudge) Repair(context.Context, string, string) (string, bool, error) {
 	return "", false, nil
 }
 
+// TestInconclusiveNeverCountsAsWrongStreak inconclusive 不计入连续错。
 func TestInconclusiveNeverCountsAsWrongStreak(t *testing.T) {
 	v, _, reason := cleanWithRetry(context.Background(), inconclusiveJudge{}, cleanEntry{SrcText: "数据备份", TgtLang: "pl"}, 3)
 	if v != verdictErr || !strings.Contains(reason, "未给出有效裁决") {
@@ -144,6 +164,7 @@ func TestInconclusiveNeverCountsAsWrongStreak(t *testing.T) {
 	}
 }
 
+// TestRepairErrorNeverCountsAsWrongStreak 修复报错不计入连续错。
 func TestRepairErrorNeverCountsAsWrongStreak(t *testing.T) {
 	v, _, reason := cleanWithRetry(context.Background(), repairErrorJudge{}, cleanEntry{SrcText: "数据备份", TgtLang: "pl"}, 3)
 	if v != verdictErr {
@@ -151,6 +172,7 @@ func TestRepairErrorNeverCountsAsWrongStreak(t *testing.T) {
 	}
 }
 
+// TestLoadCheckpointRejectsBadLine 检查点坏行必须被拒，不许静默跳过。
 func TestLoadCheckpointRejectsBadLine(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "checkpoint.txt"), []byte("1\nbroken\n"), 0o600); err != nil {
@@ -161,6 +183,7 @@ func TestLoadCheckpointRejectsBadLine(t *testing.T) {
 	}
 }
 
+// TestRetryDecisionSingleRound 单轮决策的最小闭环。
 func TestRetryDecisionSingleRound(t *testing.T) {
 	if v, _, _ := retryDecision([]oneRound{{reason: "bad"}}); v != verdictDelete {
 		t.Fatalf("retries=1 判错应删，实得 %v", v)

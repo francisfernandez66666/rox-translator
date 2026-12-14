@@ -75,6 +75,25 @@ func DayStartBound() string {
 	return time.Unix(dayStartUnix(time.Now()), 0).UTC().Format(time.RFC3339)
 }
 
+// SecondsUntilUTCDayEnd 距下一个 UTC 日界还有多少秒（日墙 Retry-After 的**唯一算法**）。
+// 返回 1..secondsPerUTCDay：日界前最后一秒给 1（不许给 0——0 会被 WithRetryAfter 当"不用等"
+// 不写头，客户端于是对着一个必定再拒的墙立刻重试），跨日那一刻给满一个自然日。
+// ★ F-07（2026-12-13）：日额度墙对外承诺 429 + `Retry-After`（openapi.v1.json 与内置文档都写着），
+//
+//	而退避秒数先前根本没有人算——本函数就是那把尺子，日界仍只认下方 dayStartUnix 一处。
+//	它是**自由函数**（不是 Store 方法），store 冻结闸不把它算进 `billing.go`/`kbpackages.go` 的方法数。
+func SecondsUntilUTCDayEnd(now time.Time) int64 {
+	start := dayStartUnix(now)
+	remain := start + secondsPerUTCDay - now.UTC().Unix()
+	if remain < 1 {
+		remain = 1
+	}
+	if remain > secondsPerUTCDay {
+		remain = secondsPerUTCDay
+	}
+	return remain
+}
+
 // dayStartUnix 日界算法的**唯一实现**（数值形态）。字符串形态见 DayStartBound，
 // 计数器（store/ratelimit_day.go 的 utcDayStart）只许委托本函数——
 // 两处各算一次日历，跨日那一秒就会出现「写柜台的数」与「拦请求的数」差一天。

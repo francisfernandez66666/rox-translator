@@ -163,13 +163,33 @@ func errText(err error) string {
 func (e *Engine) reviewChatOnce(ctx context.Context, base, key, model string,
 	messages []map[string]string, budget int) (content, finish string, err error, completion int64) {
 	callCtx := llm.WithUsageProbe(ctx, func(_, out int64) { completion = out })
+	// ★ 方案 C：本次调用的输入 token 估算只走唯一估算口 ScriptTokens
+	// （costmodel.go；禁另写 runes/4——那是第二把尺子）。
+	est := 0
+	for _, m := range messages {
+		est += int(ScriptTokens(m["content"]))
+	}
+	// ★ 方案 C：TPM 预算闸。不通过 ⇒ 本次**不发请求**，返回一次类型化 429
+	// （既有五处分档自动按"限流"处理）。
+	if !e.adaptiveTokenBudget(ctx, base, model, key, est) {
+		return "", "", errAdaptiveTPMBudget(), completion
+	}
+	// ★ 方案 D3：域级并发闸。拿槽在 Wait 之前、CallChat 之后释放（defer）。
+	release, aerr := e.adaptiveAcquire(ctx, base, model, key)
+	if aerr != nil {
+		return "", "", aerr, completion
+	}
+	if release != nil {
+		defer release()
+	}
 	if sink := streamSinkInnerFromCtx(callCtx); sink != nil {
 		// ★ 工单150 §七 E3：拨号前按域等待，回来按结果更新 AIMD（429 乘性减/成功加性增）。
-		if werr := e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM); werr != nil {
+		if werr := e.adaptiveWaitBefore(ctx, base, model, key, e.adaptiveReviewDefaultRPM()); werr != nil {
 			return "", "", werr, completion
 		}
 		c, f, serr := e.LLM.StreamChat(callCtx, base, key, model, messages, budget, e.Cfg.FallbackTemp, sink)
 		e.adaptiveObserve(ctx, base, model, key, serr)
+		e.adaptiveNoteTokens(base, model, key, int(completion))
 		if serr == nil {
 			// ★ 2026-12-04 D7 第 3 道闸（接线点①）：复核回执进门就剥内联思考标签。
 			//   放在这里而不是各采纳点，是因为**三条复核腿（单段/批量/文件救援）都从这条函数取回执**；
@@ -183,11 +203,12 @@ func (e *Engine) reviewChatOnce(ctx context.Context, base, key, model string,
 			"err", serr.Error(), "budget", budget)
 	}
 	// ★ 工单150 §七 E3：非流式支同域等待 + 观测（与流式支同一把控制器）。
-	if werr := e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM); werr != nil {
+	if werr := e.adaptiveWaitBefore(ctx, base, model, key, e.adaptiveReviewDefaultRPM()); werr != nil {
 		return "", "", werr, completion
 	}
 	content, finish, err = e.LLM.CallChat(callCtx, base, key, model, messages, budget, false, e.Cfg.FallbackTemp)
 	e.adaptiveObserve(ctx, base, model, key, err)
+	e.adaptiveNoteTokens(base, model, key, int(completion))
 	// ★ 2026-12-04 D7 第 3 道闸（接线点①，非流式那一支）：与上面流式支同一口径。
 	return stripReasoningTags(content), finish, err, completion
 }
@@ -255,18 +276,38 @@ func (e *Engine) reviewDial(ctx context.Context, base, key, model string,
 	//   13 个批瞬间 rate_limited，而 12-06 的口径是"限流不拆、保留原译文" ⇒ 整篇润色直接归零。
 	//   这里刻意**不拆半**（拆分只会更密集地撞限流），只是等一个退避窗口后用**同样的 messages 与预算**
 	//   再打一枪；`REVIEW_RATE_LIMIT_BACKOFF_MS=0` 可关闭（回滚到"限流即放弃"）。
-	if reason == reviewRateLimited && len(messages) > 0 {
-		if wait := reviewRateLimitBackoff(); wait > 0 {
+	// 是否**允许重拨**只看档位本身（0=关闭，回滚到"限流即保留原译文"）。
+	// ★ 2026-12-14 修正：E3 只该"跳过固定睡眠"，绝不能连重拨一起跳过——
+	//   AIMD 开档时 reviewRateLimitBackoffFor(e) 返回 0（下一枪前的 adaptiveWaitBefore
+	//   已按域退避过，再固定睡一遍是白等两遍），但重拨本身仍必须发生，否则整篇润色
+	//   在 429 后直接归零（这正是 12-07 加这条重拨要救的现网形态）。
+	if reason == reviewRateLimited && len(messages) > 0 && reviewRateLimitBackoff() > 0 {
+		if wait := reviewRateLimitBackoffFor(e); wait > 0 {
 			observability.Warn(ctx, "复核腿被限流，退避后同尺寸重拨一次",
 				"wait_ms", wait.Milliseconds(), "budget", budget)
 			if !sleepCtx(ctx, wait) {
 				return content, finish, err, budget, reason // ctx 已取消：如实返回限流原因
 			}
-			content, finish, err, completion = e.reviewChatOnce(ctx, base, key, model, messages, budget)
-			reason = reviewFailureReason(ctx, err, content, finish, budget, completion)
 		}
+		content, finish, err, completion = e.reviewChatOnce(ctx, base, key, model, messages, budget)
+		reason = reviewFailureReason(ctx, err, content, finish, budget, completion)
 	}
+	// ★ 2026-12-13 E2：把这一枪的失败原因上报给救援梯（ctx 上没装 sink 时它什么也不做，
+	//   所以主链/门禁那五处调用点零改动）。救援梯据此做"连续限流收手"。
+	noteRescueFailure(ctx, reason)
 	return content, finish, err, budget, reason
+}
+
+// reviewRateLimitBackoffFor 是 `reviewRateLimitBackoff()` 的"按引擎开档"版本（工单150 §七 E3）：
+//
+// AIMD 开档时它返回 0——`reviewChatOnce` 之前已经过 `adaptiveAcquire`/`Wait` 的按域退避，
+// 再睡固定窗口就是"白等两遍"；关档（`ADAPTIVE_RATE_LIMIT=0` 回滚档）时逐字恢复旧行为。
+// 自由的 `reviewRateLimitBackoff()` 保留原样：它是档位本身（env 解析），不掺运行期开关。
+func reviewRateLimitBackoffFor(e *Engine) time.Duration {
+	if adaptiveRateLimitEnabled(e) {
+		return 0
+	}
+	return reviewRateLimitBackoff()
 }
 
 // reviewRateLimitBackoff 限流退避窗口：env `REVIEW_RATE_LIMIT_BACKOFF_MS`，默认 3000ms，钳 0–15000。

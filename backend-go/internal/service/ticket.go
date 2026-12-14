@@ -324,6 +324,16 @@ const errInsufficientCode = "insufficient_balance"
 // errTicketRequeued DEF-02：结构失败已自动重排，当前副本不得走失败收尾/计费完成。
 var errTicketRequeued = errors.New("ticket requeued for structure repair")
 
+// errNoDeliverable F-03：完成态守卫的哨兵。运行期它只用于把收尾分支导向
+// finishRejected；真正的对外文案在 rejectReasonNoDeliverable（要随 catalog_en 同步英译）。
+var errNoDeliverable = errors.New("no deliverable")
+
+// rejectReasonNoDeliverable F-03 的客户可见原因：只讲事实、不承诺补救。
+// ★ F-04（2026-12-13）：原因核心句必须引用 engine.NoDeliverableReason——它是
+// 「这一单没有可用交付物」的唯一对外措辞，api 下载口 409 也引用同一个常量。
+// 这里只追加「模型未返回可用结果」这一句**本单特有的事由**，不许改写核心句。
+var rejectReasonNoDeliverable = engine.NoDeliverableReason + "（模型未返回可用结果），请重新发起翻译"
+
 // runTicket 执行单个工单的翻译流程并投递通知。
 func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 	t, err := s.Store.GetTicketGlobal(ticketID)
@@ -461,40 +471,17 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 			}
 		}
 		billing.Flush()
-		t.Status = store.TicketRejected
 		// ★ F-42-a（2026-09-25 UAT 修复批）：翻译途中余额烧穿的中止原因要从 cause 链
 		//   里认出来。此前只写 runErr.Error()（旧值 'context canceled'，见 orchestrator/flow.go
 		//   :121 的 context.Cause 修复），既无错误码可取，又会被重翻分支当成人工驳回意见。
 		//   命中 ErrInsufficientBalance 时改写为与 :293 预检逐字一致的文案，88/90 两型合流：
 		//   预检拦下的与烧穿中止的在库内是同一条可读理由，OpenAPI 侧按前缀取 insufficient_balance 码。
+		// ★ F-03：失败收尾抽成 finishRejected，完成态守卫（无产物）与本支共用同一段落库逻辑。
+		reason := runErr.Error()
 		if errors.Is(runErr, store.ErrInsufficientBalance) {
-			t.RejectReason = errInsufficientCode + ": 余额不足，请充值或升级套餐"
-		} else {
-			t.RejectReason = runErr.Error()
+			reason = errInsufficientCode + ": 余额不足，请充值或升级套餐"
 		}
-		// ★ F-42-b：本处是系统失败收尾，来源标 'system'
-		t.RejectSource = store.RejectSourceSystem
-		// ★ #40②（2026-09-21）：状态 + 失败通知同事务落库（旧实现两条独立写且忽略错误，
-		//   会出现「工单已判失败但无人收到通知」）；写失败必须大声记录，不再 `_ =` 吞掉。
-		// ★ 2026-10-10 批次 ⑬：标题走 failureNotifyTitle 兜底——前端建单时标题留空会把
-		//   「未命名工单」i18n 兜底词当真标题入库，失败通知出现「翻译工单失败：未命名工单」；
-		//   现在标题空白时改用工单号（不清洗存量库行）。
-		notify := &store.Notification{
-			UserID: t.CreatedBy,
-			Title:  failureNotifyTitle(t),
-			// ★ F-42-a：正文改取 t.RejectReason（欠费型已由上面归一为用户可读文案，
-			//   旧写法直贴 runErr.Error() 会在欠费单上显示裸「余额不足」/「context canceled」）
-			Body:    fmt.Sprintf("工单号 %s 失败原因：%s", t.TicketNo, t.RejectReason),
-			RefType: "ticket",
-			RefID:   t.ID,
-		}
-		if applied, ferr := s.Store.FinishTicket(&store.TicketFinishInput{
-			Ticket: t, Notify: notify, ExcludeStatuses: []string{"cancelled"},
-		}); ferr != nil {
-			observability.Error(ctx, "工单失败收尾写库出错（状态/通知未落库，需人工核对）", "ticket_no", t.TicketNo, "err", ferr.Error())
-		} else if !applied {
-			observability.Warn(ctx, "工单失败收尾守卫命中（已取消），放弃失败态与通知写入", "ticket_no", t.TicketNo)
-		}
+		s.finishRejected(ctx, t, reason)
 		return runErr
 	}
 	// ★ 收尾守卫（评审整改 R3）：复查当前状态——
@@ -509,6 +496,17 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 				fmt.Sprintf("工单 %s 检测到已被巡检重排，本副本放弃收尾（防双扣费）", t.TicketNo))
 		}
 		return nil
+	}
+	// ★ F-03（2026-12-13 上线前字节级 UAT 批）：完成态守卫——「跑完了」不等于「有东西可交」。
+	//   现网工单 153 就是 completed + 空译文 + artifacts=[]（下载回 409），根因是收尾只看 runErr==nil。
+	//   守卫排在计费之前：无产物的单不该扣客户的钱（模型没产出，本单实际没译成）。
+	//   读库失败一律 fail-open（读库抖不许把好单判死，同 AGENTS §一·10），只有三读齐全且
+	//   判据说「无产物」才落 rejected。
+	if derr := s.ensureTicketDeliverable(ctx, t); derr != nil {
+		billing.Flush()
+		observability.Warn(ctx, "工单完成态守卫：无产物，改判 rejected", "ticket_no", t.TicketNo, "file", t.FilePath != "")
+		s.finishRejected(ctx, t, rejectReasonNoDeliverable)
+		return derr
 	}
 	// ★ Token 实费计费：聚合本工单全链路真实 token × 均摊系数（强制计费时扣余额；
 	// 扣减失败仅告警不回滚——翻译成果已产出，欠费由告警跟进）
@@ -563,6 +561,70 @@ func (s *TicketService) runTicket(ctx context.Context, ticketID int64) error {
 // 标题去空白后非空用原标题；空白（含「未命名工单」i18n 兜底词当真标题入库的形态、
 // 以及纯空白串）改用工单号兜底，产出「翻译工单失败：T20261010132330UEM」形态。
 // 只影响新生成的失败通知，不清洗存量库行。
+// finishRejected 失败收尾（F-03 抽出）：状态 + 可读原因 + 来源 + 站内信同事务落库。
+// 三个调用支（运行期错误、欠费归一、无产物守卫）共用本段，避免各写一份「有人判失败但没人收到通知」。
+// 注意：ExcludeStatuses 只排 cancelled——排队中被巡检重排的单应停在 queued，
+// 由另一副本继续跑（这里不额外排 queued，保持既有失败分支的语义一字不动）。
+func (s *TicketService) finishRejected(ctx context.Context, t *store.Ticket, reason string) {
+	t.Status = store.TicketRejected
+	t.RejectReason = reason
+	// ★ F-42-b：本处是系统失败收尾，来源标 'system'
+	t.RejectSource = store.RejectSourceSystem
+	// ★ #40②（2026-09-21）：状态 + 失败通知同事务落库（旧实现两条独立写且忽略错误，
+	//   会出现「工单已判失败但无人收到通知」）；写失败必须大声记录，不再 `_ =` 吞掉。
+	// ★ 2026-10-10 批次 ⑬：标题走 failureNotifyTitle 兜底——前端建单时标题留空会把
+	//   「未命名工单」i18n 兜底词当真标题入库，失败通知出现「翻译工单失败：未命名工单」；
+	//   现在标题空白时改用工单号（不清洗存量库行）。
+	notify := &store.Notification{
+		UserID: t.CreatedBy,
+		Title:  failureNotifyTitle(t),
+		// ★ F-42-a：正文改取 t.RejectReason（欠费型/无产物型都已是用户可读文案）
+		Body:    fmt.Sprintf("工单号 %s 失败原因：%s", t.TicketNo, t.RejectReason),
+		RefType: "ticket",
+		RefID:   t.ID,
+	}
+	if applied, ferr := s.Store.FinishTicket(&store.TicketFinishInput{
+		Ticket: t, Notify: notify, ExcludeStatuses: []string{"cancelled"},
+	}); ferr != nil {
+		observability.Error(ctx, "工单失败收尾写库出错（状态/通知未落库，需人工核对）", "ticket_no", t.TicketNo, "err", ferr.Error())
+	} else if !applied {
+		observability.Warn(ctx, "工单失败收尾守卫命中（已取消），放弃失败态与通知写入", "ticket_no", t.TicketNo)
+	}
+}
+
+// ensureTicketDeliverable F-03 完成态守卫：确认这一单真能交付，否则返回 errNoDeliverable。
+//
+// 判据只走 store.TicketDeliverable（与 api 下载口同一实现）——两侧各写一份是这一族
+// 缺陷反复出现的形态。取数用**库里的行**（GetTicketGlobal）而不是内存里的 t：
+// FinalResult/ResultPath 的写点在 orchestrator 与回写链上，内存对象不保证同步。
+//
+// fail-open 三档：Store 为空、任一读库出错、行已不存在（并发删除）都放行——
+// 读库抖动不许把一张好单判成「没译成」，同 AGENTS §一·10「新增防护不拿可用性交押金」。
+func (s *TicketService) ensureTicketDeliverable(ctx context.Context, t *store.Ticket) error {
+	if s.Store == nil || t == nil {
+		return nil
+	}
+	cur, err := s.Store.GetTicketGlobal(t.ID)
+	if err != nil || cur == nil {
+		return nil
+	}
+	var files []*store.TicketFile
+	var arts []*store.TicketArtifact
+	if cur.FilePath != "" {
+		if files, err = s.Store.TicketFiles(t.ID); err != nil {
+			return nil
+		}
+		if arts, err = s.Store.ListTicketArtifacts(t.ID); err != nil {
+			return nil
+		}
+	}
+	if store.TicketDeliverable(cur, files, arts) {
+		return nil
+	}
+	return errNoDeliverable
+}
+
+// failureNotifyTitle 给失败通知起一个不含内部原因的客户可读标题。
 func failureNotifyTitle(t *store.Ticket) string {
 	if v := strings.TrimSpace(t.Title); v != "" {
 		return fmt.Sprintf("翻译工单失败：%s", v)

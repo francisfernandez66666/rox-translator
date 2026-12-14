@@ -189,6 +189,9 @@ func (s *Server) injectProductMeta(htmlText string, r *http.Request, brand strin
 	canonical := scheme + "://" + r.Host + path
 
 	escTitle := html.EscapeString(title)
+	// ★ F-01：根元素语言属性与文案同源（码源只走 seoHreflangCode，`zh_hant → zh-Hant`）。
+	//   放在 title 替换之前，理由同 injectRouteMeta：先定根属性再定文案。
+	htmlText = seoSetHTMLLang(htmlText, seoHreflangCode(lang))
 	out := seoReplaceOrInsert(htmlText, seoTitleRe, "<title>"+escTitle+"</title>")
 	if desc != "" {
 		out = seoReplaceOrInsert(out, seoDescRe, `<meta name="description" content="`+html.EscapeString(desc)+`">`)

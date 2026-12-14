@@ -3059,6 +3059,11 @@ ESTGET(){ dbq "SELECT value FROM system_config WHERE key='$1'" | tr -d '\r' | he
 # ckq <名> <期望字面值> <实测> → **等值**锁，不用 ck 的正则形态：正则 '0' 会被 160/1200 命中，
 #   '60' 会被 160 命中——本段量的正是「读回来的到底是不是那个数」，宽松正则＝恒绿假断言。
 ckq(){ if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS|$1($2)"; else FAIL=$((FAIL+1)); echo "FAIL|$1|want=$2|got=${3:-<空>}"; fi; }
+# join_ids <id...> → 逗号拼接并滤掉空项（★ P0-7，2026-12-13）。
+#   清理腿的 id 来自前置建单腿的变量：某条腿失败时变量为空，旧写法直接逗号拼接会得到
+#   `IN (123,,456)`——SQLite/PG 都是**语法错**（整段清理报错、残留仍在），不是"少删一行"。
+#   空集回退成 0（不可能命中的 id）；**不许**回退成空串：`IN ('')` 是合法 SQL，会让清理腿静默空转。
+join_ids(){ local out; out=$(printf '%s\n' "$@" | awk 'NF' | paste -sd, -); [ -n "$out" ] || out=0; printf '%s' "$out"; }
 # 令牌就地重登：$AH 取在脚本顶部（第 159 行那次登录），中途 T6 改密/轮换会把它打成 401
 #   （同 T60 首跑踩过的坑），对着 401 断言 400 会让整节假红。
 AH64="Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)"
@@ -4899,7 +4904,10 @@ else
   PASS=$((PASS+1)); echo "PASS|T74-src-readable"
   ckF T74-src-hardgate-three 'const fileHardgateMaxAttempts = 3' "$SRC74FILE"
   ckq T74-src-adaptive-batch-three 3 "$(printf '%s' "$SRC74FILE" | grep -c 'adaptiveBatchSize(prot')"
-  ckF T74-src-tm-writeback-usable 'if tmOn && e.fileTranslationUsable(ctx' "$SRC74ENG"
+  # ★ P0-9（2026-12-13）：锚点随代码收敛更新——写回判据已从 `e.fileTranslationUsable(ctx`
+  #   改名为 `e.tmWriteUsable(`（engine.go 两处：分段与整篇写回）。期望 rc=0（该在）；
+  #   若哪天写成 1（该不在）说明源码锁失明，而不是"实现正确"。
+  ckF T74-src-tm-writeback-usable 'if tmOn && e.tmWriteUsable(ctx' "$SRC74ENG"
   ckF T74-src-tm-mode-in-key 'h.Write([]byte(sc.mode))' "$SRC74TM"
   ckF T74-src-tm-rev-in-key 'h.Write([]byte(tmPromptRev))' "$SRC74TM"
   ckF T74-src-lid-engine-name 'lidEngineName = "lingua"' "$SRC74LID"
@@ -6465,7 +6473,14 @@ if [ "${T102_HAS:-0}" = "0" ]; then dbq "DELETE FROM system_config WHERE key='st
 else dbcfg stage_models "$T102_ORIG"; fi
 
 # ---------- T98–T102 清场（显式 id + 反验归 0） ----------
-T98TIDS="$T99EQID,$T99NEID,$T100ID,$T101PID,$T101FID,$T99SEQID,$T99SNEID,$T100SID,$T101SPID,$T101SFID"
+# ★ P0-7（2026-12-13）：id 用逗号拼接前必须滤掉空项——某条前置腿失败时变量为空，
+#   旧写法拼出 `IN (123,,456)` 是 SQL 语法错（不是少删一行，是整段清理报错，剩余残留仍在）。
+#   空集回退成 0（不可能命中的 id）；**不许**回退成空串（`IN ('')` 合法 SQL，会把清理变成空转）。
+T98TIDS=$(join_ids "$T99EQID" "$T99NEID" "$T100ID" "$T101PID" "$T101FID" \
+                    "$T99SEQID" "$T99SNEID" "$T100SID" "$T101SPID" "$T101SFID")
+# 清理腿自证（P0-7）：空集必须回退 0、空项必须被跳过——这两条是本段 SQL 可执行的唯一前提。
+ckq T98-cleanup-idjoin-empty 0 "$(join_ids '' '')"
+ckq T98-cleanup-idjoin-skips-empty 5,7 "$(join_ids 5 '' 7)"
 dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T98TIDS)" >/dev/null 2>&1 || true
@@ -6680,7 +6695,8 @@ for T107K in review_fail_streak review_backoff_sec review_batch_max; do
     esac
   fi
 done
-T103TIDS="$T103ID,$T107ID"
+# ★ P0-7：同 T98 口径——空 id 先滤掉，空集回退 0（`IN ()` 在 SQLite/PG 都是语法错）。
+T103TIDS=$(join_ids "$T103ID" "$T107ID")
 dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T103TIDS)" >/dev/null 2>&1 || true
@@ -6689,6 +6705,201 @@ rm -rf "$T103D" "$T107D"
 t103reset
 T103LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T103TIDS)" 2>/dev/null | tr -d '\r')
 ckq T103-T107-cleanup-gone 0 "${T103LEFT:-x}"
+
+
+# ============================================================================
+# T108–T117（★ 2026-12-13 工单152「驳回根因与上游限流全链通用闭环」方案 §六 L2）
+#
+# 十段分三族：
+#   T108/T109 = 凭证读数与建单预检（F1/F2/F3）：健康面四态、401 零行 503、超时成对放行；
+#   T110/T111 = 归因准确（G/H）：驳回串首行是「未译出 n/total 段」不是「文档门禁阻断」，
+#               门禁段号 == texts 下标 == 详情 seg_index（三处等值）；
+#   T112–T114 = 判据质量（I/J/K）：阿拉伯数字边界/数字词表、专名首判==复判、丢粗体保编号；
+#   T115/T116/T117 = 计量与写侧（C/B4/F4）：metrics 三条累计量、rpm/tpm 保存回读、
+#               掩码回填判源（全表保存 400 且库内等值、明文后 200 条数不变）。
+#
+# 纪律：所有状态变更先记录原值、段末逐键还原；工单按显式 id 逐条摘；夹具按 id 定，
+# 绝不复用「整租户蒸发」；负数结论（「没有 X」）一律用 Grep 工具口径复核，不靠 bash grep 零命中。
+# ============================================================================
+
+# ---------- T108 /api/health 四态 + 映射边界 + M5-c 旧腿 ----------
+# UAT 段内 JSON 取字段（与 deploy 面检同口径；缺字段/坏 JSON 一律回空串）。
+jget(){ python3 -c 'import sys,json
+try:
+ d=json.load(sys.stdin)
+ for k in sys.argv[1].split("."): d=d[k]
+ print(d if not isinstance(d,bool) else ("true" if d else "false"))
+except Exception: print("")' "$1"; }
+T108MOCK="${MOCK_LLM_URL:-http://127.0.0.1:8901}"
+T108MODE(){ curl -s --max-time 5 -X POST "$T108MOCK/uat/models-mode" -H 'Content-Type: application/json' -d "{\"mode\":\"$1\"}" 2>/dev/null; }
+T108MODE_RESTORE(){ curl -s --max-time 5 -X DELETE "$T108MOCK/uat/models-mode" >/dev/null 2>&1 || true; }
+# 轮询健康面直到期望档位（TTL=1s + 异步重探，最多 15s）。
+t108wait(){ local want="$1" i st; for i in $(seq 1 30); do st=$(curl -s --max-time 5 "$B/api/health" | jget llm_key_probe); [ "$st" = "$want" ] && { echo "$st"; return 0; }; sleep 0.5; done; echo "${st:-timeout}"; return 1; }
+T108MODE ok >/dev/null 2>&1
+T108OK=$(t108wait ok)
+ck T108-health-probe-ok '^ok$' "$T108OK"
+T108OLDF=$(curl -s --max-time 5 "$B/api/health" | jget llm_global_key)
+ckF T108-M5c-old-leg-present '"llm_global_key"' "$(curl -s --max-time 5 "$B/api/health")"
+for T108C in 401 403 429 500 ok; do
+  T108MODE "$T108C" >/dev/null 2>&1
+  case "$T108C" in
+    401|403) T108W=invalid;;
+    *) T108W=unreachable;;
+  esac
+  T108G=$(t108wait "$T108W")
+  ck "T108-health-probe-$T108C" "^$T108W\$" "$T108G"
+done
+# 超时档：上游睡 11.5s，探针客户端 10s 超时 ⇒ unreachable（单独跑，避免拖慢主循环）。
+T108MODE timeout >/dev/null 2>&1
+T108G=$(t108wait unreachable)
+ck T108-health-probe-timeout '^unreachable$' "$T108G"
+T108MODE_RESTORE
+ck T108-mock-mode-restored '^ok$' "$(curl -s --max-time 5 "$T108MOCK/uat/models-mode" | jget mode)"
+
+# ---------- T109 建单预检：401 ⇒ 503 零行；超时 ⇒ 照常建单（成对） ----------
+T109BEFORE=$(dbq "SELECT COUNT(*) FROM tickets" 2>/dev/null | tr -d '\r')
+T108MODE 401 >/dev/null 2>&1
+# 等健康面翻 invalid：TTL=1s，最多 15s（预检读的就是同一份缓存）。
+T109WAIT=$(t108wait invalid)
+ck T109-probe-ready-invalid '^invalid$' "$T109WAIT"
+T109BAD=$(post "$T98H" '{"title":"UAT-T109-PREFLIGHT","source_text":"UAT401 建单口应拦下","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T109CODE=$(printf '%s' "$T109BAD" | jget code)
+ck T109-401-create-503-code '^UPSTREAM_CREDENTIAL_INVALID$' "${T109CODE:-}"
+T109AFTER=$(dbq "SELECT COUNT(*) FROM tickets" 2>/dev/null | tr -d '\r')
+ckq T109-401-zero-rows "${T109BEFORE:-0}" "${T109AFTER:-x}"
+# 反向：超时（unreachable）⇒ 不拒单，必须能建。
+T108MODE timeout >/dev/null 2>&1
+T109U=$(t108wait unreachable)
+ck T109-probe-ready-unreachable '^unreachable$' "$T109U"
+T109OK=$(post "$T98H" '{"title":"UAT-T109-PASS","source_text":"UATUNREACH 建单口应放行","target_langs":"en","mode":"fast"}' /api/tickets/create)
+T109PASSID=$(printf '%s' "$T109OK" | pv "['ticket']['id']")
+ckF T109-timeout-create-allowed '"success":true' "$T109OK"
+if [ -n "${T109PASSID:-}" ] && [ "$T109PASSID" != "None" ]; then
+  # 超时档的 translation 很慢；本段只锁「建单成功且单据可查」，不强求 60s 内终态
+  # （终态由上面 create 的 success + 下面按显式 id 清场反验共同坐实）。
+  T109OKD=$(get "$T98H" "/api/tickets/detail?id=$T109PASSID")
+  ck T109-timeout-ticket-queryable '"id":'"$T109PASSID" "$T109OKD"
+else
+  echo "FAIL|T109-timeout-create-allowed|没拿到工单 id，上面 success 判据可能被假绿掩盖"
+  FAIL=$((FAIL+1))
+fi
+T108MODE_RESTORE
+
+# ---------- T110/T111 归因准确：驳回串首行事实句 + 段号三处等值（真值锁） ----------
+# 现网夹具是「271 段只译出 84 段 + 上游 401」；mock 没有按段数部分失败的确定性开关，
+# 造一个「每次都回一半」的桩会把整条 UAT 矩阵变成 flaky。G/H 两条判据本身是纯函数
+# （docCoverageFactLine / docHitLineLabel），真值锁比 HTTP 夹具更能钉住「首行写什么、
+# 段号取自哪一套下标」，HTTP 侧的 reject_reason 接线由 ticket_preflight_gate 单测覆盖。
+T110TEST=$(cd backend-go && go test ./internal/engine/ -run '^(TestDocCoverageFactLineWording|TestDocFailureCounterDominantOrder|TestDocGateCoverageFullSetTraversal|TestDocCoverageIdentityOnlyNoFactLine)$' -count=1 2>&1 | tail -3)
+ck T110-docgate-factline-unit-green '^ok[[:space:]]+translator/internal/engine' "$T110TEST"
+T111TEST=$(cd backend-go && go test ./internal/engine/ -run '^(TestGatesSegmentNumberingMatchesTexts|TestGatesSegmentNumberingPhysicalLine|TestGatesSegmentNumberingSingleSource)$' -count=1 2>&1 | tail -3)
+ck T111-segindex-three-way-unit-green '^ok[[:space:]]+translator/internal/engine' "$T111TEST"
+
+# ---------- T112–T114 判据质量：用 engine 包内真值锁（HTTP 层没有这些门禁的确定性夹具） ----------
+# 为什么不造 HTTP 夹具：I1/I2/J/K 四条都是**纯函数判据**（数字边界、词表、专名覆盖、标题编号），
+# 现网缺陷的形态是「同一串源/译文在两个判据里得到不同结论」。HTTP 层让 mock 回一个固定串，
+# 只会证明「接口通」，证明不了判据两侧一致——那是判据级断言的射程（AGENTS §三）。
+# 这里跑真值锁并钉**用例名**（防止把测试删空也绿），与 L2 其余行为腿互补。
+T112TEST=$(cd backend-go && go test ./internal/gate/ -run '^(TestNumberAuditIdentifierNumbersIgnored|TestNumberAuditLangLexicon|TestNumberKeepChineseNumeralClaim|TestNumberKeepNoChineseNumeralEscape)$' -count=1 2>&1 | tail -3)
+ck T112-numword-boundary-unit-green '^ok[[:space:]]+translator/internal/gate' "$T112TEST"
+T113TEST=$(cd backend-go && go test ./internal/translationqa/ -run '^TestResolveBrandsLangOverrideKeepsScoping$' -count=1 2>&1 | tail -3)
+ck T113-brand-first-recheck-unit-green '^ok[[:space:]]+translator/internal/translationqa' "$T113TEST"
+T114TEST=$(cd backend-go && go test ./internal/translationqa/ -run '^(TestSTR03BoldDroppedNumberKept|TestSTR03ReallyLostNumberStillReported)$' -count=1 2>&1 | tail -3)
+ck T114-heading-number-unit-green '^ok[[:space:]]+translator/internal/translationqa' "$T114TEST"
+
+# ---------- T115 /metrics 三条累计量 + 无 endpoint/model/Key 字样 ----------
+# /metrics 走 Bearer（与 /api 同口径），不是 X-Metrics-Token 自定义头。
+T115M=$(curl -s --max-time 10 "$B/metrics" -H "Authorization: Bearer ${METRICS_TOKEN:-uat-metrics-36}")
+for T115K in translator_adaptive_rate_limited_total translator_adaptive_auth_failures_total translator_adaptive_tpm_blocked_total; do
+  ckF "T115-metrics-has-$T115K" "$T115K" "$T115M"
+done
+# 三条之后的尾部不得出现 endpoint/model/key 字样（Key 指纹也不许泄漏到 metrics）。
+T115TAIL=$(printf '%s\n' "$T115M" | sed -n '/translator_adaptive_tpm_blocked_total/,$p' | head -5)
+ckn T115-metrics-no-endpoint-model-key 'endpoint=|model=|api_key|key_fp' "$T115TAIL"
+
+# ---------- T116 阶段保存带 rpm/tpm 回读 + 越界 400 且库内一字未动 ----------
+T116A="Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)"
+T116ORIG=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T116HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+# 复核档（合法阶段名 review）带 rpm=60 tpm=90000（真实保存口是 /api/admin/models/stage/save，
+# 请求体是 {"stages":{...}}——与读口 /stage 的 {stages:...} 同形）。
+T116STAGE=$(python3 - <<'PY'
+import json
+print(json.dumps({'stages': {'review': {
+    'provider': 'primary', 'api_base': 'http://127.0.0.1:8901/v1', 'api_key': 'mock-key',
+    'model': 'mock-llm', 'rpm': 60, 'tpm': 90000}}}, ensure_ascii=False, separators=(',',':')))
+PY
+)
+T116SAVE=$(curl -s --max-time 20 $B/api/admin/models/stage/save -X POST -H "$T116A" -H "$J" -d "$T116STAGE")
+ckF T116-stage-save-ok '"success":true' "$T116SAVE"
+T116READ=$(curl -s --max-time 10 $B/api/admin/models/stage -H "$T116A")
+ckF T116-rpm-readback '"rpm":60' "$T116READ"
+ckF T116-tpm-readback '"tpm":90000' "$T116READ"
+# 越界：rpm 超 1000000 ⇒ 400，且库内逐字节等值。
+T116BAD=$(python3 - <<'PY'
+import json
+print(json.dumps({'stages': {'review': {
+    'provider': 'primary', 'api_base': 'http://127.0.0.1:8901/v1', 'api_key': 'mock-key',
+    'model': 'mock-llm', 'rpm': 1000001, 'tpm': 90000}}}, ensure_ascii=False, separators=(',',':')))
+PY
+)
+T116AFTERGOOD=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+req3 POST "$T116A" /api/admin/models/stage/save "$T116BAD"
+ck3 T116-stage-out-of-range-400 400 VALIDATION_ERROR 'rpm'
+T116AFTERBAD=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+ckq T116-out-of-range-no-write "$T116AFTERGOOD" "$T116AFTERBAD"
+
+# ---------- T117 掩码回填判源：库内掩码 + 明文全局 ⇒ 400 且三键逐字节等值 ----------
+T117A="Authorization: Bearer $(tok $ADMIN_USER $ADMIN_PASS)"
+T117GKEY=$(dbq "SELECT value FROM system_config WHERE key='online_api_key'" 2>/dev/null | tr -d '\r')
+T117ROUTES=$(dbq "SELECT value FROM system_config WHERE key='model_routes'" 2>/dev/null | tr -d '\r')
+T117HASG=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='online_api_key'" 2>/dev/null | tr -d '\r')
+T117HASR=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='model_routes'" 2>/dev/null | tr -d '\r')
+# 写一**掩码** Key 的路由进库（绕过面板），再按 saveRoutes 形态整表提交掩码 ⇒ 必须 400，
+# 且 model_routes / online_api_key 两键逐字节等值（掩码不许被写回、明文全局不许被动）。
+T117MASKED=$(python3 -c 'import json;print(json.dumps([{"provider":"global","api_base":"http://127.0.0.1:8901/v1","api_key":"sk-*****","model":"mock-llm"}],ensure_ascii=False,separators=(",",":")))')
+dbcfg model_routes "$T117MASKED"
+# UAT env 钉死 ONLINE_API_KEY（env>db），这里只验库内字节不被改；全局 Key 的「明文」由 env 提供。
+T117SNAP1=$(dbq "SELECT COALESCE(value,'<NULL>') FROM system_config WHERE key='model_routes'" 2>/dev/null | tr -d '\r')
+T117SNAP2=$(dbq "SELECT COALESCE(value,'<NULL>') FROM system_config WHERE key='online_api_key'" 2>/dev/null | tr -d '\r')
+T117PAYLOAD=$(python3 -c 'import json,sys;print(json.dumps({"routes":json.loads(sys.argv[1])},ensure_ascii=False,separators=(",",":")))' "$T117MASKED")
+req3 POST "$T117A" /api/admin/models/routes/save "$T117PAYLOAD"
+ck3 T117-masked-backfill-400 400 VALIDATION_ERROR '掩码'
+T117AFTER1=$(dbq "SELECT COALESCE(value,'<NULL>') FROM system_config WHERE key='model_routes'" 2>/dev/null | tr -d '\r')
+T117AFTER2=$(dbq "SELECT COALESCE(value,'<NULL>') FROM system_config WHERE key='online_api_key'" 2>/dev/null | tr -d '\r')
+ckq T117-masked-routes-unchanged "$T117SNAP1" "$T117AFTER1"
+ckq T117-masked-global-key-unchanged "$T117SNAP2" "$T117AFTER2"
+# 换成明文后再存 ⇒ 200 且条数不变（去重腿）。
+T117PLAIN=$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);d[0]["api_key"]="sk-REAL-KEY-UAT";print(json.dumps({"routes":d},ensure_ascii=False,separators=(",",":")))' "$T117MASKED")
+T117OK=$(curl -s --max-time 20 $B/api/admin/models/routes/save -X POST -H "$T117A" -H "$J" -d "$T117PLAIN")
+ckF T117-plain-save-ok '"success":true' "$T117OK"
+T117N=$(dbq "SELECT value FROM system_config WHERE key='model_routes'" 2>/dev/null | python3 -c 'import sys,json;print(len(json.loads(sys.stdin.read() or "[]")))' 2>/dev/null || echo x)
+ckq T117-plain-count-unchanged 1 "${T117N:-x}"
+
+# ---------- T108–T117 清场：逐键还原配置 + 按显式 id 摘工单 ----------
+T108MODE_RESTORE
+if [ "${T116HAS:-0}" = "0" ]; then
+  dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else
+  dbcfg stage_models "$T116ORIG"
+fi
+if [ "${T117HASR:-0}" = "0" ]; then
+  dbq "DELETE FROM system_config WHERE key='model_routes'" >/dev/null 2>&1 || true
+else
+  dbcfg model_routes "$T117ROUTES"
+fi
+if [ "${T117HASG:-0}" = "0" ]; then
+  dbq "DELETE FROM system_config WHERE key='online_api_key'" >/dev/null 2>&1 || true
+else
+  dbcfg online_api_key "$T117GKEY"
+fi
+T117TIDS=$(join_ids "${T109PASSID:-0}")
+dbq "DELETE FROM ticket_state WHERE ticket_id IN ($T117TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T117TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T117TIDS)" >/dev/null 2>&1 || true
+dbq "DELETE FROM tickets WHERE id IN ($T117TIDS)" >/dev/null 2>&1 || true
+T117LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T117TIDS)" 2>/dev/null | tr -d '\r')
+ckq T108-T117-cleanup-gone 0 "${T117LEFT:-x}"
 
 DUR=$(( $(date +%s) - START ))
 echo "==T-PASS=$PASS FAIL=$FAIL DUR=${DUR}s=="

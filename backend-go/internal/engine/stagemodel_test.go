@@ -8,6 +8,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"sync/atomic"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -15,6 +17,9 @@ import (
 	"translator/internal/config"
 	"translator/internal/store"
 )
+
+// engineTestDBSeq 内存库名序号：每个用例一个唯一名字（shared-cache 同名会串数据）。
+var engineTestDBSeq atomic.Int64
 
 // newTestStore 测试辅助：用内存 SQLite 构建最小 Store 供阶段模型测试使用。
 func newTestStore(t *testing.T) *store.Store {
@@ -24,7 +29,13 @@ func newTestStore(t *testing.T) *store.Store {
 	config.C = config.Default()
 	config.C.DatabaseDriver = "sqlite"
 	t.Cleanup(func() { config.C = oldCfg })
-	db, err := sql.Open("sqlite", ":memory:")
+	// ★ 用具名 shared-cache 而不是裸 :memory:（AGENTS §25-b）：裸 :memory: 是"每个连接一个库"，
+	//   迁移落在连接 A、后续 SELECT 可能落连接 B ⇒ `no such table: system_config`，
+	//   llmsource 抽不到库内现值就沿用上一份快照（=cfg 默认的 siliconflow+占位 Key），
+	//   于是复核腿真打外网上游拿 401、整批保留原译文——表现为「看运气翻红」。
+	//   名字按用例唯一，避免共享缓存跨用例串数据。
+	dsn := fmt.Sprintf("file:engine_test_%d?mode=memory&cache=shared", engineTestDBSeq.Add(1))
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("打开内存数据库失败: %v", err)
 	}

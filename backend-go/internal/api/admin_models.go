@@ -20,6 +20,7 @@ import (
 	"translator/internal/config"
 	apierrors "translator/internal/errors"
 	"translator/internal/llmsource"
+	"translator/internal/secret"
 	"translator/internal/store"
 	"translator/internal/tenant"
 )
@@ -55,6 +56,95 @@ func encryptRoutes(rs []config.ProviderConfig) []config.ProviderConfig {
 		out[i].APIKey = store.EncryptSecret(out[i].APIKey)
 	}
 	return out
+}
+
+// ============ 掩码回填的可用性判据（方案 F4，2026-12-13 工单152） ============
+//
+// 为什么这三条要收成一处：三个写侧（全局/路由/阶段卡）都在做"提交的是掩码 ⇒ 回填库内旧值"，
+// 而回填源本身可能就是掩码（库里存量 model_routes[1] 就是 12 字符掩码）。旧写法把这个
+// "源可用吗"的判定各写一份，于是改一处、另两处照旧把掩码当明文写回去——
+// 一次"保存成功"掩盖掉一条永不可用的路由（AGENTS §一·11「多把尺子」那一族）。
+
+// usableOldKey 回填源的判据：非空 ∧ 非掩码。传入值必须已是**解密后的明文**
+// （路由/阶段卡由调用方先解；全局槽用 decryptUsableOldKey）。
+func usableOldKey(old string) bool {
+	return strings.TrimSpace(old) != "" && !secret.IsSecretMasked(old)
+}
+
+// decryptUsableOldKey 给全局槽用：online_api_key 落库是 enc:v1: 密文，先解再判可用。
+// 返回值 ok=false 时调用方必须 400 整批拒收（顺序照 §一·3：校验全在第一个 SetConfig 之前）。
+func decryptUsableOldKey(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	plain := store.DecryptSecret(raw)
+	if !usableOldKey(plain) {
+		return "", false
+	}
+	return plain, true
+}
+
+// findRouteKeyByIdentity 按 api_base+model 双字段在旧路由里找密钥（F4 第 3 条的身份匹配退路）。
+func findRouteKeyByIdentity(old []config.ProviderConfig, base, model string) (string, bool) {
+	for _, o := range old {
+		if o.APIBase == base && o.Model == model {
+			return o.APIKey, true
+		}
+	}
+	return "", false
+}
+
+// backfillRouteKeys 回填 merged[off:] 那一族（req.Routes）的掩码密钥。
+//
+// 对齐规则（F4 第 3 条）：`len(oldRoutes) == len(rows)` 才按位置对齐（面板整表回传是既有契约）；
+// 否则退回 api_base+model 身份匹配；仍匹配不到 ⇒ 返回 error（由调用方 400，库内零改动）。
+// 禁止"猜一个最近似的"——那会把掩码填成别人的 Key，401 被读成"Key 失效"。
+func backfillRouteKeys(merged []config.ProviderConfig, off int, oldRoutes []config.ProviderConfig) error {
+	rows := merged[off:]
+	align := len(oldRoutes) == len(rows)
+	for i := range rows {
+		if !hasMask(rows[i].APIKey) {
+			continue
+		}
+		var oldKey string
+		var ok bool
+		if align {
+			oldKey, ok = oldRoutes[i].APIKey, true
+		} else {
+			oldKey, ok = findRouteKeyByIdentity(oldRoutes, rows[i].APIBase, rows[i].Model)
+		}
+		if !ok || !usableOldKey(oldKey) {
+			return fmt.Errorf("第 %d 条路由的密钥是掩码值且库内没有可用密钥：请在面板重填该条路由密钥，或清空该条并停用", i+1)
+		}
+		rows[i].APIKey = oldKey
+	}
+	return nil
+}
+
+// backfillRoutesByIdentity handleModelRoutesSave 的既有口径：按 api_base+model 身份回填。
+// F4 只给它补"源可用吗"那一道判——命中后旧值本身是掩码/空的，一律 400，不许把掩码当源。
+func backfillRoutesByIdentity(routes []config.ProviderConfig, old []config.ProviderConfig) error {
+	for i := range routes {
+		if !hasMask(routes[i].APIKey) {
+			continue
+		}
+		oldKey, ok := findRouteKeyByIdentity(old, routes[i].APIBase, routes[i].Model)
+		if !ok || !usableOldKey(oldKey) {
+			return fmt.Errorf("第 %d 条路由的密钥是掩码值且库内没有可用密钥：请在面板重填该条路由密钥，或清空该条并停用", i+1)
+		}
+		routes[i].APIKey = oldKey
+	}
+	return nil
+}
+
+// findStageCandKeyByIdentity 阶段卡候选的身份匹配（api_base+model）。
+func findStageCandKeyByIdentity(old []config.StageCandidate, base, model string) (string, bool) {
+	for _, o := range old {
+		if o.APIBase == base && o.Model == model {
+			return o.APIKey, true
+		}
+	}
+	return "", false
 }
 
 // --- 阶段内多模型（stage_models 的 Candidates）加解密辅助 ---
@@ -201,10 +291,23 @@ func (s *Server) handleModelsSave(w http.ResponseWriter, r *http.Request) {
 	oldRoutes := s.loadRoutesDecrypted()
 	// 构建新路由列表：单模型字段优先作为主路由（api_base+model 非空），其余来自 routes
 	merged := make([]config.ProviderConfig, 0, len(req.Routes)+1)
+	off := 0 // 合并列表前面 prepend 的全局项条数（0 或 1）
 	if req.APIBase != "" && req.Model != "" {
-		merged = append(merged, config.ProviderConfig{
-			Provider: "global", APIBase: req.APIBase, APIKey: req.APIKey, Model: req.Model, Weight: 100,
-		})
+		// ★ 方案 F4 第 3 条去重（2026-12-13 工单152）：req.Routes 里若已有同一条 global 项，
+		//   不再 prepend 第二条——否则每保存一次列表长一条，运营看到的"路由表"会自己增生。
+		dup := false
+		for _, rt := range req.Routes {
+			if rt.Provider == "global" && rt.APIBase == req.APIBase && rt.Model == req.Model {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			merged = append(merged, config.ProviderConfig{
+				Provider: "global", APIBase: req.APIBase, APIKey: req.APIKey, Model: req.Model, Weight: 100,
+			})
+			off = 1
+		}
 	}
 	for _, rt := range req.Routes {
 		// ★ B5（方案 B Phase 2 同批必修）：结构体透传，不再逐字段手构——
@@ -212,16 +315,29 @@ func (s *Server) handleModelsSave(w http.ResponseWriter, r *http.Request) {
 		//   SupportsCache 若同样处理将永远存不进库）。
 		merged = append(merged, rt)
 	}
-	// 掩码密钥回填（★ 2026-08-26 修复脆弱匹配）：
-	//   旧逻辑按「api_base+model 双字段相等」找旧路由——管理员只改 model 名即匹配失败，
-	//   掩码串（如 sk-a****xyz）会被当真实 Key 入库，路由静默坏死。
-	//   新规则：掩码 = 未修改 ⇒ 按位置对齐回填。合并列表结构与库内一致
-	//   （[0]=单模型主路由(可省)，其后为 routes 全量），同一下标即同一条路由，
-	//   前端整表回传时顺序天然保持。
-	for i := range merged {
-		if hasMask(merged[i].APIKey) && i < len(oldRoutes) {
-			merged[i].APIKey = oldRoutes[i].APIKey // 回填明文旧值
+	// ★ 方案 F4（2026-12-13 工单152）：掩码回填**不许以掩码为源**，且回填必须"同槽"。
+	//
+	// 旧写法（下方已被替换的那段）按 `merged[i] ↔ oldRoutes[i]` 同一下标回填，
+	// 并假定"合并列表结构与库内一致"。这个前提有两个不成立的入口：
+	//  ① 路由 tab 的保存口（handleModelRoutesSave）从不 prepend 全局项 ⇒ oldRoutes[0] 是第一条真路由；
+	//     「全局模型」tab 保存时 merged[0]（全局槽）会拿到**别家路由的 Key**，401 归因指向"Key 失效"。
+	//  ② 列表自增：库里有全局项时同一份 mForm 会拼出 [全局] + [全局, 路由…]，每保存一次多一条。
+	// 覆盖顺序：先判全局槽（只从 online_api_key 取），再回填路由那一族（长度断言 / 身份匹配 / 拒）。
+	if off == 1 && hasMask(merged[0].APIKey) {
+		// 全局槽的密钥只从 online_api_key 回填，**绝不从 oldRoutes 借**。
+		// 键名从 llmsource 常量抄（AGENTS §一·3⑥ 第一条：按字段名直觉拼键名会落在探测清单外）。
+		raw, _ := s.Store.GetConfig(llmsource.KeyOnlineKey)
+		plain, okKey := decryptUsableOldKey(raw)
+		if !okKey {
+			s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+				"全局模型的密钥是掩码值且库内没有可用密钥：请在面板重填全局模型密钥，或清除后重配"))
+			return
 		}
+		merged[0].APIKey = plain
+	}
+	if err := backfillRouteKeys(merged, off, oldRoutes); err != nil {
+		s.writeError(w, r, apierrors.New(apierrors.ErrValidation, err.Error()))
+		return
 	}
 	// ★ 入库前整体加密（评审整改 D3：库内不再存任何明文供应商 Key）
 	//
@@ -364,17 +480,13 @@ func (s *Server) handleModelRoutesSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 掩码密钥不覆盖：保留原值（旧库读出后先解密再回填）
+	// ★ 方案 F4：命中旧值后还要判**旧值本身可用**（非空∧非掩码），不合格 400 整批不收——
+	//   旧写法只判"提交的是掩码"，库里那条若本身就是掩码就原样再写回，路由继续静默停用。
 	if len(req.Routes) > 0 {
 		old := s.loadRoutesDecrypted()
-		for i := range req.Routes {
-			if hasMask(req.Routes[i].APIKey) {
-				for _, o := range old {
-					if o.APIBase == req.Routes[i].APIBase && o.Model == req.Routes[i].Model {
-						req.Routes[i].APIKey = o.APIKey
-						break
-					}
-				}
-			}
+		if err := backfillRoutesByIdentity(req.Routes, old); err != nil {
+			s.writeError(w, r, apierrors.New(apierrors.ErrValidation, err.Error()))
+			return
 		}
 	}
 	// ★ 入库加密（评审整改 D3）；★ 〇-AR 第 5 波：先落库，落成才同步本进程（与 handleModelsSave 同口径）
@@ -490,11 +602,36 @@ func (s *Server) handleStageModelsSave(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, apierrors.New(apierrors.ErrValidation, fmt.Sprintf("阶段 %s 主模型缺少 api_base 或 model", k)))
 			return
 		}
+		// ★ 方案 B4（2026-12-13 工单152）：rpm/tpm 写侧校验，越界 400 **整批不收**。
+		// 0 是真实档位＝"未声明"（不是非法值）；负数是脏值，一并拒收
+		// （读侧仍留钳位兜住旁路 SQL 写进来的脏值，两侧边界同一个数）。
+		// 上界取 100000 RPM / 10000000 TPM：比任何真实账户配额高两个数量级，
+		// 只用来拦"多点了一位"那类笔误，不替运营猜业务上限。
+		if sm.RPM < 0 || sm.RPM > 100000 {
+			s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+				fmt.Sprintf("阶段 %s 主模型 rpm 超出范围（0–100000）", k)))
+			return
+		}
+		if sm.TPM < 0 || sm.TPM > 10000000 {
+			s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+				fmt.Sprintf("阶段 %s 主模型 tpm 超出范围（0–10000000）", k)))
+			return
+		}
 		// 候选必填校验：半成品候选（缺 api_base/model）不能入库参与故障切换
 		for ci, c := range sm.Candidates {
 			if c.APIBase == "" || c.Model == "" {
 				s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
 					fmt.Sprintf("阶段 %s 第 %d 个备用模型缺少 api_base 或 model", k, ci+1)))
+				return
+			}
+			if c.RPM < 0 || c.RPM > 100000 {
+				s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+					fmt.Sprintf("阶段 %s 第 %d 个备用模型 rpm 超出范围（0–100000）", k, ci+1)))
+				return
+			}
+			if c.TPM < 0 || c.TPM > 10000000 {
+				s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+					fmt.Sprintf("阶段 %s 第 %d 个备用模型 tpm 超出范围（0–10000000）", k, ci+1)))
 				return
 			}
 		}
@@ -505,24 +642,53 @@ func (s *Server) handleStageModelsSave(w http.ResponseWriter, r *http.Request) {
 		if sm.Provider == "" {
 			sm.Provider = "stage_" + k
 		}
-		// 掩码回填：主档 key 为掩码 ⇒ 用旧主档真值；候选 key 为掩码 ⇒ 按位置用旧候选真值
+		// 掩码回填：主档 key 为掩码 ⇒ 用旧主档真值；候选 key 为掩码 ⇒ 同槽回填。
+		//
+		// ★ 方案 F4 第 4 条（2026-12-13 工单152）：**不许以掩码为源**，且不许"回填不到就置空"。
+		//   旧写法：主档直接取 oldSM.APIKey（它可能就是掩码），候选按**下标**取、下标越界就
+		//   `APIKey = ""`——后者把"回填不到"静默写成"继承全局密钥"，运营删掉第一个候选后保存，
+		//   第二个候选会拿到被删那条的 Key（用别家的 Key 打自己的端点，401 被读成"Key 失效"）。
 		if hasMask(sm.APIKey) {
-			sm.APIKey = oldSM.APIKey // 没有旧值时也就是空串，等同"继承全局"
+			if !usableOldKey(oldSM.APIKey) {
+				s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+					fmt.Sprintf("阶段 %s 主模型的密钥是掩码值且库内没有可用密钥：请在面板重填该阶段主模型密钥，或清空该阶段", k)))
+				return
+			}
+			sm.APIKey = oldSM.APIKey
 		}
 		if len(sm.Candidates) > 0 {
 			cands := make([]config.StageCandidate, len(sm.Candidates))
 			copy(cands, sm.Candidates)
+			// 位置对齐只在「条数相等 ∧ 每一对 api_base+model 都等值」时成立。
+			alignCands := len(oldSM.Candidates) == len(cands)
+			if alignCands {
+				for i := range cands {
+					if cands[i].APIBase != oldSM.Candidates[i].APIBase || cands[i].Model != oldSM.Candidates[i].Model {
+						alignCands = false
+						break
+					}
+				}
+			}
 			for i := range cands {
 				if cands[i].Provider == "" {
 					cands[i].Provider = "stage_" + k
 				}
-				if hasMask(cands[i].APIKey) {
-					if i < len(oldSM.Candidates) {
-						cands[i].APIKey = oldSM.Candidates[i].APIKey
-					} else {
-						cands[i].APIKey = ""
-					}
+				if !hasMask(cands[i].APIKey) {
+					continue
 				}
+				var oldKey string
+				var ok bool
+				if alignCands {
+					oldKey, ok = oldSM.Candidates[i].APIKey, true
+				} else {
+					oldKey, ok = findStageCandKeyByIdentity(oldSM.Candidates, cands[i].APIBase, cands[i].Model)
+				}
+				if !ok || !usableOldKey(oldKey) {
+					s.writeError(w, r, apierrors.New(apierrors.ErrValidation,
+						fmt.Sprintf("阶段 %s 第 %d 个备用模型的密钥是掩码值且库内没有可用密钥：请重填该候选密钥，或删除该候选", k, i+1)))
+					return
+				}
+				cands[i].APIKey = oldKey
 			}
 			sm.Candidates = cands
 		}

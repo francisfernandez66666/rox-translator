@@ -1022,7 +1022,7 @@ func ctxRetryProblem(lc, src, tr string) string {
 	}
 	// 源文没有数字 ⇒ 数字判据恒真，跳过（长文档 200 段 × 多语种，正则也不是白跑的）。
 	if hasDigitRune(src) {
-		miss, extra := gate.NumberAudit(src, tr)
+		miss, extra := gate.NumberAuditLang(src, tr, lc)
 		if len(miss) > 0 || len(extra) > 0 {
 			return gate.CheckNumberKeep
 		}
@@ -1159,7 +1159,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		// 自证「换算结果双向数字等价」才采纳，防止确定性分支自己造出新数。
 		if qualityDegradedFromCtx(ctx) {
 			if det := deterministicNumericDelivery(tg.text); det != "" {
-				if miss, extra := gate.NumberAudit(tg.text, det); len(miss) == 0 && len(extra) == 0 {
+				if miss, extra := gate.NumberAuditLang(tg.text, det, lc); len(miss) == 0 && len(extra) == 0 {
 					// 不调 mark：确定性换算没有拨上游，账本记的是「有效模型调用」而非「救回的段」。
 					out[tg.text] = det
 					detFilled++ // C2.5 观测：本轮确定性回填段数
@@ -2295,7 +2295,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	}
 	// ★ 2026-12-10 方案 A3：把源 md 路径交给文档门禁，FID-07 才能对「真实临时写回产物」判整篇数字守恒。
 	// 没有注入时门禁退回逐段交付形态重建，文本链与单测行为不变。
-	gateCtxWithSource := WithDocGateSourcePath(ctx, mdAlignPath)
+	// ★ 2026-12-14 H2：顺带把「片段→物理行号」映射交给门禁，客户可见文案才能写成
+	// 「第 N 段（行 M）」，口径与 untranslatedNotesFromSegments 的 segmentLineOf 完全一致。
+	gateCtxWithSource := WithDocGateLineMap(WithDocGateSourcePath(ctx, mdAlignPath), mdLineMap)
 	segWs, docGateFallback := e.applySegmentGatesDetailedRetry(gateCtxWithSource, langTranslations, true, texts, fileHeaderCtx, docGateHooks)
 	gateWarnings = append(gateWarnings, segWs...)
 	// ★ 2026-12-04 C3：文档门禁「修不了就按原文交付」的段必须计入未译出——
@@ -3046,9 +3048,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		tp, tc := e.UsageTokens(ctx)
 		return &FileTranslateResult{
 			Skill: "translation",
-			Error: fmt.Sprintf(
-				"文件翻译未产出任何可用交付物（共 %d 段文本，目标语言 %s）：译文缺失或写回/纯文案兜底均失败，请稍后重新发起或联系支持",
-				len(texts), strings.Join(finalLangs, "/")),
+			Error: NoDeliverableMessage(len(texts), finalLangs),
 			Data: FileTranslateData{
 				TotalTexts:           len(texts),
 				TargetLangs:          finalLangs,
@@ -3110,6 +3110,29 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 func fileNoDeliverables(filesOut, textOut []string) bool {
 	return len(filesOut) == 0 && len(textOut) == 0
 }
+
+// NoDeliverableReason 是「这一单没有产出任何可用交付物」的**唯一对外措辞**（★ F-04，2026-12-13）。
+//
+// 三个面必须逐字引用它：引擎侧零交付失败原因（本文件）、完成态守卫改判 rejected 的
+// reject_reason（service/ticket.go）、下载口 409 的正文（api/tickets.go）。
+// 过去这三处各写一句同义话——客户在详情里看到「未产出可交付译文」、点下载又看到
+// 「没有可用译文产物」，会以为是两件不同的事（F-04 的根因就是"原因管道通了但话不一致"）。
+// 禁止任何一面再另造一句同义话；要改口径只改这里。
+const NoDeliverableReason = "本单未产出任何可用交付物"
+
+// NoDeliverableMessage 是引擎侧带上下文的完整失败原因（段数与目标语种）。
+// 段数/语种是客户判断"要不要重跑"的唯一事实，所以正文必须带上，但**原因核心句只来自
+// NoDeliverableReason**——这样下载口与详情面在任何上下文里都指向同一件事。
+func NoDeliverableMessage(totalTexts int, langs []string) string {
+	return fmt.Sprintf("%s（共 %d 段文本，目标语言 %s）：译文缺失或写回/纯文案兜底均失败，请稍后重新发起或联系支持",
+		NoDeliverableReason, totalTexts, strings.Join(langs, "/"))
+}
+
+// NoDeliverableDownloadMessage 是下载口 409 的正文（与 NoDeliverableReason 同源）。
+//
+// 不写段数与语种：下载口手里只有一张工单行，拿不到引擎执行期的段数/语种快照，
+// 硬拼只会造出一个可能过时的数字（那比不写更坏）。客户要细节就看详情的 reject_reason。
+const NoDeliverableDownloadMessage = NoDeliverableReason + "（可能因余额不足或流程中断），请重新发起翻译"
 
 // fileCompletionReply 生成文件链的完成话术（唯一出口：改口径只改这里，也便于单测）。
 //

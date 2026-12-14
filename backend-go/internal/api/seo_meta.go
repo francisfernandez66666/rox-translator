@@ -245,6 +245,12 @@ var (
 	seoCanonicalRe = regexp.MustCompile(`(?is)<link[^>]*rel=["']canonical["'][^>]*>`)
 	seoRobotsRe    = regexp.MustCompile(`(?is)<meta[^>]*name=["']robots["'][^>]*>`)
 	seoHreflangRe  = regexp.MustCompile(`(?is)<link[^>]*\bhreflang=["'][^"']*["'][^>]*>`)
+	// ★ F-01（2026-12-13 字节级 UAT 批）：`<html lang>` 与页面语种脱钩的修法专用。
+	//   `index.html` 里那一份是构建期静态值（`zh-CN`），无论 `?lang=th` 的文案怎么变它都不动，
+	//   而前端 `tokens.css` 的 `html:lang(…)` 字号/行高档全依赖这个属性 ⇒ 写错就静默退默认档。
+	//   两个正则与上面同族：只替换首处，不伪造根元素（找不到 `<html>` 时原样返回）。
+	seoHTMLTagRe      = regexp.MustCompile(`(?is)<html\b[^>]*>`)
+	seoHTMLLangAttrRe = regexp.MustCompile(`(?i)\slang\s*=\s*("([^"]*)"|'([^']*)')`)
 )
 
 // seoOGImagePath 分享卡图的站内路径（唯一事实源＝scripts/growth/build_og_image.py 的 OG_IMAGE_PATH，
@@ -262,6 +268,34 @@ const (
 	seoOGImageW = "1200"
 	seoOGImageH = "630"
 )
+
+// seoSetHTMLLang 把根元素的语言属性设为 code（值须已是合法 BCP47，调用方经 seoHreflangCode 转换）。
+//
+// 三条口径（改这一族前必读）：
+//  1. code == "" ⇒ 原样返回（**不猜**：空语种不表态，比写一个错的强）；
+//  2. 命中 `<html …>` ⇒ 标签内已有 lang 就替换、没有就补到标签尾部（属性值过 html.EscapeString）；
+//  3. 没命中 `<html>` ⇒ 原样返回（同 §29「找不到锚就原样返回，不猜位置」：
+//     dist 的 index.html 恒有这一行，真没有时是构建形态变了，该由测试红出来，
+//     而不是往 doctype 前面塞一个 `<html>` 把整页弄坏）。
+func seoSetHTMLLang(htmlText, code string) string {
+	if code == "" {
+		return htmlText
+	}
+	loc := seoHTMLTagRe.FindStringIndex(htmlText)
+	if loc == nil {
+		return htmlText
+	}
+	tag := htmlText[loc[0]:loc[1]]
+	attr := `lang="` + html.EscapeString(code) + `"`
+	var newTag string
+	if seoHTMLLangAttrRe.MatchString(tag) {
+		newTag = seoHTMLLangAttrRe.ReplaceAllString(tag, " "+attr)
+	} else {
+		// 补在标签尾部前（`<html>` / `<html class="x">` 两种形态都成立）。
+		newTag = strings.TrimSuffix(tag, ">") + " " + attr + ">"
+	}
+	return htmlText[:loc[0]] + newTag + htmlText[loc[1]:]
+}
 
 // seoInsertBeforeHead 把标签插到 </head> 之前（找不到 head 时前置，保证不丢）。
 func seoInsertBeforeHead(htmlText, tag string) string {
@@ -325,6 +359,9 @@ func injectRouteMeta(htmlText string, meta seoRouteMeta, lang, brand, scheme, ho
 	// 否则客户转发自己域名的链接，社交卡上出现的是别人的品牌——这与上面「白标替换品牌名」是同一件事的两半。
 	ogImageURL := html.EscapeString(scheme + "://" + host + seoOGImagePath)
 
+	// ★ F-01：先定根元素的语言属性，再定文案（中途任何 return 都不会漏写这一跳）。
+	//   码源只走 seoHreflangCode 一处——`zh → zh-Hans` 的映射不许在这里再造一份。
+	htmlText = seoSetHTMLLang(htmlText, seoHreflangCode(lang))
 	out := seoReplaceOrInsert(htmlText, seoTitleRe, "<title>"+escTitle+"</title>")
 	// 分享卡图族：先**整族摘掉基线 HTML 里那一份**，再按品牌形态重插——
 	// 判据问的是「最终出栈形态」，不是「有没有这一行」；逐条替换会在基线缺某一条时长出残缺组。

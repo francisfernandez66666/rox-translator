@@ -111,11 +111,13 @@ func TestDispatchChunkAvoids4MiBStdout(t *testing.T) {
 	if len(extractBody) < 100 || len(translateBody) < 100 {
 		t.Fatalf("切函数体失败：extract=%d translate=%d 字节（判据失明，不算绿）", len(extractBody), len(translateBody))
 	}
-	if !chunk4WritesFile(extractBody, "texts.json") {
-		t.Error("cmd_extract 没把产物写到 texts.json ⇒ 文本段会被 4MiB stdout 截断")
+	// ★ P0-2（2026-12-13）：远端落盘名带 dispatchRemoteName 的 `out_` 前缀（py 写 out_texts.json／
+	//   out_result.zip），这里按**远端实际名**判；Go 侧协议键名不动（见 ③ chunk4ChunkRunOK 与 ⑤ 等值锁）。
+	if !chunk4WritesFile(extractBody, "out_texts.json") {
+		t.Error("cmd_extract 没把产物写到 out_texts.json ⇒ 文本段会被 4MiB stdout 截断")
 	}
-	if !chunk4WritesFile(translateBody, "result.zip") {
-		t.Error("cmd_translate 没把产物打成 result.zip ⇒ 块译文会被 4MiB stdout 截断")
+	if !chunk4WritesFile(translateBody, "out_result.zip") {
+		t.Error("cmd_translate 没把产物打成 out_result.zip ⇒ 块译文会被 4MiB stdout 截断")
 	}
 	for _, c := range []struct{ label, body string }{{"extract", extractBody}, {"translate", translateBody}} {
 		if chunk4StdoutDataRe.MatchString(c.body) {
@@ -148,5 +150,23 @@ func TestDispatchChunkAvoids4MiBStdout(t *testing.T) {
 	}
 	if chunk4ChunkRunOK(withBuf) {
 		t.Error("反证 2 落空：塞回 limitedBuffer 仍判通过 ⇒ ③ 抓不住退化")
+	}
+
+	// ⑤ ★ P0-2（2026-12-13）：远端落盘名跨侧等值锁。
+	//   协议键名（Go 侧 outputs 入参 `"texts.json"`／`"result.zip"` 与 zip 成员名）是两方约定，
+	//   **不许**跟着远端文件名走；远端真正落盘的是 dispatchRemoteName 加的 `out_` 前缀那一份。
+	//   旧判据只按子串判（`"texts.json"` 能命中 `"out_texts.json"`），远端名再漂一次也照样绿——
+	//   这里把它写成逐字等值，并把 py 的写点一起点名。
+	if got, want := dispatchRemoteName("texts.json"), "out_texts.json"; got != want {
+		t.Errorf("远端 extract 落盘名漂移：dispatchRemoteName(texts.json)=%q，期望 %q（py cmd_extract 写的是 out_texts.json）", got, want)
+	}
+	if got, want := dispatchRemoteName("result.zip"), "out_result.zip"; got != want {
+		t.Errorf("远端 translate 落盘名漂移：dispatchRemoteName(result.zip)=%q，期望 %q（py cmd_translate 写的是 out_result.zip）", got, want)
+	}
+	if !strings.Contains(extractBody, `"out_texts.json"`) {
+		t.Error("cmd_extract 没写 out_texts.json（与 dispatchRemoteName 的 out_ 前缀不同源）")
+	}
+	if !strings.Contains(translateBody, `"out_result.zip"`) {
+		t.Error("cmd_translate 没写 out_result.zip（与 dispatchRemoteName 的 out_ 前缀不同源）")
 	}
 }

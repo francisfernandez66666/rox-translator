@@ -113,11 +113,14 @@ export function ModelsP() {
       for (const c of stageCards) {
         const s = st[c.key] || {}
         // candidates 是阶段内备用模型列表（可为空）；回填时逐条带上 weight，供故障切换按权重排序
+        // ★ 方案 B2（2026-12-13 工单152）：rpm/tpm 必须原样回填。旧形态是手写字段白名单，
+        //   库里写着的 rpm/tpm 在「打开面板→按保存」后被静默抹掉（运营以为改了、其实没保存）。
         const cands = Array.isArray(s.candidates) ? s.candidates.map((x: Any) => ({
           provider: x.provider || '', api_base: x.api_base || '', api_key: x.api_key || '',
           model: x.model || '', weight: num(x.weight ?? 0),
+          rpm: num(x.rpm ?? 0), tpm: num(x.tpm ?? 0),
         })) : []
-        nf[c.key] = { preset: '', provider: c.key, api_base: s.api_base || '', api_key: s.api_key || '', model: s.model || '', weight: num(s.weight ?? 0), candidates: cands }
+        nf[c.key] = { preset: '', provider: c.key, api_base: s.api_base || '', api_key: s.api_key || '', model: s.model || '', weight: num(s.weight ?? 0), rpm: num(s.rpm ?? 0), tpm: num(s.tpm ?? 0), candidates: cands }
       }
       setStForm(nf)
     }
@@ -163,11 +166,14 @@ export function ModelsP() {
       void preset
       // weight 必须是数字（原生 number input 回字符串），否则落库成字符串会让引擎按权重排序时失准；
       // candidates 整段全量回传（后端按位置对齐旧 key 做掩码回填），逐条同样做数字归一化
+      // ★ 方案 B2：rpm/tpm 与 weight 一样必须 Number 化后带上（原生 number input 回字符串，
+      //   漏了它就会被后端当作"未声明"=0，等于运营填了配额却没生效）。
       const cands = Array.isArray(rest.candidates) ? rest.candidates.map((x: Any) => ({
         provider: String(x.provider || ''), api_base: String(x.api_base || ''),
         api_key: String(x.api_key || ''), model: String(x.model || ''), weight: Number(x.weight ?? 0),
+        rpm: Number(x.rpm ?? 0), tpm: Number(x.tpm ?? 0),
       })) : []
-      payload[c.key] = { ...rest, weight: Number(rest.weight ?? 0), candidates: cands }
+      payload[c.key] = { ...rest, weight: Number(rest.weight ?? 0), rpm: Number(rest.rpm ?? 0), tpm: Number(rest.tpm ?? 0), candidates: cands }
     }
     const r = await stageModelsSave(payload as never)
     if (!r.success) { toastError(r.message); return }
@@ -297,6 +303,9 @@ export function ModelsP() {
           <form onSubmit={(e) => e.preventDefault()}><Field label={t('models.apiKey')}><input className="lc-input" type="password" autoComplete="new-password" value={String(stForm[st.key]?.api_key ?? '')} onChange={(e) => setStForm({ ...stForm, [st.key]: { ...stForm[st.key], api_key: e.target.value } })} placeholder={t('models.stageApiKeyPlaceholder' as never)} /></Field></form>
           <Field label={t('models.modelName')}><input className="lc-input" value={String(stForm[st.key]?.model ?? '')} onChange={(e) => setStForm({ ...stForm, [st.key]: { ...stForm[st.key], model: e.target.value } })} placeholder={t('models.stageModelPlaceholder' as never)} /></Field>
           <Field label={t('models.weightPlaceholder')}><input className="lc-input" type="number" value={num(stForm[st.key]?.weight ?? 0)} onChange={(e) => setStForm({ ...stForm, [st.key]: { ...stForm[st.key], weight: Number(e.target.value) } })} style={{ maxWidth: 160 }} /></Field>
+          {/* ★ 方案 B2/B3：主档配额声明（0=未声明）。主档优先于候选生效，运营在卡面填的就是本档口径。 */}
+          <Field label={t('models.rpmHint' as never)}><input className="lc-input" type="number" min={0} value={num(stForm[st.key]?.rpm ?? 0)} onChange={(e) => setStForm({ ...stForm, [st.key]: { ...stForm[st.key], rpm: Number(e.target.value) } })} placeholder={t('models.rpmHint' as never)} style={{ maxWidth: 160 }} /></Field>
+          <Field label={t('models.tpmHint' as never)}><input className="lc-input" type="number" min={0} value={num(stForm[st.key]?.tpm ?? 0)} onChange={(e) => setStForm({ ...stForm, [st.key]: { ...stForm[st.key], tpm: Number(e.target.value) } })} placeholder={t('models.tpmHint' as never)} style={{ maxWidth: 160 }} /></Field>
 
           {/* 阶段内备用模型：主模型失败时按 weight 从高到低切换；没有备用行时保持旧的单模型行为。
               每行 onChange 都先浅拷该阶段对象、再拷 candidates 数组、最后替换下标 —— React 靠引用变化
@@ -310,12 +319,14 @@ export function ModelsP() {
                 <input className="lc-input" type="password" autoComplete="new-password" value={String(c.api_key || '')} onChange={(e) => { const st0 = { ...stForm[st.key] }; const cs = [...(st0.candidates || [])]; cs[ci] = { ...cs[ci], api_key: e.target.value }; st0.candidates = cs; setStForm({ ...stForm, [st.key]: st0 }) }} placeholder={t('models.stageApiKeyPlaceholder' as never)} style={{ flex: 1 }} />
                 <input className="lc-input" value={String(c.model || '')} onChange={(e) => { const st0 = { ...stForm[st.key] }; const cs = [...(st0.candidates || [])]; cs[ci] = { ...cs[ci], model: e.target.value }; st0.candidates = cs; setStForm({ ...stForm, [st.key]: st0 }) }} placeholder={t('models.stageModelPlaceholder' as never)} style={{ flex: 1 }} />
                 <input className="lc-input" type="number" value={num(c.weight ?? 0)} onChange={(e) => { const st0 = { ...stForm[st.key] }; const cs = [...(st0.candidates || [])]; cs[ci] = { ...cs[ci], weight: Number(e.target.value) }; st0.candidates = cs; setStForm({ ...stForm, [st.key]: st0 }) }} placeholder={t('models.weightPlaceholder')} style={{ width: 90 }} />
+                <input className="lc-input" type="number" min={0} value={num(c.rpm ?? 0)} onChange={(e) => { const st0 = { ...stForm[st.key] }; const cs = [...(st0.candidates || [])]; cs[ci] = { ...cs[ci], rpm: Number(e.target.value) }; st0.candidates = cs; setStForm({ ...stForm, [st.key]: st0 }) }} placeholder={t('models.rpmHint' as never)} style={{ width: 110 }} />
+                <input className="lc-input" type="number" min={0} value={num(c.tpm ?? 0)} onChange={(e) => { const st0 = { ...stForm[st.key] }; const cs = [...(st0.candidates || [])]; cs[ci] = { ...cs[ci], tpm: Number(e.target.value) }; st0.candidates = cs; setStForm({ ...stForm, [st.key]: st0 }) }} placeholder={t('models.tpmHint' as never)} style={{ width: 120 }} />
                 <Link tone="danger" onClick={() => { const st0 = { ...stForm[st.key] }; st0.candidates = (st0.candidates || []).filter((_: Any, j: number) => j !== ci); setStForm({ ...stForm, [st.key]: st0 }) }}>{t('models.delete')}</Link>
               </div>
             </div>
           ))}
           <div style={{ marginTop: 8 }}>
-            <Button variant="secondary" size="sm" onClick={() => { const st0 = { ...stForm[st.key] }; st0.candidates = [...(st0.candidates || []), { provider: '', api_base: '', api_key: '', model: '', weight: 0 }]; setStForm({ ...stForm, [st.key]: st0 }) }}>{t('models.addStageFallback')}</Button>
+            <Button variant="secondary" size="sm" onClick={() => { const st0 = { ...stForm[st.key] }; st0.candidates = [...(st0.candidates || []), { provider: '', api_base: '', api_key: '', model: '', weight: 0, rpm: 0, tpm: 0 }]; setStForm({ ...stForm, [st.key]: st0 }) }}>{t('models.addStageFallback')}</Button>
             <span style={{ fontSize: 14, color: 'var(--adm-hint)', marginLeft: 8 }}>{t('models.stageFallbackHint')}</span>
           </div>
         </Panel>

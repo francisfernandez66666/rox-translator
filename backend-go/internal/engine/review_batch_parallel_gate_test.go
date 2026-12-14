@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"translator/internal/config"
+	"translator/internal/llmsource"
 	"translator/internal/tenant"
 )
 
@@ -38,6 +39,7 @@ type reviewParStub struct {
 	failFirst429 int32 // >0：前 N 次直接回 429（测限流退避重拨）
 }
 
+// handler 并行复核假上游：按请求里的编号条数回执，并统计峰值并发。
 func (u *reviewParStub) handler(w http.ResponseWriter, r *http.Request) {
 	cur := u.inflight.Add(1)
 	defer u.inflight.Add(-1)
@@ -96,6 +98,14 @@ func reviewParEngine(t *testing.T, u *reviewParStub) *Engine {
 	cfg.ModelRoutes = nil // 阶段路由置空：否则 resolveStageModel 会用真实供应商基址（测试打 401）
 	config.C = cfg
 	t.Cleanup(func() { config.C = old })
+
+	// ★ P0-5（2026-12-13）：llmsource 的 live 快照是**进程级单例**，本包前序用例（或失败分支）
+	//   可能已灌入真实供应商基址；TTL 内懒探不会重读库，复核腿就会绕过假上游打 401、
+	//   拿回 `reason!=""` 而保留原译文——表现是「第 1 段未被复核回执覆盖」的偶发红。
+	//   这里显式清零快照并在收尾再清一次，防跨用例串状态（根因那层已由 newTestStore 的
+	//   具名 shared-cache DSN 承担，本层是隔离兜底）。
+	llmsource.ResetForTest()
+	t.Cleanup(llmsource.ResetForTest)
 
 	e := NewEngine(cfg, nil, nil, nil)
 	e.St = newTestStore(t)

@@ -1021,6 +1021,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	// 结构腿读数一次取齐（内部有 TTL 缓存，但同一份响应里没必要拨两次）。
 	structureWord, structureEngine := fileproc.StructureHealthWord(r.Context())
+	// ★ 2026-12-13 工单152 F1/F2：上游凭证**可用性**探针。
+	//   只读缓存（首次/过期时后台异步探，本次照常返回），绝不阻塞本端点——
+	//   健康面自己因为探上游而变慢，会让看门狗把「上游慢」读成「本机挂了」。
+	keyProbeWord, keyProbeCheckedAt := s.llmKeyProbeState(r.Context())
 	writeJSON(w, 200, map[string]interface{}{
 		"status":  "ok",
 		"version": probeVersion,
@@ -1031,6 +1035,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		//   口径与 dispatch 那一组完全一致：**只出状态词**（ok / placeholder），
 		//   绝不出 Key 片段、供应商域名或任何可定位坐标（本端点匿名可达）。
 		"llm_global_key": s.llmGlobalKeyState(r.Context()),
+		// ★ 2026-12-13 工单152 F1/F2：凭证**可用性**（ok/invalid/unreachable/unknown）与探测时刻。
+		//   与上面 llm_global_key 语义分开：那一格答「这把 Key 是不是启动期生成的占位串」（来源锚点，
+		//   现网事故里它一直回 ok 而 Key 已死两天），这一格答「它此刻还能不能用」。
+		//   新鲜度必须可读：`llm_key_probe_checked_at` 是 Unix 秒，0＝从未探过——
+		//   没有它，「两天前的 ok」与「刚探的 ok」在屏幕上完全同形（L3 D1 判据就靠这一格）。
+		//   同 #42 口径：只出状态词与时间戳，绝不出 base/model/Key/长度。
+		"llm_key_probe":            keyProbeWord,
+		"llm_key_probe_checked_at": keyProbeCheckedAt,
 		// ★ 2026-09-03 云端诊断：暴露核心模块初始化状态——
 		//   任一项 false 即对应模块未就绪（登录/翻译/租户接口会 500「平台存储未初始化」）。
 		"store_ready":  s.Store != nil,

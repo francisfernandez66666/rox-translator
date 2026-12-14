@@ -26,7 +26,10 @@
 //
 // 豁免口径（刻意的，别误伤）：`/assist-api/*` 那一条 CSP 是给挂件 iframe 的，不需要
 // WASM/朗读能力——判据按「行内是否含 /assist-api/*」把它排除，且要求射程非空（防止
-// 豁免把整条锁吃空）。演示站生成脚本没有 CSP 段，只对它跑 Permissions-Policy 那一腿。
+// 豁免把整条锁吃空）。
+// ★ 2026-12-13 F-02：**演示站生成脚本（scripts/bootstrap-demo.sh）本批补上了严格 CSP**，
+// 自此它也跑 L3–L10 全档（此前它零 CSP，只跑 Permissions-Policy 那一腿——那正是报告 F-02
+// 的口径：演示站 conf 的唯一事实源没写，线上自然也没有）。
 //
 // 判据先剥整行注释：这几份配置里解释本次修法的注释**本身就写着**被断言的形态字面量
 // （负向锁被说明注释误伤是本仓反复踩过的一族）。本文件只读仓库文本，绝不碰现网。
@@ -185,8 +188,14 @@ func caddySecurityWiring(rel, content string) []string {
 	if ppSeen == 0 {
 		problems = append(problems, rel+": 一条 Permissions-Policy 都没读到（射程不足，锚点漂了）⇒ 闸门已失效")
 	}
-	if strictCSPSeen == 0 && strings.Contains(content, secCSPHeader) {
-		problems = append(problems, rel+": 有 CSP 但非挂件的严格 CSP 一条都没命中（射程不足，锚点漂了）⇒ 闸门已失效")
+	// ★ F-02（2026-12-13）：**每个射程内的文件都必须有严格 CSP**。
+	//   旧形态写的是 `strictCSPSeen == 0 && strings.Contains(content, secCSPHeader)`
+	//   ⇒ 把整段 CSP 从某个文件里删掉时，那个文件就被当成"本来没有 CSP"，静默跳过——
+	//   演示站 conf 的唯一事实源缺 CSP、线上自然也没有，正是报告 F-02 的形态。
+	//   现在三段（主站 conf / 租户品牌域 conf / bootstrap-demo.sh 生成脚本）都已就位，
+	//   缺任一份都必须红（"这份不该有 CSP"不是可选项，要豁免就写进这里并说明理由）。
+	if strictCSPSeen == 0 {
+		problems = append(problems, rel+": 一条严格 CSP 都没有（F-02 演示站形态）⇒ 该站整个没有 CSP 兜底")
 	}
 	return problems
 }

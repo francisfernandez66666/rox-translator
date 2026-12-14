@@ -815,6 +815,14 @@ func PostProcessTranslation(text, langCode string) string {
 			"lang", langCode, "latin_words", maxLatinWordRun(text), "raw", clipRunes(text, 80))
 		text = stripped
 	}
+	// ★ F-05 B（2026-12-13）：续翻提示词尾巴的**极窄兜底**（治标，防漏网）。
+	//   主剥离在 autoCompleteTranslation 的 mergeContinuation **之前**（A 腿）；
+	//   这里与 A 共用同一个 stripContinuationPromptEcho 实现——两处各写一份闭集，
+	//   下次改判据必然只改一处，另一处继续把「继续翻译：」交付给客户（AGENTS §一·5 多把尺子）。
+	if cleaned := stripContinuationPromptEcho(text); cleaned != text {
+		recordPurityAction(langCode, "prompt_echo_stripped")
+		text = cleaned
+	}
 	return strings.TrimSpace(text)
 }
 
@@ -952,6 +960,78 @@ func DetectSourceLang(text string) string {
 		return "en"
 	}
 	return bestCode
+}
+
+// ============ 续翻提示词回显剥离（★ F-05，2026-12-13） ============
+//
+// 背景（现网载荷）：`translations.zh = "早上好，会议九点开始。\n\n继续翻译："`——
+// autoCompleteTranslation 把续翻提示词随续翻载荷一起发上去，模型在 content 里
+// **回吐了提示词尾巴**，mergeContinuation 把它当正文拼进交付译文。
+//
+// 判据刻意收成**已知尾巴闭集**（不是"含继续翻译就砍"）：
+//   - 只认**独立尾行**（最后一个非空行），且该行是「继续翻译：」／「继续翻译:」
+//     （全/半角冒号两态）或形如「继续翻译：<极短片段>」；
+//   - 片段长度 ≤12 字符且不带句读——带句读更像正文，宁可留着也不误杀；
+//   - **绝不清空整段正文**：正文还有内容就只丢尾行；整段只有提示词 ⇒ 返回空串
+//     （由 A 腿判废、不走 merge，随后交给全量重翻）。
+//
+// 幂等：重复剥到不再变化为止（模型可能把提示词回吐两遍），测试逐条钉住。
+const continuationPromptMarker = "继续翻译"
+
+// stripContinuationPromptEcho 剥掉译文尾部的续翻提示词回显行（幂等）。
+// 与 PostProcessTranslation 的 B 腿共用这一份实现，禁止在调用方另写闭集。
+func stripContinuationPromptEcho(text string) string {
+	if text == "" {
+		return ""
+	}
+	for {
+		next := stripContinuationPromptTailOnce(text)
+		if next == text {
+			return text
+		}
+		text = next
+	}
+}
+
+// stripContinuationPromptTailOnce 剥一层（供 stripContinuationPromptEcho 循环）。
+// 末行不是提示词回显时**原样返回**（连尾随空白都不动），保证 f(x)==x 这条幂等腿成立。
+func stripContinuationPromptTailOnce(text string) string {
+	trimmed := strings.TrimRight(text, " \t\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	idx := strings.LastIndexByte(trimmed, '\n')
+	last := strings.TrimSpace(trimmed[idx+1:])
+	if !isContinuationPromptLine(last) {
+		return text
+	}
+	if idx < 0 {
+		// 整段就是那一行提示词：返回空串交 A 腿判废，绝不把它塞进正文。
+		return ""
+	}
+	return strings.TrimRight(trimmed[:idx], " \t\r\n")
+}
+
+// isContinuationPromptLine 判定一行是不是续翻提示词回显（闭集，见上方说明）。
+func isContinuationPromptLine(line string) bool {
+	if !strings.HasPrefix(line, continuationPromptMarker) {
+		return false
+	}
+	rest := line[len(continuationPromptMarker):]
+	var tail string
+	switch {
+	case strings.HasPrefix(rest, "："):
+		tail = strings.TrimSpace(rest[len("："):])
+	case strings.HasPrefix(rest, ":"):
+		tail = strings.TrimSpace(rest[1:])
+	default:
+		return false
+	}
+	if len([]rune(tail)) > 12 {
+		return false
+	}
+	// 带句读的片段更像正文（如「继续翻译：见下文说明。」），不剥。
+	return !strings.ContainsAny(tail, "。！？.!?；;")
 }
 
 // HasCJK 是否含中文

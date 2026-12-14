@@ -13,8 +13,10 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,9 @@ import (
 	"translator/internal/config"
 	"translator/internal/store"
 )
+
+// modelsTestDBSeq 给共享缓存内存库起唯一名字（同包多个测试并行/串行各用一块库）。
+var modelsTestDBSeq atomic.Int64
 
 // newModelsSaveServer 内存 SQLite + 平台超管 JWT（同 superadmin scope 测试构造模式）。
 func newModelsSaveServer(t *testing.T) (*Server, string) {
@@ -37,7 +42,12 @@ func newModelsSaveServer(t *testing.T) (*Server, string) {
 	config.C = config.Default()
 	config.C.DatabaseDriver = "sqlite"
 	t.Cleanup(func() { config.C = oldCfg })
-	db, err := sql.Open("sqlite", ":memory:")
+	// ★ 具名 shared-cache 内存库，不用裸 ":memory:"（AGENTS §一「测试卫生」那一族）：
+	//   裸 DSN 是「每个连接一个库」——store.New 的迁移落在连接 A、后续 SELECT 落到连接 B 时
+	//   会读到 no such table（engine 侧同族 flake 已实证，见 stagemodel_test.go）。
+	//   具名 + cache=shared 让同一进程内所有连接看到同一块内存库，且名字带序号互不干扰。
+	dsn := fmt.Sprintf("file:api_models_test_%d?mode=memory&cache=shared", modelsTestDBSeq.Add(1))
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("打开内存数据库失败: %v", err)
 	}

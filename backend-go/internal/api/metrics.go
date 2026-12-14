@@ -273,6 +273,15 @@ func (s *Server) metricsText() string {
 		sb.WriteString(fmt.Sprintf("translator_adaptive_wait_ms_total %d\n", st.WaitMs))
 		sb.WriteString("# HELP translator_adaptive_wait_total 按域调速真等待次数\n# TYPE translator_adaptive_wait_total counter\n")
 		sb.WriteString(fmt.Sprintf("translator_adaptive_wait_total %d\n", st.WaitCount))
+		// ★ 方案 A5/L4（2026-12-13）：当前有状态的域数（瞬时 gauge，出的是计数不是域内细节）。
+		sb.WriteString("# HELP translator_adaptive_domains 当前有状态的调速域数\n# TYPE translator_adaptive_domains gauge\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_domains %d\n", st.Domains))
+		// ★ 方案 L4：401/403 凭证失效累计次数（不调速，只观测——这是"Key 死了"的看板读数）。
+		sb.WriteString("# HELP translator_adaptive_auth_failures_total 凭证失效(401/403)观测次数（不调速）\n# TYPE translator_adaptive_auth_failures_total counter\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_auth_failures_total %d\n", st.AuthFailures))
+		// ★ 方案 C：TPM 预算拦截次数（声明了 tpm 且窗口内超额时不发请求）。
+		sb.WriteString("# HELP translator_adaptive_tpm_blocked_total TPM 预算拦截次数\n# TYPE translator_adaptive_tpm_blocked_total counter\n")
+		sb.WriteString(fmt.Sprintf("translator_adaptive_tpm_blocked_total %d\n", st.TpmBlocked))
 	}
 
 	// ★ B1（2026-09-19 流式与性能增强方案）：prompt 缓存命中 + 流式 TTFT 观测。
@@ -337,7 +346,7 @@ func (s *Server) metricsText() string {
 
 	// ★ 0AR 第 8 波（㊶）：译文脚本纯度腿的观测计数（按语种×动作）。
 	// 有了这两档计数，"上游又在往译文里拼回译"才是一个问得出来的事实，而不是等客户截图。
-	sb.WriteString("# HELP translator_translation_purity_total 译文脚本纯度腿动作总数（按语种×动作：review_rejected/review_batch_rejected/tail_stripped）\n# TYPE translator_translation_purity_total counter\n")
+	sb.WriteString("# HELP translator_translation_purity_total 译文脚本纯度腿动作总数（按语种×动作：review_rejected/review_batch_rejected/tail_stripped/prompt_echo_stripped）\n# TYPE translator_translation_purity_total counter\n")
 	{
 		pur := engine.PuritySnapshot()
 		keys := make([]string, 0, len(pur))

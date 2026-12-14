@@ -55,6 +55,12 @@ const (
 	//	它承诺「现在不行、等一下再试有意义」，与 500 的「我们这边出错了」语义分开。
 	//
 	ErrServiceUnavailable ErrorCode = "SERVICE_UNAVAILABLE"
+	// ErrUpstreamCredentialInvalid 上游模型凭证**确定无效**（探针仅 401/403 判定），建单预检拒单（503）。
+	// ★ F3（2026-12-13 工单152）：这一档答的是「平台自己的上游依赖坏了」，不是「你的请求有问题」，
+	// 也不是「你没有权限」——所以必须 503（同 ErrServiceUnavailable 一档），**禁止**落 400/403。
+	// 用 400 会让客户去改载荷、用 403 会让客户去查权限，两个方向都把平台故障说成客户的问题，
+	// 而真凶（换 Key）反而没人去看。message 由调用点给出（不写死 401/403：探针只存状态词）。
+	ErrUpstreamCredentialInvalid ErrorCode = "UPSTREAM_CREDENTIAL_INVALID"
 	// ErrPayChannelUnavailable 收款渠道未就绪（503，★ F-64① 批 I-7）。
 	// 覆盖两类同族事实：①渠道资质/凭据未配置或渠道被管理台停用、下单失败；
 	// ②静态收款码根本没上传图片。两者客户侧动作一致（换渠道或稍后再试），
@@ -271,7 +277,7 @@ func (e *APIError) HTTPStatus() int {
 		return http.StatusMethodNotAllowed
 	case ErrUpstreamUnavailable:
 		return http.StatusBadGateway
-	case ErrServiceUnavailable, ErrPayChannelUnavailable:
+	case ErrServiceUnavailable, ErrUpstreamCredentialInvalid, ErrPayChannelUnavailable:
 		// ★ F-64①（批 I-7）：503 档（依赖未就绪 / 收款能力未就绪）——语义是「等一会儿或换条路再试」，
 		// 与 500（本进程出错）和 400（你请求本身写错了）都不同。
 		// 附带一层现实考量：Cloudflare 的 Error Pages 明确**不作用于 500/501/503/505**

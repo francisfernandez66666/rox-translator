@@ -54,6 +54,9 @@ export const zh: Record<string, string> = {
   'models.addStageFallback': '+ 添加备用模型',
   'models.stageFallbackHint': '主模型失败时按权重从高到低切换备用；权重留空视为 0',
   'models.stageFallbackLabel': '备用模型',
+  // ★ 方案 B2（2026-12-13 工单152）：阶段模型配额声明。0=未声明（真实档位，不是"填错"）。
+  'models.rpmHint': '每分钟请求数（0=未声明）',
+  'models.tpmHint': '每分钟 Token 数（0=未声明）',
   'models.saveStages': '保存分阶段模型',
   'models.savedStages': '分阶段模型已保存并生效',
   'models.stageActive': '已配置 {count} 个阶段独立模型',
@@ -130,6 +133,9 @@ export const en: Record<string, string> = {
   'models.addStageFallback': '+ Add fallback model',
   'models.stageFallbackHint': 'When the primary fails, switch to fallbacks by weight (high to low); blank weight means 0',
   'models.stageFallbackLabel': 'Fallback',
+  // ★ 方案 B2：stage-model quota declarations. 0 = undeclared (a real tier, not an error).
+  'models.rpmHint': 'Requests/min (0 = undeclared)',
+  'models.tpmHint': 'Tokens/min (0 = undeclared)',
   'models.saveStages': 'Save Stage Models',
   'models.savedStages': 'Stage models saved and applied',
   'models.stageActive': '{count} stage(s) with independent model',

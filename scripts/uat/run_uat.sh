@@ -7,6 +7,7 @@
 #   3. 以全新临时库启动后端（固定超管密码 + 关闭 watchdog 自杀探活）
 #   4. 放宽注册防刷 + 开启强制计费 + mock 支付（system_config 直写，等价控制台配置）
 #   4b. 构建并启动 assist-server（AI 助手独立服务，T52 代理链路用同源上游）
+#   4c. 日额度墙抬高到不可达档（★ P0-6 路线 A：只抬墙、不动计数器），§6.96 原样交还
 #   5. 运行后端 API 全链路断言（api_uat.sh）
 #   6. 运行前端像素级 UAT（pixel_uat.spec.ts，Playwright 截图）
 #   7. 输出汇总与耗时
@@ -223,6 +224,8 @@ ADMIN_INIT_PASSWORD=$ADMIN_INIT_PASSWORD SELFCHECK_URL="${BASE_URL}/status" \
   ASSIST_DB="$WORK/assist.db" \
   ONLINE_API_BASE="http://127.0.0.1:${MOCK_LLM_PORT}/v1" ONLINE_API_KEY=mock-key ONLINE_MODEL=mock-llm \
   LLM_CONFIG_RELOAD_TTL_SEC=0 \
+  LLM_KEY_PROBE_TTL_SEC=1 \
+  ADAPTIVE_RATE_LIMIT=0 \
   USER_DATA_DIR="$WORK/udata" \
   SYSTEM_CONFIG_CACHE_TTL_SEC=0 \
   nohup "$WORK/uat-server" -addr "127.0.0.1:${UAT_PORT}" -frontend frontend-react/dist -kbdb "$WORK/dev.db" \
@@ -258,6 +261,107 @@ dbcfg usdt_chains trc20
 dbcfg usdt_rate_fen_per_usdt 720
 dbcfg usdt_addr_trc20 T4BJRYfnu29GPWdksz7EMUbiqx5CKSZgov
 dbcfg usdt_confirmations_trc20 1
+
+# ---------- 4c. 日额度墙抬高（★ 2026-12-13 P0-6：用户拍板的路线 A） ----------
+# 为什么必须在这里做：本矩阵里有多段"大用量"腿（重建索引、批量翻译、语音/图片演练）会真的把
+#   演练租户的「今日已用」累计压过产品默认日限额（20000），后面的段一律先撞
+#   「已达到今日用量上限」——红的是**累计前提**，不是那几段要测的东西（同 AGENTS §一·10
+#   「UAT 矩阵必须把防薅档开大」那一族）。处置有两路：清 usage_daily 计数器 / 抬高额度墙；
+#   用户拍板路线 A＝**抬墙、不动计数器**（计数器是账本证据，且某些段就在断言它）。
+# ★ 抬到 100000000 而**绝不能抬成 0**：billing/quota 的 CheckDailyQuota 把 maxDaily<=0 读成
+#   「不限」——那是另一种语义（等于把墙拆掉，矩阵里再也测不到越界档），与本条"抬高"不是一件事。
+# ★ 两只桶都要抬，缺一只仍会被另一只拦住：
+#   ① ops_policy.limits.default_max_daily_tokens —— 新注册租户继承的平台默认；
+#   ② tenants.permissions.max_daily_tokens      —— 存量租户各自的行级覆盖。
+#   写②必须用**数值 JSON**：dbjsonset 把值当字符串写（"100000000"），而 tenants.permissions 的
+#   Perms 反序列化对字符串型数值会失败 ⇒ 读回零值 ⇒ 反而变成"不限"，整体静默走样。
+# ★ 时序：§5 才会注册 uatuser_a/uatuser_b（继承①），且 §5 内就有大用量段 ⇒ 抬墙必须排在 §5 之前；
+#   而此刻库里只有 tenant.go 种下的 rox 租户（permissions='{}'），②的循环会把它一起抬上去。
+# ★ 交还：快照原值（ops_policy **行是否存在** ＋ 每个租户的 permissions 原串）落 $WORK，
+#   在 §7 汇总/退出判定**之前**无条件还原，并挂 EXIT trap 兜住中途 exit 的路径——
+#   否则下一次跑在同一份库上会看到被抬高的墙，读起来像"产品额度配置被人改过"。
+DAILY_WALL_CEILING=100000000
+DW_OPS_ROWS=$(dbq "SELECT COUNT(1) FROM system_config WHERE key='ops_policy'" | tr -d '[:space:]') \
+  || { echo "FATAL|P0-6 读取 ops_policy 存在性失败（快照取不到就不许改库）"; exit 1; }
+DW_OPS_OLD=""
+if [ "${DW_OPS_ROWS:-0}" != "0" ]; then
+  # 原样保存（含空串形态）：空串行存在与"行不存在"是两种状态，还原时必须各回各位。
+  DW_OPS_OLD=$(dbq "SELECT value FROM system_config WHERE key='ops_policy'") \
+    || { echo "FATAL|P0-6 读取 ops_policy 原值失败（快照取不到就不许改库）"; exit 1; }
+fi
+DW_TENANTS_BAK="$WORK/daily_wall_tenant_perms.bak"
+: > "$DW_TENANTS_BAK"
+DW_DONE=0
+restore_daily_walls(){
+  [ "${DW_DONE:-0}" = "1" ] && return 0
+  DW_DONE=1
+  if [ "${DW_OPS_ROWS:-0}" = "0" ]; then
+    dbq "DELETE FROM system_config WHERE key='ops_policy'" >/dev/null 2>&1 || true
+  else
+    local sql_old=${DW_OPS_OLD//\'/\'\'}
+    dbcfg ops_policy "$sql_old" >/dev/null 2>&1 || true
+  fi
+  local rid rperms sql_r
+  while IFS=$'\t' read -r rid rperms; do
+    [ -n "${rid}" ] || continue
+    sql_r=${rperms//\'/\'\'}
+    dbq "UPDATE tenants SET permissions='$sql_r' WHERE id=$rid" >/dev/null 2>&1 || true
+  done < "$DW_TENANTS_BAK"
+}
+trap restore_daily_walls EXIT
+if [ "${DW_OPS_ROWS:-0}" = "0" ]; then
+  DW_OPS_NEW=$(python3 -c 'import json,sys
+print(json.dumps({"limits":{"default_max_daily_tokens":int(sys.argv[1])}},separators=(",",":")))' "$DAILY_WALL_CEILING") \
+    || { echo "FATAL|P0-6 生成 ops_policy 默认档失败"; exit 1; }
+else
+  DW_OPS_NEW=$(printf '%s' "$DW_OPS_OLD" | python3 -c 'import json,sys
+ceil=int(sys.argv[1])
+raw=sys.stdin.read().strip()
+if not raw:
+    d={}
+else:
+    try:
+        d=json.loads(raw)
+    except Exception as e:
+        sys.stderr.write("ops_policy 现值不是合法 JSON，拒绝改写（%s）\n"%e); sys.exit(2)
+if not isinstance(d,dict):
+    sys.stderr.write("ops_policy 现值不是 JSON 对象，拒绝改写\n"); sys.exit(2)
+lim=d.get("limits")
+if not isinstance(lim,dict):
+    lim={}
+lim["default_max_daily_tokens"]=ceil
+d["limits"]=lim
+sys.stdout.write(json.dumps(d,ensure_ascii=False,separators=(",",":")))' "$DAILY_WALL_CEILING") \
+    || { echo "FATAL|P0-6 ops_policy 抬高失败（现值非法，未写入任何字节）"; exit 1; }
+fi
+DW_OPS_SQL=${DW_OPS_NEW//\'/\'\'}
+dbcfg ops_policy "$DW_OPS_SQL"
+DW_TIDS=$(dbq "SELECT id FROM tenants ORDER BY id" | tr '\n' ' ') \
+  || { echo "FATAL|P0-6 读取租户清单失败（快照取不到就不许改库）"; exit 1; }
+for DW_TID in $DW_TIDS; do
+  DW_P0=$(dbq "SELECT COALESCE(permissions,'') FROM tenants WHERE id=$DW_TID") \
+    || { echo "FATAL|P0-6 读取租户 $DW_TID 的 permissions 失败（快照取不到就不许改库）"; exit 1; }
+  printf '%s\t%s\n' "$DW_TID" "$DW_P0" >> "$DW_TENANTS_BAK"
+  DW_P1=$(printf '%s' "$DW_P0" | python3 -c 'import json,sys
+ceil=int(sys.argv[1]); tid=sys.argv[2]
+raw=sys.stdin.read().strip()
+if not raw:
+    d={}
+else:
+    try:
+        d=json.loads(raw)
+    except Exception as e:
+        sys.stderr.write("tenants.permissions 现值不是合法 JSON（id=%s），拒绝改写（%s）\n"%(tid,e)); sys.exit(2)
+if not isinstance(d,dict):
+    sys.stderr.write("tenants.permissions 现值不是 JSON 对象（id=%s），拒绝改写\n"%tid); sys.exit(2)
+d["max_daily_tokens"]=ceil
+sys.stdout.write(json.dumps(d,ensure_ascii=False,separators=(",",":")))' "$DAILY_WALL_CEILING" "$DW_TID") \
+    || { echo "FATAL|P0-6 租户 $DW_TID 的 permissions 抬高失败（现值非法，未写入任何字节）"; exit 1; }
+  DW_P1_SQL=${DW_P1//\'/\'\'}
+  dbq "UPDATE tenants SET permissions='$DW_P1_SQL' WHERE id=$DW_TID" >/dev/null \
+    || { echo "FATAL|P0-6 租户 $DW_TID 的 permissions 写入失败"; exit 1; }
+done
+log "日额度墙已抬到 ${DAILY_WALL_CEILING}（路线 A：只抬墙不清计数器；快照在 ${DW_TENANTS_BAK}，跑完自动交还）"
 
 # ---------- 5. 后端 API 全链路（A/B 主链路 + T 交易专项，双方言断言层） ----------
 log "===== 后端 API 全链路 UAT ====="
@@ -551,6 +655,11 @@ else
   log "四期收口判据自证 FAIL：$(printf '%s' "$CLOSEOUT_OUT" | tail -3 | tr '\n' ' ')"
   CLOSEOUT_FAIL=1
 fi
+
+# ---------- 6.96 交还日额度墙（★ P0-6 路线 A 的还原腿） ----------
+# 显式在这里调一次（EXIT trap 只是兜中途退出的路径）：§7 的汇总/退出判定之前库必须已回原样，
+# 这样即便断言有红，留下的也只会是"夹具没清干净"，不会是一份被抬高档位的租户配置。
+restore_daily_walls
 
 # ---------- 7. 汇总 ----------
 DUR=$(( $(date +%s) - T0 ))

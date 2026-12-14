@@ -212,7 +212,9 @@ func TestAdaptiveRateWired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(string(reason), "e.adaptiveWaitBefore(ctx, base, model, key, adaptiveReviewDefaultRPM)"); n < 2 {
+	// ★ 方案 B5（2026-12-13）：adaptiveReviewDefaultRPM 由常量改为**方法**（档位三级
+	// env > system_config > 默认 50），源码锚点同步到带 () 的调用形态。
+	if n := strings.Count(string(reason), "e.adaptiveWaitBefore(ctx, base, model, key, e.adaptiveReviewDefaultRPM())"); n < 2 {
 		t.Fatalf("复核腿流式/非流式两支都应按域调速，实得 %d 处", n)
 	}
 	if !strings.Contains(string(reason), "e.adaptiveObserve(ctx, base, model, key, err)") {

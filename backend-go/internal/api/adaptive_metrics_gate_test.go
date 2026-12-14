@@ -33,6 +33,11 @@ func TestAdaptiveMetricsExported(t *testing.T) {
 		{`translator_adaptive_rate_limited_total %d\n", st.RateLimited)`, "429 乘性减次数必须读 RateLimited"},
 		{`translator_adaptive_wait_ms_total %d\n", st.WaitMs)`, "真等待毫秒必须读 WaitMs"},
 		{`translator_adaptive_wait_total %d\n", st.WaitCount)`, "真等待次数必须读 WaitCount"},
+		// ★ 工单152 方案 A5/L4：域数（瞬时）与凭证失效/TPM 拦截两个累计量。
+		//   域数是"惩罚到底写进有没有人读的域"唯一可看板化的读数（现网空转时它恒为 0）。
+		{`translator_adaptive_domains %d\n", st.Domains)`, "域数必须读 Domains（A5：域键真建起来了没）"},
+		{`translator_adaptive_auth_failures_total %d\n", st.AuthFailures)`, "凭证失效次数必须读 AuthFailures（L2/L4）"},
+		{`translator_adaptive_tpm_blocked_total %d\n", st.TpmBlocked)`, "TPM 拦截次数必须读 TpmBlocked（C）"},
 	}
 	for _, p := range pairs {
 		if !strings.Contains(src, p.line) {

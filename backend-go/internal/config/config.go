@@ -117,6 +117,8 @@ type StageModel struct {
 	APIKey     string           `json:"api_key"`              // 该阶段主模型 API 密钥（为空继承全局默认密钥；存库为密文）
 	Model      string           `json:"model"`                // 该阶段主模型名（必填才启用该阶段独立模型）
 	Weight     int              `json:"weight"`               // 主档在阶段内的主次（降序）；单模型形态忽略
+	RPM        int              `json:"rpm,omitempty"`        // 该账户每分钟请求配额（0=未声明，同 StageCandidate）
+	TPM        int              `json:"tpm,omitempty"`        // 该账户每分钟 token 配额（0=未声明，同 StageCandidate）
 	Candidates []StageCandidate `json:"candidates,omitempty"` // 阶段内备用模型列表（可选，空=单模型形态）
 }
 

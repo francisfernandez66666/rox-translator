@@ -330,6 +330,7 @@ export const baseEn: Record<string,string> = {
   "tk.mediaNoAsr": "Audio transcription (ASR) is not enabled on this server, so audio files cannot be translated for now.",
   "tk.reinitiate": "Start again",
   "tk.reinitFileHint": "Original settings restored. Please select the source file again before starting.",
+  "tk.rejectReasonTitle": "Reason not delivered: {reason}",
   "tk.gateWarningCount": "This delivery has {n} quality notice(s); some content may have been kept in the source language. Please check the deliverables and start again if needed.",
   'menu.adminConsole': 'Admin Console',
   'menu.backWorkbench': 'Back to Workspace',

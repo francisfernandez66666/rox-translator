@@ -83,6 +83,7 @@ type BrandKnowledge struct {
 type BrandEntry struct {
 	Name        string `json:"name"`                   // 源文写法，如 ROX LEAD-AI
 	Canonical   string `json:"canonical"`              // 知识库规定写法
+	Lang        string `json:"lang,omitempty"`         // ★ J1：语言码（空=语言无关基线，对全部目标语生效）
 	SourceLine  int    `json:"source_line"`            // 原文出现行号，便于回归定位
 	He3Observed string `json:"he3_observed,omitempty"` // he-3 基线中的实际写法
 	Note        string `json:"note,omitempty"`

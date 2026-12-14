@@ -14,11 +14,16 @@
 //
 // 纯内存、请求级共享（进程单例由调用方持有），不引入跨实例状态——调速是本机并发控制，
 // 跨实例由上游配额与既有日计数负责。锁内只做常数时间算术，不持锁等待。
+//
+// ★ 2026-12-13 工单152 批（方案 C/D/L）：新增 TPM 滚动窗口、域级并发闸、429 惩罚起点与
+// jitter、凭证失效观测档；并引入 Config.Now 时钟注入缝——AIMD 是时间驱动的，用真实
+// time.Sleep 写断言等于把用例变成 flaky（方案 D 批「时钟注入缝缺口」）。
 // ============================================
 package adaptive
 
 import (
 	"context"
+	"math/rand"
 	"os"
 	"strconv"
 	"strings"
@@ -34,6 +39,8 @@ type Domain struct {
 }
 
 // Key 稳定字符串键（供 map 与日志）。
+// ★ 方案 A：域键保持原样（Endpoint|Model|KeyFP），只要求进来的 Endpoint 已被归一
+// （由 engine.adaptiveDomainFromStatus 统一处理）。
 func (d Domain) Key() string { return d.Endpoint + "|" + d.Model + "|" + d.KeyFP }
 
 // Config 控制器参数；零值字段走默认值。
@@ -42,12 +49,29 @@ type Config struct {
 	MaxInterval time.Duration // 最大退避间隔（默认 5s）
 	AddStep     time.Duration // 成功加性恢复步长（默认 10ms）
 	MulFactor   float64       // 失败乘性减因子（默认 2.0）
+
+	// ★ 方案 D：时间驱动控制器必须可注入时钟，否则断言只能用真实 Sleep（flaky）。
+	// nil ⇒ 生产用 time.Now，行为逐字等价。
+	Now func() time.Time
+
+	// ★ 方案 D1：首次 429（无 Retry-After）的惩罚起点。
+	// 旧形态 iv<=0 时取 AddStep(10ms) 再 ×2 ⇒ 首个 429 只退 20ms，要 ~9 次 429 才接近上限。
+	// 0 ⇒ 退回 AddStep（回滚到旧口径）。
+	PenaltyStart time.Duration
+
+	// ★ 方案 D2：next 上的 ±百分比随机抖动，防多实例/多协程在同一毫秒对齐。
+	// 0 ⇒ 不抖（回滚档）。
+	JitterPct int
+
+	// ★ 方案 D3：域级并发上限。0 ⇒ 不限（回滚档）。
+	MaxInflight int
 }
 
 // Controller 进程级 AIMD 控制器集合（并发安全）。
 type Controller struct {
 	mu   sync.Mutex
 	cfg  Config
+	now  func() time.Time
 	next map[string]time.Time     // 域 → 下一次放行时间
 	iv   map[string]time.Duration // 域 → 当前间隔
 	// base 域 → 由声明配额派生出的初始间隔（RPM 下限）。
@@ -55,19 +79,32 @@ type Controller struct {
 	// 悄悄洗成不限速，下一次高峰又整片 429（E2「上限不超过声明配额」的反向）。
 	base map[string]time.Duration
 
+	// ★ 方案 D3：域级在途计数（Acquire/Release 维护）。
+	inflight map[string]int
+
+	// ★ 方案 C：按域滚动 60s 的 token 窗口。只做预算判定与入账，不做阻塞等待
+	// （TPM 窗口最长 60s，睡在里面会把整单拖穿——AGENTS §一·12「等待要能止损」）。
+	tokUsed map[string]int
+	tokWin  map[string]time.Time
+
 	// 进程级观测计数（/metrics 与排障日志共用，不参与调速决策）。
 	// 为什么不落日志单靠日志：429 是突发型，单条日志会被采样丢掉，只有累计量
 	// 能在「限流开始变多」那天被看板看见（口径同 llm 的 prompt_over_threshold）。
-	rateLimited int64 // 429 观测次数（每次乘性减记 1）
-	waitMs      int64 // 真等待毫秒合计
-	waitCount   int64 // 真等待次数
+	rateLimited  int64 // 429 观测次数（每次乘性减记 1）
+	waitMs       int64 // 真等待毫秒合计
+	waitCount    int64 // 真等待次数
+	authFailures int64 // ★ 方案 L2：401/403 凭证失效次数（不调速，只观测）
+	tpmBlocked   int64 // ★ 方案 C：TPM 预算拦截次数
 }
 
-// Stats 自适应调速累计观测（进程级，单调递增）。
+// Stats 自适应调速累计观测（进程级，单调递增；Domains 是瞬时值）。
 type Stats struct {
-	RateLimited int64
-	WaitMs      int64
-	WaitCount   int64
+	RateLimited  int64
+	WaitMs       int64
+	WaitCount    int64
+	Domains      int   // ★ 方案 A5：当前有状态的域数（len(next)）
+	AuthFailures int64 // ★ 方案 L2
+	TpmBlocked   int64 // ★ 方案 C
 }
 
 // Seed 按声明配额给域一个初始间隔（60s / rpm），只在该域还没有状态时生效。
@@ -96,7 +133,7 @@ func (c *Controller) Seed(d Domain, rpm int) {
 	c.iv[k] = iv
 	// 首个请求立即放行；节拍由后续 ObserveSuccess 与 Wait 的预约推进。
 	if _, ok := c.next[k]; !ok {
-		c.next[k] = time.Now()
+		c.next[k] = c.now()
 	}
 }
 
@@ -114,7 +151,35 @@ func New(cfg Config) *Controller {
 	if cfg.MinInterval < 0 {
 		cfg.MinInterval = 0
 	}
-	return &Controller{cfg: cfg, next: map[string]time.Time{}, iv: map[string]time.Duration{}, base: map[string]time.Duration{}}
+	if cfg.PenaltyStart < 0 {
+		cfg.PenaltyStart = 0
+	}
+	if cfg.JitterPct < 0 {
+		cfg.JitterPct = 0
+	}
+	if cfg.JitterPct > 50 {
+		cfg.JitterPct = 50
+	}
+	if cfg.MaxInflight < 0 {
+		cfg.MaxInflight = 0
+	}
+	if cfg.MaxInflight > 16 {
+		cfg.MaxInflight = 16
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Controller{
+		cfg:      cfg,
+		now:      now,
+		next:     map[string]time.Time{},
+		iv:       map[string]time.Duration{},
+		base:     map[string]time.Duration{},
+		inflight: map[string]int{},
+		tokUsed:  map[string]int{},
+		tokWin:   map[string]time.Time{},
+	}
 }
 
 // Enabled 总开关（env ADAPTIVE_RATE_LIMIT，默认开；0/off/false 关闭）。
@@ -142,7 +207,7 @@ func (c *Controller) Wait(ctx context.Context, d Domain) error {
 	when := c.next[k]
 	iv := c.iv[k]
 	if !when.IsZero() {
-		now := time.Now()
+		now := c.now()
 		slot := when
 		if slot.Before(now) {
 			slot = now
@@ -157,7 +222,7 @@ func (c *Controller) Wait(ctx context.Context, d Domain) error {
 	if when.IsZero() {
 		return nil
 	}
-	delay := time.Until(when)
+	delay := when.Sub(c.now())
 	if delay <= 0 {
 		return nil
 	}
@@ -187,7 +252,14 @@ func (c *Controller) Stats() Stats {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Stats{RateLimited: c.rateLimited, WaitMs: c.waitMs, WaitCount: c.waitCount}
+	return Stats{
+		RateLimited:  c.rateLimited,
+		WaitMs:       c.waitMs,
+		WaitCount:    c.waitCount,
+		Domains:      len(c.next),
+		AuthFailures: c.authFailures,
+		TpmBlocked:   c.tpmBlocked,
+	}
 }
 
 // ObserveSuccess 成功一次：间隔加性恢复（interval − AddStep，下限 MinInterval），同时把
@@ -211,10 +283,24 @@ func (c *Controller) ObserveSuccess(d Domain) {
 	}
 	c.iv[k] = iv
 	if iv > 0 {
-		c.next[k] = time.Now().Add(iv)
+		c.next[k] = c.now().Add(iv)
 	} else {
 		delete(c.next, k)
 	}
+}
+
+// ObserveAuthFailure 凭证失效（401/403）：**只累加计数，间隔与下一次放行时间一字不动**。
+//
+// ★ 方案 L2：401 不该被当成"5xx 乘性减"——凭据坏了不会因为退避而恢复，把间隔越推越长
+// 只会让后续请求更慢地撞同一面墙（方向反了）。`isServerError` 仍保留 401（那是多供应商
+// 降级链的判据，见 engine.go degradeErr），调速器这一侧另开一档排在它之前。
+func (c *Controller) ObserveAuthFailure(d Domain) {
+	if c == nil || !Enabled() {
+		return
+	}
+	c.mu.Lock()
+	c.authFailures++
+	c.mu.Unlock()
 }
 
 // ObserveRateLimit 429：乘性减；RetryAfter>0 时直接把放行时间推到 now+RetryAfter。
@@ -229,19 +315,35 @@ func (c *Controller) ObserveRateLimit(d Domain, retryAfter time.Duration) time.D
 	c.rateLimited++
 	iv := c.iv[k]
 	if iv <= 0 {
-		iv = c.cfg.AddStep
+		// ★ 方案 D1：惩罚起点抬档。首次 429 直接跨到 PenaltyStart（默认 500ms），
+		// 而不是 AddStep(10ms)×2=20ms——旧形态要 ~9 次 429 才接近上限。
+		if c.cfg.PenaltyStart > 0 {
+			iv = c.cfg.PenaltyStart
+			if iv > c.cfg.MaxInterval {
+				iv = c.cfg.MaxInterval
+			}
+		} else {
+			// 回滚档（PenaltyStart 未配）逐字保留旧语义：先取 AddStep 再乘性减一次。
+			iv = time.Duration(float64(c.cfg.AddStep) * c.cfg.MulFactor)
+		}
+	} else {
+		next := time.Duration(float64(iv) * c.cfg.MulFactor)
+		if next > c.cfg.MaxInterval {
+			next = c.cfg.MaxInterval
+		}
+		if next < c.cfg.MinInterval {
+			next = c.cfg.MinInterval
+		}
+		iv = next
 	}
-	next := time.Duration(float64(iv) * c.cfg.MulFactor)
-	if next > c.cfg.MaxInterval {
-		next = c.cfg.MaxInterval
+	if iv < c.cfg.MinInterval {
+		iv = c.cfg.MinInterval
 	}
-	if next < c.cfg.MinInterval {
-		next = c.cfg.MinInterval
-	}
-	c.iv[k] = next
-	when := time.Now().Add(next)
+	c.iv[k] = iv
+	// 默认放行时间＝now + 抖动后的间隔。
+	when := c.now().Add(c.jittered(iv))
 	if retryAfter > 0 {
-		when = time.Now().Add(retryAfter)
+		when = c.now().Add(retryAfter)
 		if retryAfter > c.cfg.MaxInterval {
 			c.iv[k] = retryAfter // Retry-After 优先级最高，允许超过 MaxInterval
 		}
@@ -250,9 +352,110 @@ func (c *Controller) ObserveRateLimit(d Domain, retryAfter time.Duration) time.D
 	return c.iv[k]
 }
 
+// jittered 给间隔加 ±JitterPct% 的随机抖动（方案 D2）。
+// 多实例/多协程不共享状态，jitter 是唯一廉价的去同步手段。
+func (c *Controller) jittered(d time.Duration) time.Duration {
+	if d <= 0 || c.cfg.JitterPct <= 0 {
+		return d
+	}
+	pct := float64(c.cfg.JitterPct) / 100.0
+	// rand.Float64()∈[0,1) ⇒ 系数 ∈[1-pct, 1+pct)
+	offset := (rand.Float64()*2 - 1) * pct
+	return time.Duration(float64(d) * (1 + offset))
+}
+
 // ObserveServerError 5xx 与 429 同档乘性减（无 Retry-After）。
 func (c *Controller) ObserveServerError(d Domain) time.Duration {
 	return c.ObserveRateLimit(d, 0)
+}
+
+// AllowTokens ★ 方案 C：按域滚动 60s 的 token 预算判定。
+//
+// 语义：tpm<=0 ⇒ 不闸（未声明，向后兼容）；窗口过期则重置；used+est>tpm 返回 false。
+// 返回 false 时调用方**不发请求**（等价于一次 429，走同一条"跳过/回落"分支）。
+// 不做阻塞等待：TPM 窗口最长 60s，睡在里面会把整单拖穿。
+func (c *Controller) AllowTokens(d Domain, est, tpm int) bool {
+	if c == nil || !Enabled() || tpm <= 0 {
+		return true
+	}
+	if est < 0 {
+		est = 0
+	}
+	k := d.Key()
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if win, ok := c.tokWin[k]; !ok || now.Sub(win) >= time.Minute {
+		c.tokWin[k] = now
+		c.tokUsed[k] = 0
+	}
+	if c.tokUsed[k]+est > tpm {
+		c.tpmBlocked++
+		return false
+	}
+	return true
+}
+
+// ObserveTokens ★ 方案 C：真用量入账（窗口过期则重置后累加）。
+func (c *Controller) ObserveTokens(d Domain, n int) {
+	if c == nil || !Enabled() || n <= 0 {
+		return
+	}
+	k := d.Key()
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if win, ok := c.tokWin[k]; !ok || now.Sub(win) >= time.Minute {
+		c.tokWin[k] = now
+		c.tokUsed[k] = 0
+	}
+	c.tokUsed[k] += n
+}
+
+// TpmUsed 读某域当前窗口已用 token（观测/测试用）。
+func (c *Controller) TpmUsed(d Domain) int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.tokUsed[d.Key()]
+}
+
+// Acquire ★ 方案 D3：域级并发闸。上限 MaxInflight，0=不限。
+// 阻塞等槽时被 ctx 取消即返回错误（不许把退避变成卡死，与 Wait 同一取向）。
+func (c *Controller) Acquire(ctx context.Context, d Domain) error {
+	if c == nil || !Enabled() || c.cfg.MaxInflight <= 0 {
+		return nil
+	}
+	k := d.Key()
+	for {
+		c.mu.Lock()
+		if c.inflight[k] < c.cfg.MaxInflight {
+			c.inflight[k]++
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// Release ★ 方案 D3：释放一个域级并发槽（与 Acquire 必须成对）。
+func (c *Controller) Release(d Domain) {
+	if c == nil || !Enabled() || c.cfg.MaxInflight <= 0 {
+		return
+	}
+	k := d.Key()
+	c.mu.Lock()
+	if c.inflight[k] > 0 {
+		c.inflight[k]--
+	}
+	c.mu.Unlock()
 }
 
 // Reset 清空某域状态（配置热切换/测试用）。
@@ -262,9 +465,13 @@ func (c *Controller) Reset(d Domain) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.next, d.Key())
-	delete(c.iv, d.Key())
-	delete(c.base, d.Key())
+	k := d.Key()
+	delete(c.next, k)
+	delete(c.iv, k)
+	delete(c.base, k)
+	delete(c.inflight, k)
+	delete(c.tokUsed, k)
+	delete(c.tokWin, k)
 }
 
 // IntervalOf 读某域当前间隔（观测/测试用，不持锁等待）。

@@ -115,6 +115,7 @@ func ProperNounCanonicalsForLang(src, lang string) map[string][]string {
 // properNounNames 专名词集合（FID-05 与 glossary 专名条目的交集由 D6 锁钉）。
 var properNounNames = []string{"阿联酋", "欧美", "奇瑞"}
 
+// properNounCanonicalsFor 取某源词在目标语的合法专名写法集合（legacyHe 兼容旧 he 扁平表）。
 func properNounCanonicalsFor(src, lang string, legacyHe bool) map[string][]string {
 	out := make(map[string][]string, len(properNounNames))
 	for _, name := range properNounNames {
@@ -447,7 +448,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 
 		// FID-01：数字集合等价。复用段落级 NumberAudit 的归一化口径，绝不另写一套。
 		srcNum, trNum := normalizeNumberPair(src, tr)
-		if missing, _ := segGate.NumberAudit(srcNum, trNum); len(missing) > 0 {
+		if missing, _ := segGate.NumberAuditLang(srcNum, trNum, lang); len(missing) > 0 {
 			r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
 				Detail: "数字缺失：" + strings.Join(missing, ","), Action: "回填数值"})
 		}
@@ -581,7 +582,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		if i == 191 { // 第 192 行源文 761 被 he-3 改写成 6.1，由 SRC-01 单独判
 			auditTr = strings.ReplaceAll(auditTr, "6.1", "761")
 		}
-		if _, extra := segGate.NumberAudit(auditSrc, auditTr); len(extra) > 0 {
+		if _, extra := segGate.NumberAuditLang(auditSrc, auditTr, lang); len(extra) > 0 {
 			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
 				Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
 		}
@@ -641,7 +642,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		// 先剥标记，避免把结构数字当成"产物丢数"误报（施工实测：本例 missing=[0] 假阳性）。
 		srcForAudit := stripHeadingMarkup(source)
 		prodForAudit := stripHeadingMarkup(productText)
-		if missing, _ := segGate.NumberAudit(srcForAudit, prodForAudit); len(missing) > 0 {
+		if missing, _ := segGate.NumberAuditLang(srcForAudit, prodForAudit, lang); len(missing) > 0 {
 			r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
 				Detail: "交付产物数字未落齐：" + strings.Join(missing, ","), Action: "核对写回链，回填缺失数字"})
 		}
@@ -1109,26 +1110,58 @@ func lineIndex(lines []string, needle string) int {
 }
 
 // missingHeadingNumbers 返回源文有、译文没有的章节编号集合。
+//
+// ★ K1（2026-12-13 工单152）：标题集合只从**源文**抽，译文侧改成「全文是否出现该编号」。
+// 旧形态两侧都用 headingNumber（该判据依赖 `**` 粗体标记），于是
+// `**3\.7 系统接口清单**` → `3.7 System API List`（编号在、粗体被正常译掉）被判
+// 「章节编号缺失」⇒ STR-03 是 P0 ⇒ 整单驳回。
+// 「编号有没有被保留」这个问题的答案不该取决于译文还留不留粗体——
+// 译文侧是否仍是标题是**版式**问题，不是数字保持问题。
+//
+// 反向方向不受影响：译文里真的没有 `3.7` 这个字面量 ⇒ 仍判缺失（K3）。
 func missingHeadingNumbers(source, translation string) []string {
-	srcSet, trSet := map[string]bool{}, map[string]bool{}
+	srcSet := map[string]bool{}
 	for _, l := range strings.Split(source, "\n") {
 		if n := headingNumber(l); n != "" {
 			srcSet[n] = true
 		}
 	}
-	for _, l := range strings.Split(translation, "\n") {
-		if n := headingNumber(l); n != "" {
-			trSet[n] = true
-		}
-	}
+	// 剥掉 Markdown 粗体/斜体标记与转义后再做字面检索：译文可能写成 `**3.7**` 或 `3\.7`。
+	tr := strings.NewReplacer("*", "", "\\", "").Replace(translation)
 	var out []string
 	for n := range srcSet {
-		if !trSet[n] {
+		if !containsHeadingNumber(tr, n) {
 			out = append(out, n)
 		}
 	}
+	// ★ 2026-12-13：编号之间可能互相包含（`3.7` vs `3.71`）。任一更长编号已被更短的
+	// 命中覆盖时不能互相抵消——逐个独立判，只要字面出现就算保留。
 	sort.Strings(out)
 	return out
+}
+
+// containsHeadingNumber 判断 text 中是否出现章节编号 n（字面，带数字边界）。
+// 边界规则：编号左右紧邻的字符都不能是数字，避免 `3.7` 命中 `13.7`／`3.71`。
+// 点号不作左边界限制（`3.7.1` 这类子编号文本里出现父编号属正常阅读形态）。
+func containsHeadingNumber(text, n string) bool {
+	if n == "" || text == "" {
+		return false
+	}
+	for from := 0; from < len(text); {
+		rel := strings.Index(text[from:], n)
+		if rel < 0 {
+			return false
+		}
+		s := from + rel
+		e := s + len(n)
+		leftOK := s == 0 || text[s-1] < '0' || text[s-1] > '9'
+		rightOK := e >= len(text) || text[e] < '0' || text[e] > '9'
+		if leftOK && rightOK {
+			return true
+		}
+		from = s + 1
+	}
+	return false
 }
 
 // LineHits 只跑第 line 行（1 基）的行级断言；整篇项不计。

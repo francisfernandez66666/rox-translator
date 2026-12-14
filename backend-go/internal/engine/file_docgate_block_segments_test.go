@@ -6,6 +6,7 @@
 // 下一次只能靠门禁诊断反推。本测试跑真实 HandleFile 链，钉住两件事：
 //  1. 阻断文案仍逐字不变（客户看到的 reject_reason 口径不许改）；
 //  2. 同一份结果自带 SourceSegments + Translations（不序列化，只供工单落真值表）。
+//
 // ============================================
 package engine
 
@@ -17,6 +18,7 @@ import (
 	"testing"
 )
 
+// TestDocGateBlockResultKeepsFinalSegments 门禁阻断时仍保留逐段真值，供前端对照。
 func TestDocGateBlockResultKeepsFinalSegments(t *testing.T) {
 	// 断掉 DocP0 重译腿，避免桩候选人反复重译拖慢用例；门禁仍按真实 P0 阻断。
 	t.Setenv("DOC_GATE_RESCUE", "0")

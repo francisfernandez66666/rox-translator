@@ -544,7 +544,8 @@ T.update({
 # ★ F-09（2026-09-25 批B）pay.go 渠道互锁新增
 "当前支付模式下不可选择模拟支付渠道": "Mock payment channel is not selectable under the current payment mode",
 # ★ F-42-d（2026-09-25 批C）假 completed 无产物闸新增（UI 下载 + OpenAPI 详情/下载）
-"该工单没有可用译文产物（可能因余额不足或流程中断），请重新发起翻译": "This ticket has no usable translation output (it may have stopped due to insufficient balance or an interrupted pipeline); please start a new translation",
+"本单未产出任何可用交付物（可能因余额不足或流程中断），请重新发起翻译": "This ticket produced no usable deliverable (it may have stopped due to insufficient balance or an interrupted pipeline); please start a new translation",
+"全局模型的密钥是掩码值且库内没有可用密钥：请在面板重填全局模型密钥，或清除后重配": "The global model API key is masked and no usable key is stored: re-enter the global model key in the panel, or clear it and configure it again",
 "任务无可用译文产物，请重新提交": "The task has no usable translation output; please resubmit",
 "任务无可用译文产物（可能因余额不足或流程中断），请重新提交": "The task has no usable translation output (it may have stopped due to insufficient balance or an interrupted pipeline); please resubmit",
 # ★ F-29（2026-09-25 批D）chat 90s 超时 error 帧（SSE 终帧文案，与前端批G兜底口径对齐）

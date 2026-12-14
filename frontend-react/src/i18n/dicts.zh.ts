@@ -465,6 +465,7 @@ export const baseZh: Record<string,string> = {
   "tk.mediaNoAsr": "服务器当前未启用语音转写（ASR）能力，暂时无法翻译音频文件。",
   "tk.reinitiate": "重新发起",
   "tk.reinitFileHint": "已回填原单参数，请重新选择原文件后再发起。",
+  "tk.rejectReasonTitle": "未交付原因：{reason}",
   "tk.gateWarningCount": "本次交付有 {n} 条质量提示（部分内容可能保留了原文），建议检查产物；如不符合预期可重新发起。",
   'menu.adminConsole': '进入管理后台',
   'menu.backWorkbench': '返回工作台',

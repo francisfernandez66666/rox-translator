@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"translator/internal/config"
 	"translator/internal/culture"
@@ -357,12 +358,192 @@ func WithDocGateSourcePath(ctx context.Context, path string) context.Context {
 	return context.WithValue(ctx, docGateSourcePathKey{}, path)
 }
 
+// docGateSourcePathFromCtx 取回本单源文档路径（段号→物理行换算用）。
 func docGateSourcePathFromCtx(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
 	p, _ := ctx.Value(docGateSourcePathKey{}).(string)
 	return p
+}
+
+// docGateLineMapKey 是「片段 → 物理行号」映射在 ctx 里的载体键（★ H2）。
+// 有它时客户可见的段号后面附「（行 N）」，口径与 untranslatedNotesFromSegments
+// 的 segmentLineOf 完全一致；没有它（文本链/单测）就只写段号，行为与改造前一致。
+type docGateLineMapKey struct{}
+
+// WithDocGateLineMap 把物理行号映射交给本次门禁调用（只影响客户可见文案，不改任何判据）。
+func WithDocGateLineMap(ctx context.Context, lm map[string]int) context.Context {
+	if len(lm) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, docGateLineMapKey{}, lm)
+}
+
+// docGateLineMapFromCtx 取回本单的「段号→物理行号」映射（H 条物理行口径）。
+// 读不到就回 nil，调用方按原下标退回去，绝不因为缺上下文把整道门拆掉。
+func docGateLineMapFromCtx(ctx context.Context) map[string]int {
+	if ctx == nil {
+		return nil
+	}
+	lm, _ := ctx.Value(docGateLineMapKey{}).(map[string]int)
+	return lm
+}
+
+// docCoverage 每个语种的「本单完成度账本」（★ G1）。
+//
+// 三桶互斥：Translated + Identity + Empty == Total，且 Total 只数**非空段**
+// （与 untranslatedNotesFromSegments 跳过空段同口径）。Cause 取本单 run-scoped 主因，
+// 取值与复核腿原因码同源（auth / rate_limited / timeout / empty …）。
+//
+// 为什么必须有这本账：旧形态门禁只看「已译子集」，于是"没译"被当成"译错"——
+// 驳回串把上游断掉的 187 段归因成门禁质量问题，客户读到的是一份错误归因。
+type docCoverage struct {
+	Total      int
+	Translated int
+	Identity   int
+	Empty      int
+	Cause      string
+}
+
+// docCoverageEnabled G1/G2「完成度账本 + 未译出段进 ack」的 kill-switch（默认开）。
+// `DOC_GATE_COVERAGE=0|off|false` ⇒ 回到"只收已译子集"的旧形态（逐字节回退左侧三桶与遍历）。
+func docCoverageEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_COVERAGE"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// docFailureCounter 本单 run-scoped 失败原因计数（G1 的 Cause 来源）。
+//
+// 复用复核腿的 ctx sink（`withRescueFailSink`/`noteRescueFailure`），因此**不新增第二套通道**；
+// 并发的复核腿会同时上报，所以计数必须带锁。tie-break 按固定优先级，保证同一份输入
+// 永远得到同一个 cause（读数要可复算，不许每次跑出不同主因）。
+type docFailureCounter struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// newDocFailureCounter 建一个空的失败原因计数器（G3 事实句用「主导原因」）。
+// 计数只用于点名，不参与门禁通过与否的判定——原因再多也不改变交付策略。
+func newDocFailureCounter() *docFailureCounter {
+	return &docFailureCounter{n: map[string]int{}}
+}
+
+// note 记一次失败原因，供 G3 事实句挑"主导原因"。
+func (c *docFailureCounter) note(reason string) {
+	if c == nil || reason == "" {
+		return
+	}
+	c.mu.Lock()
+	c.n[reason]++
+	c.mu.Unlock()
+}
+
+// dominant 返回计数最大的原因码；同票按「越不可救越优先」的固定次序取第一个。
+func (c *docFailureCounter) dominant() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	order := []string{
+		reviewAuth, reviewRateLimited, reviewTimeout,
+		reviewBudgetDead, reviewTruncated, reviewEmpty,
+		reviewUpstream, reviewCancelled, reviewNoStage, reviewOff,
+	}
+	best, bestN := "", 0
+	for _, k := range order {
+		if n := c.n[k]; n > bestN {
+			best, bestN = k, n
+		}
+	}
+	return best
+}
+
+// docCoverageCauseLabel 把原因码译成客户可读的一档事实话术（AGENTS §19 族一：说清是哪一族）。
+// 空串（本单没有观测到失败）/不认识的档位 ⇒ 「上游未返回可用译文」——这是最诚实的兜底：
+// 未译出的**事实**成立，只是本单拿不到更细的成因。
+func docCoverageCauseLabel(cause string) string {
+	switch cause {
+	case reviewAuth:
+		return "上游鉴权失败"
+	case reviewRateLimited:
+		return "上游限流"
+	case reviewTimeout:
+		return "上游超时"
+	case reviewEmpty:
+		return "模型未返回可用译文"
+	case reviewBudgetDead:
+		return "模型输出预算耗尽"
+	case reviewTruncated:
+		return "模型输出被截断"
+	case reviewUpstream:
+		return "上游不可用"
+	case reviewCancelled:
+		return "任务已取消"
+	case reviewNoStage:
+		return "未配置复核模型"
+	case reviewOff:
+		return "复核模型未启用"
+	}
+	return "上游未返回可用译文"
+}
+
+// docCoverageFactLine 生成驳回串**首行**的事实句（G3）。
+//
+// 只有真的存在未译出段时才返回非空；多语种时逐语种点名，单语种时按方案原句
+// （`本单 {n}/{total} 段未译出（原因：{causeLabel}），已按原文保留并在交付文档末尾点名`）。
+// 这一句回答的是"客户拿到的是什么"，门禁命中列在它之后——两件事不许再揉成一句。
+func docCoverageFactLine(coverage map[string]docCoverage) string {
+	if len(coverage) == 0 {
+		return ""
+	}
+	lcs := make([]string, 0, len(coverage))
+	for lc, c := range coverage {
+		if c.Empty > 0 {
+			lcs = append(lcs, lc)
+		}
+	}
+	if len(lcs) == 0 {
+		return ""
+	}
+	sort.Strings(lcs)
+	cause := ""
+	parts := make([]string, 0, len(lcs))
+	for _, lc := range lcs {
+		c := coverage[lc]
+		if cause == "" {
+			cause = c.Cause
+		}
+		if len(lcs) == 1 {
+			parts = append(parts, fmt.Sprintf("%d/%d 段", c.Empty, c.Total))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s %d/%d 段", langLabel(lc), c.Empty, c.Total))
+		}
+	}
+	return fmt.Sprintf("本单 %s未译出（原因：%s），已按原文保留并在交付文档末尾点名",
+		strings.Join(parts, "、"), docCoverageCauseLabel(cause))
+}
+
+// docHitLineLabel 把文档门禁命中的 `Hit.Line` 格式化成客户可读位置（★ H2）。
+//
+// `Line==0` 是**整篇断言**（不是"第 0 段"）；`Line>0` 是 1 基段号，有物理行号映射时
+// 再附「（行 N）」——口径与 untranslatedNotesFromSegments 的 segmentLineOf 完全一致。
+// 两处调用点（聚合行 / 逐条告警）必须共用本函数，禁止各拼一遍（否则又会长出两个口径）。
+func docHitLineLabel(line int, src string, lm map[string]int) string {
+	if line <= 0 {
+		return "全文"
+	}
+	label := fmt.Sprintf("第 %d 段", line)
+	if lm != nil && src != "" {
+		if phys, ok := lm[src]; ok && phys > 0 {
+			label += fmt.Sprintf("（行 %d）", phys)
+		}
+	}
+	return label
 }
 
 // docGateProductText 构造「交付产物的文本形态」供 FID-07 判整篇数字守恒。
@@ -414,6 +595,16 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		return nil, fallback
 	}
 	gc := e.newGateCtx(ctx)
+	// ★ 2026-12-14 G1：本单完成度账本与失败原因计数。
+	//   DOC_GATE_COVERAGE 关 ⇒ 不启用（coverage 空、不装 sink），遍历退回"只收已译子集"，
+	//   与改造前逐字节一致（回滚档）。sink 复用复核腿那一份通道，不新造第二套。
+	covOn := docCoverageEnabled()
+	coverage := make(map[string]docCoverage, len(langTranslations))
+	var failCount *docFailureCounter
+	if covOn {
+		failCount = newDocFailureCounter()
+		ctx = withRescueFailSink(ctx, failCount.note)
+	}
 	// ★ 2026-11-21 用户令「翻译不出的内容要带上下文进复核模型重新翻译」的**闸门侧落点**：
 	// 文件链的带反馈重译（check 里那一腿）此前只送「原文 + 驳回意见」，没有语境——
 	// 而现网实证的错法恰恰是**语境型**：表格 cell `25–50 万` 被译成 `25–50 אלף ¥`（万→千），
@@ -496,26 +687,102 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		// 非 he 语种新增的是术语/专名断言，不是把 he 的全套门禁整体搬过去。
 		// 行级断言依赖行号对齐，因此这里必须用 texts 的原始顺序，不能用 map 遍历顺序。
 		if docGateLangEnabled(lc) {
-			orderedSrc := make([]string, 0, len(texts))
-			orderedTr := make([]string, 0, len(texts))
-			for _, s := range texts {
-				if _, ok := m[s]; ok {
-					orderedSrc = append(orderedSrc, s)
-					// ★ 2026-12-10（工单 T20261209231842Z8D）：门禁用**交付产物的形态**判行数。
-					// 写回侧 mdApplyLine→mdNormalizeTranslation 会把段内 \n 折成空格，
-					// 271 段交付仍是 271 行；若门禁拿 m[s] 原文 join，一段串台的 6 个 \n
-					// 会把 271 放大成 277，STR-01 误报整单驳回。折行与写回同一把尺子
-					// （fileproc.FoldTranslationNewlines 薄委托 mdFoldNewlines），禁止另写 replacer。
-					orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(m[s]))
-				}
-			}
-			// ★ 2026-12-08 ③：ack 键是 orderedSrc 的 1 基下标；C3 回退行与 ② 兜底行都要写进来，
-			//   否则「已按原文保留」的行会被同一道门禁用 FID-02/03 再判一次（自伤）。
+			// ★ 2026-12-14 G2：`ack`/`ackOn` 的声明必须上移到建表循环**之前**——
+			//   未译出段也要写 ack（它们同样「已按原文保留」），而建表时就用到它们。
+			//   两处声明必须一起上移：只挪一个会 undefined。
+			// ★ 2026-12-08 ③：ack 键是 orderedSrc 的 1 基下标；C3 回退行、② 兜底行与
+			//   G2 未译出段都要写进来，否则「已按原文保留」的行会被同一道门禁用 FID-02/03 再判一次（自伤）。
 			//   ackOn=false（DOC_GATE_ACK=0）⇒ ack 恒空、兜底腿不执行 ⇒ C3 回到旧的「回退后仍被自己判死」，
 			//   这是这一档唯一的回滚出口（② 的三轮重译仍可单独用 DOC_GATE_RESCUE 关）。
 			ack := map[int]bool{}
 			ackOn := docGateAckEnabled()
-			docReport := translationqa.RunDocument(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc)
+			orderedSrc := make([]string, 0, len(texts))
+			orderedTr := make([]string, 0, len(texts))
+			// ★ 2026-12-14 G1/G2：本语种完成度账本（值拷贝，循环后写回；map 元素不可取址）。
+			cov := coverage[lc]
+			// buckets 逐段记「这一段落进了哪一桶」（'t' 已译 / 'i' 身份 / 'e' 未译 / 0 空段）。
+			// 门禁内还有两条腿会把**已译行**改成按原文交付（C3 枚举回退、② 兜底），
+			// 它们必须把账从 translated 挪进 empty——否则事实句会写「0 段未译出」，
+			// 而交付文档末尾点名了三段，两处读数互相打脸。
+			var buckets []byte
+			// ★ 2026-12-14 G2：遍历**全集**（旧形态 `if _, ok := m[s]; ok` 把未译出段整段丢掉，
+			//   于是「没译」被当成「译错」，段号也随之整体前移——现网 `第 54 段` 与 `seg_index=197`
+			//   差 143 段就是这个形态）。段号必须与 texts 下标等值，H 的判据全靠这一条。
+			//   DOC_GATE_COVERAGE 关 ⇒ 逐字节回到旧循环。
+			if !covOn {
+				for _, s := range texts {
+					if _, ok := m[s]; ok {
+						orderedSrc = append(orderedSrc, s)
+						// ★ 2026-12-10（工单 T20261209231842Z8D）：门禁用**交付产物的形态**判行数。
+						// 写回侧 mdApplyLine→mdNormalizeTranslation 会把段内 \n 折成空格，
+						// 271 段交付仍是 271 行；若门禁拿 m[s] 原文 join，一段串台的 6 个 \n
+						// 会把 271 放大成 277，STR-01 误报整单驳回。折行与写回同一把尺子
+						// （fileproc.FoldTranslationNewlines 薄委托 mdFoldNewlines），禁止另写 replacer。
+						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(m[s]))
+					}
+				}
+			} else {
+				buckets = make([]byte, len(texts))
+				for i, s := range texts {
+					orderedSrc = append(orderedSrc, s) // 空段也占序位：否则后面的段号整体前移
+					v := strings.TrimSpace(m[s])
+					switch {
+					case strings.TrimSpace(s) == "":
+						// 空段：不进三桶（与 untranslatedNotesFromSegments 跳过空段同口径），但占序位。
+						orderedTr = append(orderedTr, "")
+					case NeedsIdentityDelivery(s):
+						// 数字/货币/日期/时间/符号/代码/单字母：交付形态**只能**是它自己。
+						// ★ 这不是「未译出」（AGENTS §19 族二），不计 coverage.empty。
+						//   判据按**源文**判、不按 m 里存了什么判：identity 段本该不进上游，
+						//   谁往 m 里写了什么都不该改变交付形态。
+						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(s))
+						cov.Identity++
+						buckets[i] = 'i'
+						if ackOn {
+							ack[i+1] = true
+						}
+					case v != "" && !IsFailurePlaceholder(v):
+						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(v))
+						cov.Translated++
+						buckets[i] = 't'
+					default:
+						// 真未译出：缺键 / 空串 / `[翻译失败]` 占位。
+						// ★ 判据必须与 untranslatedNotesFromSegments 同一把尺子：只认「空 / 占位」，
+						//   **不认 `tr == s`**——identity 预填与 C3 回退都是 m[s]==s，拿它当判据会把
+						//   数字/日期/符号行整片算成未译出（客户面多出一批指向不存在问题的点名）。
+						//   交付形态＝原文，并写 ack：已知未译出，不参与 FID-02/03 判定。
+						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(s))
+						cov.Empty++
+						buckets[i] = 'e'
+						if ackOn {
+							ack[i+1] = true
+						}
+					}
+					// total 只数非空段（空段只占序位、不进三桶）⇒ 三桶互斥成立。
+					if strings.TrimSpace(s) != "" {
+						cov.Total++
+					}
+				}
+				coverage[lc] = cov
+			}
+			// markDeliveredAsSource：门禁内把「已译行」改成按原文交付时调用（idx 为 0 基段下标）。
+			// 只挪 't'→'e'，不碰 identity 与本来就未译出的行，保证三桶互斥不被改坏。
+			markDeliveredAsSource := func(idx int) {
+				if !covOn || idx < 0 || idx >= len(buckets) || buckets[idx] != 't' {
+					return
+				}
+				buckets[idx] = 'e'
+				c := coverage[lc]
+				if c.Translated > 0 {
+					c.Translated--
+				}
+				c.Empty++
+				coverage[lc] = c
+			}
+			// ★ J2（2026-12-13 工单152）：首判与复判必须**同一把尺**——旧形态首判走 RunDocument
+			// （内部 BaselinePolicy），复判走 BrandPolicyFromCtx(ctx)，于是同一行两次判、两套品牌口径，
+			// 现网「第 0 段 知识库专名应原样出现」就是首判的多余产物。这里与下面三处复判逐字同源。
+			docReport := translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 			// docGateTouched 记录本轮真的发生过修复/回退（供 DOC_GATE_BLOCK 应急档判"该不该补阻断"）。
 			docGateTouched := false
 			// ★ 2026-12-04 C3：文档门禁从「发现即整单拒」改成「先确定性修、再按原文回退、最后才拒」。
@@ -545,6 +812,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					// 否则客户看到的是「全都译了」，而正文里夹着一行中文（AGENTS §19 族一最坏形态）。
 					orderedTr[i] = orderedSrc[i]
 					m[orderedSrc[i]] = orderedSrc[i]
+					markDeliveredAsSource(i) // 账从 translated 挪进 empty（G1 事实句与文末点名同源）
 					// ★ 2026-12-08 ③：同批写 ack——回退行是「按原文保留」的决定，
 					//   不该被同一道门禁再判一次 FID-02/03（C3 自伤的原形态）。
 					if ackOn {
@@ -666,6 +934,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						orderedTr[i] = s
 						m[s] = s
 						ack[i+1] = true
+						markDeliveredAsSource(i) // 同 C3：这笔账必须进 empty，不许只在文末点名
 						if fallback != nil {
 							fallback.Counts[lc]++
 							fallback.Segments[lc] = append(fallback.Segments[lc], s)
@@ -696,6 +965,17 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			// ★ 2026-12-08 ③：终跑用带 ack 的同一条判据；acked 行不再参与行级项。
 			docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
 			blockedAt := make([]int, 0, 2)
+			// ★ 2026-12-14 H2：客户可见位置只有一个格式化助手（`Line==0` ⇒「全文」；
+			//   `Line>0` ⇒「第 N 段」，有物理行号映射时再附「（行 N）」）。
+			//   两处调用点共用它，禁止各拼一遍——否则「第 0 段」这种形态会从另一处长回来。
+			lm := docGateLineMapFromCtx(ctx)
+			hitLabel := func(line int) string {
+				src := ""
+				if line > 0 && line <= len(orderedSrc) {
+					src = orderedSrc[line-1]
+				}
+				return docHitLineLabel(line, src, lm)
+			}
 			for _, h := range docReport.Hits {
 				prefix := "文档门禁警告"
 				detail := h.Detail
@@ -707,16 +987,16 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						//   逐 hit 行**不带标记词**，标记词由聚合行承担（一份拒绝串只出现一次）。
 						prefix = "文档门禁未通过"
 						detail = clipRunes(strings.TrimSpace(h.Detail), 40)
-						docGateAgg = append(docGateAgg, fmt.Sprintf("%s 第 %d 段 %s", langLabel(lc), h.Line, detail))
+						docGateAgg = append(docGateAgg, fmt.Sprintf("%s %s %s", langLabel(lc), hitLabel(h.Line), detail))
 					} else {
 						// 回退档：旧前缀、旧长度——「回退」的定义是逐字节回到改造前。
 						prefix = "文档门禁阻断"
 					}
 				}
-				warnings = append(warnings, fmt.Sprintf("%s %s（第 %d 段）：%s",
-					langLabel(lc), prefix, h.Line, detail))
+				warnings = append(warnings, fmt.Sprintf("%s %s（%s）：%s",
+					langLabel(lc), prefix, hitLabel(h.Line), detail))
 				observability.Warn(ctx, "文档级门禁命中",
-					"lang", lc, "check", h.ID, "line", h.Line,
+					"lang", lc, "check", h.ID, "line", h.Line, "seg_index", h.Line,
 					"severity", h.Severity, "detail", h.Detail)
 			}
 			// ★ DOC_GATE_BLOCK=1：即使修好了也阻断（"今天先别改交付口径"的应急档）。
@@ -736,6 +1016,14 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						"%s 文档门禁阻断：文档校验未通过，本次未交付", langLabel(lc)))
 				}
 			}
+			// ★ 2026-12-14 G1：本语种 run-scoped 主因（复核/救援腿失败原因计数最大者）。
+			//   放在门禁收尾处取，才包含本轮定点重译/兜底的失败；DOC_GATE_COVERAGE 关 ⇒ 不写，
+			//   事实句整条不出现（字节级回滚）。
+			if covOn {
+				c := coverage[lc]
+				c.Cause = failCount.dominant()
+				coverage[lc] = c
+			}
 		}
 	}
 	// ★ 2026-12-08 ①：全语言一条聚合行（标记词恰好 1 次；封顶 20 条 + 另有 N 处；整行再截 600 runes）。
@@ -752,7 +1040,17 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 		if extra > 0 {
 			body += fmt.Sprintf("；…（另有 %d 处未列出）", extra)
 		}
-		warnings = append(warnings, clipRunes(fmt.Sprintf("文档门禁阻断：文档校验未通过，本次未交付（共 %d 处）：%s", len(docGateAgg), body), 600))
+		blockLine := clipRunes(fmt.Sprintf("文档门禁阻断：文档校验未通过，本次未交付（共 %d 处）：%s", len(docGateAgg), body), 600)
+		// ★ 2026-12-14 G3：驳回串**首行**必须是事实句——「本单 n/total 段未译出（原因：…），
+		//   已按原文保留并在交付文档末尾点名」，门禁命中列在它之后。两件事揉成一句时，
+		//   客户/客服读到的是"文档校验没通过"，而归因其实是上游没返回（现网 T152 就是这个形态）。
+		//   docGateBlockMessage 按「文档门禁阻断」取整条 warning ⇒ 事实句与阻断句必须放在
+		//   **同一个 warning 元素**里（分两条元素时 reject_reason 只会拿到事实句、阻断信息丢失）。
+		//   DOC_GATE_COVERAGE 关 ⇒ coverage 为空 ⇒ 逐字节回到旧单行形态。
+		if fact := docCoverageFactLine(coverage); fact != "" {
+			blockLine = fact + "\n" + blockLine
+		}
+		warnings = append(warnings, blockLine)
 	}
 	return capWarnings(warnings), fallback
 }
@@ -1031,8 +1329,12 @@ func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string, policies .
 }
 
 // docGateLineP0Count 数「这一行还剩几条 P0」——薄委托 docGateLineP0IDs。
-func docGateLineP0Count(orderedSrc, orderedTr []string, lc, src string) int {
-	return len(docGateLineP0IDs(orderedSrc, orderedTr, lc, src))
+//
+// ★ J3（2026-12-13 工单152）：policy 必须由调用方透传，**禁止**在这里回落 BaselinePolicy。
+// 现读全仓零调用者（注释里点名的"候选决策日志"调用方并不存在），保留函数是为了口径完整：
+// 将来接上时若忘了传 ctx policy，就会拿默认档去数 ctx policy 判过的行——与首复判分叉同一族。
+func docGateLineP0Count(orderedSrc, orderedTr []string, lc, src string, policies ...translationqa.BrandPolicy) int {
+	return len(docGateLineP0IDs(orderedSrc, orderedTr, lc, src, policies...))
 }
 
 // docGateLineOf 源段在文档里的首个物理行号（同源文重复取首个，与判据同源）。

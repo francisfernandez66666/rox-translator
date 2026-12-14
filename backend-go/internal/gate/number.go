@@ -252,6 +252,11 @@ func extractNumValues(s string) []float64 {
 	locs := reNumbers.FindAllStringIndex(s, -1)
 	vals := make([]float64, 0, len(locs))
 	for _, loc := range locs {
+		// ★ I1（2026-12-13 工单152）：`B2B`/`H100`/`COVID-19`/`ISO9001` 里的数字是标识符的一部分，
+		// 不是可翻译的数值；不跳过它就会让 `B 端 → B2B` 被判成「多出一个 2」。
+		if numLitTouchesLatin(s, loc) {
+			continue
+		}
 		v, err := strconv.ParseFloat(s[loc[0]:loc[1]], 64)
 		if err != nil {
 			continue // 畸形字面量跳过，不 panic
@@ -293,6 +298,47 @@ func numValueIn(vals []float64, v float64) bool {
 		if numValuesEqual(x, v) {
 			return true
 		}
+	}
+	return false
+}
+
+// isASCIILetter 报告 c 是否 ASCII 字母（标识符边界检查用）。
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// numLitTouchesLatin 报告数字字面量 s[loc[0]:loc[1]] 是否**粘连**在拉丁标识符里。
+//
+// ★ I1（2026-12-13 工单152）：`B2B`、`H100`、`ISO9001`、`COVID-19` 里的数字是标识符的一部分，
+// 不是可翻译的数值。旧判据把它们当数字：`B 端 → B2B` 被判「多出一个 2」（现网假阳性）。
+//
+// 判据刻意窄——只看**紧邻**（可跨越标识符里的 `-`/`_`）：`150万`、`45–80`（en dash 是多字节）、
+// `4.8` 左右都不是 ASCII 字母，行为逐字不变。跨 `-` 是为了把 `COVID-19` 这类词内日期片断也算进来；
+// `5-10` 这类纯数字区间左邻是数字、不是字母，照旧参与比对。
+func numLitTouchesLatin(s string, loc []int) bool {
+	return latinGluedBefore(s, loc[0]) || latinGluedAfter(s, loc[1])
+}
+
+// latinGluedBefore 从 i 往左看：跳过连续的 `-`/`_`，第一个非连接符若是 ASCII 字母则判粘连。
+func latinGluedBefore(s string, i int) bool {
+	for j := i - 1; j >= 0; j-- {
+		c := s[j]
+		if c == '-' || c == '_' {
+			continue
+		}
+		return isASCIILetter(c)
+	}
+	return false
+}
+
+// latinGluedAfter 从 i 往右看，规则同 latinGluedBefore。
+func latinGluedAfter(s string, i int) bool {
+	for j := i; j < len(s); j++ {
+		c := s[j]
+		if c == '-' || c == '_' {
+			continue
+		}
+		return isASCIILetter(c)
 	}
 	return false
 }
@@ -429,7 +475,17 @@ func NumbersPreserved(source, translation string) bool {
 //  2. 数值比对不中时做中文数字单向认领（"3 steps"→"三步"）；
 //  3. 仍不中才计入缺失。方向刻意单向：译文多出的数字不检查（保持旧语义），
 //     译文侧的阿拉伯数字必须能对回源文。
+//
+// missingNumbers 是 missingNumbersLang 的旧口径包装（lang="" ⇒ 只比对阿拉伯数字）。
+// 保留它是为了 NumbersPreserved（engine 侧多个无语种读点）行为逐字节不变。
 func missingNumbers(source, translation string) []string {
+	return missingNumbersLang(source, translation, "")
+}
+
+// missingNumbersLang 是「数字保持」主判据的带语种版本（★ I2）。
+// 与 missingNumbers 的唯一区别：阿拉伯数字比对不上时，再问一次目标语的数字词表
+// （`1 个市场 → one market`）。缺语种 ⇒ numberWordPresent 立刻返回 false，行为回到旧口径。
+func missingNumbersLang(source, translation, lang string) []string {
 	// ★ 先剥 Markdown 转义再剥千分位：`2\.1` 与 `2.1` 必须视为同一个数（见 stripMarkdownNumberEscapes）。
 	srcNorm := stripNumSeparators(stripMarkdownNumberEscapes(source))
 	trVals := extractNumValues(stripNumSeparators(stripMarkdownNumberEscapes(translation)))
@@ -437,6 +493,10 @@ func missingNumbers(source, translation string) []string {
 	var missing []string
 	seen := map[string]bool{}
 	for _, loc := range locs {
+		// ★ I1：`B2B`/`H100`/`COVID-19`/`ISO9001` 里的数字不是可翻译数值，不判缺失。
+		if numLitTouchesLatin(srcNorm, loc) {
+			continue
+		}
 		lit := srcNorm[loc[0]:loc[1]]
 		if seen[lit] {
 			continue
@@ -464,6 +524,11 @@ func missingNumbers(source, translation string) []string {
 				found = true
 				break
 			}
+		}
+		// ★ I2：目标语数字词认领（`1 个市场 → one market`）。同样只放行「数字还在、写法变了」，
+		// 缺语种/关档/词表外的值一律 false ⇒ 严格回到旧口径。
+		if !found && numberWordPresent(translation, v*mult, lang) {
+			found = true
 		}
 		if !found {
 			missing = append(missing, lit)
@@ -544,8 +609,25 @@ func NumberExpectations(source string) []NumberExpectation {
 //   - extra 非空 ⇒ 由调用方判是否「从 1 开始的连续枚举序号」（那类降级 warning），其余 error。
 //
 // fail-soft：解析失败的畸形字面量跳过、不参与比对（既不判缺失也不判多出）。
+//
+// ★ I2（2026-12-13 工单152）：本函数保留 lang="" 的旧口径（只比对阿拉伯数字），
+// 内部薄委托 NumberAuditLang。`NumberPairUsable` 与 TM 预筛面刻意继续走它，理由见 NumberAuditLang。
 func NumberAudit(source, translation string) (missing, extra []string) {
-	missing = missingNumbers(source, translation)
+	return NumberAuditLang(source, translation, "")
+}
+
+// NumberAuditLang 是 NumberAudit 的「带目标语言」版本（★ I2）。
+//
+// 唯一增量：源文的阿拉伯数字在译文里找不到时，再按 `numwords.go` 的语言数字词表认领一次
+// （`1 个市场 → one market` 不再被判「缺失 1」）。方向仍是单向（只放行「数字还在、写法变了」），
+// 不新增误杀：词表只收高置信基数，缺语种（含 qa 的占位串 "_"）自动退回只比对阿拉伯数字。
+//
+// 射程按调用点逐个定档（不是漏改）：
+//   - 有真实目标语的：translationqa 文档门禁三处、qa.checkOne、engine 的两处上下文重译；
+//   - `NumberPairUsable(src,tr)` **保持两参**：它是 TM 写回自锁 + instruction_echo 的可用性判据，
+//     方向是 fail-open，拿不到 lang 时按旧口径最安全。
+func NumberAuditLang(source, translation, lang string) (missing, extra []string) {
+	missing = missingNumbersLang(source, translation, lang)
 
 	// extra 侧：译文数字按归一值**多重集**匹配源文（同一个值出现几次就只能认领几次）。
 	// 必须走与 missingNumbers 完全相同的归一管线（剥转义 → 剥千分位 → 量级词 → 区间共用词），
@@ -555,6 +637,10 @@ func NumberAudit(source, translation string) (missing, extra []string) {
 	used := make([]bool, len(srcVals))
 	seen := map[string]bool{}
 	for _, loc := range reNumbers.FindAllStringIndex(trNorm, -1) {
+		// ★ I1：标识符内数字（`B2B`/`H100`）不参与 extra 判定，理由同 extractNumValues。
+		if numLitTouchesLatin(trNorm, loc) {
+			continue
+		}
 		lit := trNorm[loc[0]:loc[1]]
 		v, err := strconv.ParseFloat(lit, 64)
 		if err != nil {
