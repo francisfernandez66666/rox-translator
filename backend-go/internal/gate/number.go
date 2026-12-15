@@ -15,6 +15,7 @@
 package gate
 
 import (
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -307,16 +308,39 @@ func isASCIILetter(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
+// identNumSymmetricEnabled 标识符内数字的「两侧对称」判据开关（默认开）。
+// `IDENT_NUM_SYMMETRIC=0` ⇒ 回到工单152 的 `||` 判定（逐字节回退）。
+// 纯 env 形态：gate 是 translationqa/qa/engine 共用的基础包，无 store 依赖。
+func identNumSymmetricEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("IDENT_NUM_SYMMETRIC"))
+	switch strings.ToLower(v) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
 // numLitTouchesLatin 报告数字字面量 s[loc[0]:loc[1]] 是否**粘连**在拉丁标识符里。
 //
 // ★ I1（2026-12-13 工单152）：`B2B`、`H100`、`ISO9001`、`COVID-19` 里的数字是标识符的一部分，
 // 不是可翻译的数值。旧判据把它们当数字：`B 端 → B2B` 被判「多出一个 2」（现网假阳性）。
 //
-// 判据刻意窄——只看**紧邻**（可跨越标识符里的 `-`/`_`）：`150万`、`45–80`（en dash 是多字节）、
-// `4.8` 左右都不是 ASCII 字母，行为逐字不变。跨 `-` 是为了把 `COVID-19` 这类词内日期片断也算进来；
-// `5-10` 这类纯数字区间左邻是数字、不是字母，照旧参与比对。
+// ★ 工单153 B 条（约束 1，通用判据）：从「任一侧粘连即排除」（`||`）改为「**两侧同时被字母包裹才排除**」（`&&`）。
+// 旧 `||` 把 `16-Language`（"16 语言助手"的合法英译，左侧是空格、右侧跨 `-` 是 L）的 16
+// 当标识符内数字剔除，源侧 `16 语言` 却保留 ⇒ 假「数字缺失 16」（工单153 #2）。
+// `&&` 下 `B2B` 的 2（左 B 右 B）仍排除；`16-Language`/`COVID-19`/`H100` 这类
+// 「只一侧粘字母」的数值重新参与守恒比对——源译同形时差集仍为 0，不会制造假阳性。
+// 刻意不枚举任何「已知前缀白名单」（H100/ISO9001 等），那等于针对性补丁，违反约束 1。
+//
+// 跨 `-`/`_` 仍保留（标识符内部连接符）；`150万`、`45–80`（en dash 多字节）、`4.8`、
+// `5-10`（纯数字区间左邻是数字）左右都不是字母，行为逐字不变。
 func numLitTouchesLatin(s string, loc []int) bool {
-	return latinGluedBefore(s, loc[0]) || latinGluedAfter(s, loc[1])
+	before := latinGluedBefore(s, loc[0])
+	after := latinGluedAfter(s, loc[1])
+	if identNumSymmetricEnabled() {
+		return before && after
+	}
+	return before || after // 关档：工单152 原判定
 }
 
 // latinGluedBefore 从 i 往左看：跳过连续的 `-`/`_`，第一个非连接符若是 ASCII 字母则判粘连。

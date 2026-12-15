@@ -95,6 +95,16 @@
       "assertion": "DEL-03",
       "severity": "P1",
       "match_kind": "transliterated_brand_title"
+    },
+    {
+      "id": "SA-FRAG",
+      "line": "global",
+      "source_pattern": "标题编号被导出拆成粗体/转义碎片（如粗体星号与反斜杠点组合）",
+      "expected_target": "源文畸形归档不驳回；译文用另一种合法表达不计译文丢数",
+      "status": "preserved",
+      "gate_class": "SOURCE",
+      "severity": "P1",
+      "match_kind": "source_fragment"
     }
   ]
 }

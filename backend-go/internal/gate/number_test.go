@@ -564,3 +564,26 @@ func TestNumberAuditLangLexicon(t *testing.T) {
 		t.Errorf("lang=ru 应认领 один，实得 %v", miss)
 	}
 }
+
+// TestNumberAuditSymmetricIdentifierBoundary 工单153 B 条（约束 1 通用判据）：
+// 标识符内数字「两侧同时被字母包裹才排除」（&&）。`16-Language` 只右侧粘字母，
+// 16 是合法数值必须参与守恒；`B2B` 两侧都粘，2 仍排除；`5 routes` vs `5.1` 仍报缺失。
+func TestNumberAuditSymmetricIdentifierBoundary(t *testing.T) {
+	// 对称反证 1：数值+构词单位，源译同形必须零差集（旧 || 会把译侧 16 剔除 ⇒ 假缺失）。
+	if miss, extra := NumberAuditLang("16 语言助手", "16-Language Assistant", "en"); len(miss) != 0 || len(extra) != 0 {
+		t.Errorf("16-Language 应零差集，实得 missing=%v extra=%v", miss, extra)
+	}
+	// 对称反证 2：B2B 两侧粘字母，仍排除（工单152 I1 不回归）。
+	if miss, extra := NumberAudit("面向 B 端客户", "Serving B2B customers"); len(miss) != 0 || len(extra) != 0 {
+		t.Errorf("B2B 两侧粘字母应仍排除，实得 missing=%v extra=%v", miss, extra)
+	}
+	// 反证 3：真数值差仍报（不许被 && 放宽成放过）。
+	if miss, _ := NumberAuditLang("5.1 三条路线总览", "Overview of 5 routes", "en"); len(miss) == 0 {
+		t.Errorf("5.1→5 必须仍报缺失")
+	}
+	// 关档回退：IDENT_NUM_SYMMETRIC=0 恢复工单152 的 ||，16-Language 重新假缺失。
+	t.Setenv("IDENT_NUM_SYMMETRIC", "0")
+	if miss, _ := NumberAuditLang("16 语言助手", "16-Language Assistant", "en"); len(miss) == 0 {
+		t.Errorf("IDENT_NUM_SYMMETRIC=0 应回到旧 || 判定（译侧 16 被剔除 ⇒ 假缺失）")
+	}
+}

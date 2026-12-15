@@ -1025,7 +1025,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	//   只读缓存（首次/过期时后台异步探，本次照常返回），绝不阻塞本端点——
 	//   健康面自己因为探上游而变慢，会让看门狗把「上游慢」读成「本机挂了」。
 	keyProbeWord, keyProbeCheckedAt := s.llmKeyProbeState(r.Context())
-	writeJSON(w, 200, map[string]interface{}{
+	// ★ 2026-12-15 工单153 E 条：evals 评分腿（review_evals）专用 Key 的可用性探针。
+	//   与 llm_key_probe 探的全局 Key 分开——现网"全局 ok / 评分腿 401"的分裂就缺这一格。
+	//   EVALS_KEY_PROBE=0 ⇒ 下面两个字段不出现在健康面（逐字节回退）。
+	healthBody := map[string]interface{}{
 		"status":  "ok",
 		"version": probeVersion,
 		"skills":  []string{"translation"},
@@ -1147,7 +1150,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		//   监控/巡检可直接对该字段做告警，不再依赖翻启动日志；
 		//   本端点无鉴权，故刻意只暴露状态词、不暴露 REDIS_ADDR 内网地址。
 		"distributed": redis.Availability(),
-	})
+	}
+	// ★ 工单153 E 条：evals 评分腿 Key 探针——只出状态词与时间戳，绝不出 base/model/Key。
+	if evalsKeyProbeEnabled() {
+		evalsWord, evalsCheckedAt := s.evalsKeyProbeState(r.Context())
+		healthBody["evals_key_probe"] = evalsWord
+		healthBody["evals_key_probe_checked_at"] = evalsCheckedAt
+	}
+	writeJSON(w, 200, healthBody)
 }
 
 // handleSkills 技能列表接口（/api/skills）：返回平台可用技能。

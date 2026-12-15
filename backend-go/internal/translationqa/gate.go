@@ -447,8 +447,13 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		}
 
 		// FID-01：数字集合等价。复用段落级 NumberAudit 的归一化口径，绝不另写一套。
+		// ★ 工单153 C 条：源文被导出拆成碎片编号的行跳过数字差集，归 SA-FRAG（约束 2）。
+		fragmented := SourceFragmented(src)
+		if fragmented {
+			appendSourceFragmentIssue(r, line)
+		}
 		srcNum, trNum := normalizeNumberPair(src, tr)
-		if missing, _ := segGate.NumberAuditLang(srcNum, trNum, lang); len(missing) > 0 {
+		if missing, _ := segGate.NumberAuditLang(srcNum, trNum, lang); len(missing) > 0 && !fragmented {
 			r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
 				Detail: "数字缺失：" + strings.Join(missing, ","), Action: "回填数值"})
 		}
@@ -510,7 +515,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 
 		checkSourceAnomalies(r, i, src, tr)
 		// 标题「0901 副本」保真：按含该组合的行定位，不硬编码第 1 行。
-		checkTitleFidelity(r, i, src, tr)
+		checkTitleFidelity(r, i, src, tr, lang)
 	}
 
 	// TERM-02 汇总：同一小节内多种译法，P0。
@@ -570,19 +575,35 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 	}
 
 	// STR-03：章节编号差集。源文异常 761 不在此判，由 SRC-01 负责。
+	// ★ 工单153 D1：整篇编号断言也按 ack 行号过滤——已按原文保留的行不再报假缺失。
 	if missing := missingHeadingNumbers(source, translation); len(missing) > 0 {
-		r.Hits = append(r.Hits, Hit{ID: idSTR03, Class: "TRANS", Line: 0, Severity: "P0",
-			Detail: "章节编号缺失：" + strings.Join(missing, ","), Action: "按源文回填编号"})
+		nums := make([]string, 0, len(missing))
+		for _, m := range missing {
+			if docGateOverallAckEnabled() && ack[m.Line] {
+				continue
+			}
+			nums = append(nums, m.Number)
+		}
+		if len(nums) > 0 {
+			r.Hits = append(r.Hits, Hit{ID: idSTR03, Class: "TRANS", Line: 0, Severity: "P0",
+				Detail: "章节编号缺失：" + strings.Join(nums, ","), Action: "按源文回填编号"})
+		}
 	}
 
 	// SRC-02a：机器可判的越界补全——译文多出的数字或多出的 URL。
 	// 逐行审计并带行号，报告可直接定位；源文的 761 是导出碎片，译文的 6.1 由 SRC-01 判。
 	for i := range srcLines {
+		// ★ 工单153 D1：已按原文保留的行（ack 键＝orderedSrc 1 基下标＝i+1）也跳过整篇 SRC-02a。
+		//   未译段按原文保留时，中文原文的数字会被误判「译文新增」（工单153 #7/#8）。
+		if docGateOverallAckEnabled() && ack[i+1] {
+			continue
+		}
 		auditSrc, auditTr := normalizeNumberPair(srcLines[i], trLines[i])
 		if i == 191 { // 第 192 行源文 761 被 he-3 改写成 6.1，由 SRC-01 单独判
 			auditTr = strings.ReplaceAll(auditTr, "6.1", "761")
 		}
-		if _, extra := segGate.NumberAuditLang(auditSrc, auditTr, lang); len(extra) > 0 {
+		// ★ 工单153 C 条：源文碎片行的数字差集跳过（已在 FID-01 归档 SA-FRAG）。
+		if _, extra := segGate.NumberAuditLang(auditSrc, auditTr, lang); len(extra) > 0 && !SourceFragmented(srcLines[i]) {
 			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
 				Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
 		}
@@ -640,7 +661,17 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		// 标题编号骨架（`**0****6****` → `06`）是结构不是数值；逐段 FID-01 遇不到（标题
 		// 不在译文 span 里），但整篇判会撞上。用与本文件标题保真同一把 stripHeadingMarkup
 		// 先剥标记，避免把结构数字当成"产物丢数"误报（施工实测：本例 missing=[0] 假阳性）。
-		srcForAudit := stripHeadingMarkup(source)
+		// ★ 工单153 C4：源文被导出拆碎的编号行整体移出审计——它们只在畸形形态里存在，
+		// 产物用另一种合法表达不算丢数（约束 2，SA-FRAG 已在 FID-01 归档）。
+		srcLinesForAudit := strings.Split(source, "\n")
+		kept := make([]string, 0, len(srcLinesForAudit))
+		for _, l := range srcLinesForAudit {
+			if SourceFragmented(l) {
+				continue
+			}
+			kept = append(kept, l)
+		}
+		srcForAudit := stripHeadingMarkup(strings.Join(kept, "\n"))
 		prodForAudit := stripHeadingMarkup(productText)
 		if missing, _ := segGate.NumberAuditLang(srcForAudit, prodForAudit, lang); len(missing) > 0 {
 			r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
@@ -836,7 +867,103 @@ func sourceAnomalyLegacy() bool {
 // 三档口径：编号丢失 P0；编号与副本含义都丢 P0；只用近义写法表达副本降 P1 放行。
 // 近义识别刻意用 strings.Contains 而非 containsTerm：后者词边界敏感，会漏掉
 // גרסת／קופיית 这类构造态，把近义误判成 P0；此处是降级判定，宁宽勿严。
-func checkTitleFidelity(r *Report, i int, src, tr string) {
+//
+// ★ 工单153 A 条（约束 1）：lang 维度打开后，「副本」等价词从写死的希伯来语表改为
+//
+//	copyEquivalents(lang) 按语种取表（he/en/zh），无词表的语种走 U2 → 归档 SA-05 + WARN，
+//	不进 r.Hits。DOC_TITLE_FIDELITY_LANG=0 ⇒ 委托 legacy 函数逐字节回退旧行为。
+func checkTitleFidelity(r *Report, i int, src, tr, lang string) {
+	if !titleFidelityLangEnabled() {
+		checkTitleFidelityLegacy(r, i, src, tr)
+		return
+	}
+	if !(strings.Contains(src, "0901") && strings.Contains(src, "副本")) {
+		return
+	}
+	line := i + 1
+	hasNum := strings.Contains(tr, "0901")
+	canonical := copyCanonical(lang)
+	all := copyEquivalents(lang)
+	// 无定稿词表的语种：编号在就放行，副本含义交给 U2 归档，不判 P0/P1（约束 2）。
+	if len(all) == 0 {
+		if !hasNum {
+			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: "标题中的编号 0901 丢失", Action: "回填 0901"})
+		}
+		appendSA05SourceIssue(r, line)
+		return
+	}
+	hasCopy, hasNear := false, false
+	for _, w := range canonical {
+		if containsCopyForm(tr, w) {
+			hasCopy = true
+			break
+		}
+	}
+	if !hasCopy {
+		for _, w := range all {
+			if containsCopyForm(tr, w) {
+				hasNear = true
+				break
+			}
+		}
+	}
+	switch {
+	case !hasNum:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
+			Detail: "标题中的编号 0901 丢失", Action: "回填 0901"})
+	case !hasCopy && !hasNear:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
+			Detail: "标题中的 0901 副本未保真", Action: "按定稿译法回填"})
+	case !hasCopy && hasNear:
+		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P1",
+			Detail: "标题中的副本用了近义写法", Action: "人工复核；必要时按定稿译法回填"})
+	}
+}
+
+// appendSA05SourceIssue 把「无词表语种的标题副本」归档为 SA-05（U2：只归档不阻断）。
+// ID/Owner 取自 source_anomaly_registry.json 的 title_0901_copy 条目，不新造表。
+func appendSA05SourceIssue(r *Report, line int) {
+	appendRegistrySourceIssue(r, "title_0901_copy", line)
+}
+
+// appendSourceFragmentIssue 把「源文碎片化编号」归档为 SA-FRAG（U2：只归档不阻断）。
+// ★ 工单153 C5：归档只进 r.SourceIssues，不动 r.Hits/Counts/三态——保持 docGateRescueTargets
+// 不受影响（工单149 的耐久教训）。
+func appendSourceFragmentIssue(r *Report, line int) {
+	appendRegistrySourceIssue(r, "source_fragment", line)
+}
+
+// appendRegistrySourceIssue 按 match_kind 从登记表取 ID/Owner/Severity 归档一条 SOURCE issue，
+// 同 (ID, Line) 去重。唯一归档出口，SA-05/SA-FRAG 共用（U3）。
+func appendRegistrySourceIssue(r *Report, matchKind string, line int) {
+	for _, a := range registryData.Entries {
+		if a.MatchKind != matchKind {
+			continue
+		}
+		for _, si := range r.SourceIssues {
+			if si.ID == a.ID && si.Line == fmt.Sprint(line) {
+				return // 已归档，不重复
+			}
+		}
+		r.SourceIssues = append(r.SourceIssues, SourceIssue{ID: a.ID, Line: fmt.Sprint(line),
+			Pattern: a.SourcePattern, Owner: registryData.Owner, Severity: a.Severity})
+		return
+	}
+}
+
+// docGateOverallAckEnabled 整篇断言 ack 覆盖开关（默认开）。
+// `DOC_GATE_OVERALL_ACK=0` ⇒ STR-03/SRC-02a 整篇断言不再按 ack 行跳过（回到只跳行级项的旧行为）。
+func docGateOverallAckEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_OVERALL_ACK"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// checkTitleFidelityLegacy 是 DOC_TITLE_FIDELITY_LANG=0 的逐字回退分支（原函数原样保留）。
+func checkTitleFidelityLegacy(r *Report, i int, src, tr string) {
 	if !(strings.Contains(src, "0901") && strings.Contains(src, "副本")) {
 		return
 	}
@@ -1040,9 +1167,10 @@ func stripMarkup(s string) string {
 }
 
 // stripHeadingMarkup 去掉标题标记，便于判断空标题是否被补写。
+// ★ 工单153 C 条：剥标记常量收敛在 source_fragment.go，与 SourceFragmented 共用同一组（U3）。
 func stripHeadingMarkup(s string) string {
-	s = strings.ReplaceAll(s, "**", "")
-	s = strings.ReplaceAll(s, `\.`, ".")
+	s = strings.ReplaceAll(s, headingBoldMark, "")
+	s = strings.ReplaceAll(s, headingEscapedDot, ".")
 	return strings.TrimSpace(s)
 }
 
@@ -1119,24 +1247,41 @@ func lineIndex(lines []string, needle string) int {
 // 译文侧是否仍是标题是**版式**问题，不是数字保持问题。
 //
 // 反向方向不受影响：译文里真的没有 `3.7` 这个字面量 ⇒ 仍判缺失（K3）。
-func missingHeadingNumbers(source, translation string) []string {
-	srcSet := map[string]bool{}
-	for _, l := range strings.Split(source, "\n") {
+// HeadingNumberMiss 是一条「源文有、译文无」的章节编号缺失，带源文 1 基行号。
+// ★ 工单153 D1：带行号才能让整篇 STR-03 按 ack 行号过滤（已按原文保留的行不再报假缺失）。
+type HeadingNumberMiss struct {
+	Line   int
+	Number string
+}
+
+// missingHeadingNumbers 返回源文有、译文没有的章节编号集合（带源文行号）。
+//
+// ★ 工单153 C2：SourceFragmented 为真的行不进 srcSet——碎片编号的「缺失」是源文畸形传导，
+// 译文用另一种合法表达不算丢编号，按约束 2 归档（SA-FRAG 已在 FID-01 记过），不进 STR-03。
+// ★ 2026-12-13 K1：编号只从**源文**抽，译文侧改成「全文是否出现该编号」。
+func missingHeadingNumbers(source, translation string) []HeadingNumberMiss {
+	type srcNum struct{ line int }
+	srcSet := map[string]srcNum{}
+	for i, l := range strings.Split(source, "\n") {
+		if SourceFragmented(l) {
+			continue
+		}
 		if n := headingNumber(l); n != "" {
-			srcSet[n] = true
+			if _, exists := srcSet[n]; !exists {
+				srcSet[n] = srcNum{line: i + 1}
+			}
 		}
 	}
 	// 剥掉 Markdown 粗体/斜体标记与转义后再做字面检索：译文可能写成 `**3.7**` 或 `3\.7`。
 	tr := strings.NewReplacer("*", "", "\\", "").Replace(translation)
-	var out []string
-	for n := range srcSet {
+	out := make([]HeadingNumberMiss, 0, len(srcSet))
+	for n, meta := range srcSet {
 		if !containsHeadingNumber(tr, n) {
-			out = append(out, n)
+			out = append(out, HeadingNumberMiss{Line: meta.line, Number: n})
 		}
 	}
-	// ★ 2026-12-13：编号之间可能互相包含（`3.7` vs `3.71`）。任一更长编号已被更短的
-	// 命中覆盖时不能互相抵消——逐个独立判，只要字面出现就算保留。
-	sort.Strings(out)
+	// ★ 2026-12-13：编号之间可能互相包含（`3.7` vs `3.71`）。逐个独立判，字面出现即保留。
+	sort.Slice(out, func(i, j int) bool { return out[i].Number < out[j].Number })
 	return out
 }
 

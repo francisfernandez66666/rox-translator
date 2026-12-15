@@ -6876,6 +6876,32 @@ ckF T117-plain-save-ok '"success":true' "$T117OK"
 T117N=$(dbq "SELECT value FROM system_config WHERE key='model_routes'" 2>/dev/null | python3 -c 'import sys,json;print(len(json.loads(sys.stdin.read() or "[]")))' 2>/dev/null || echo x)
 ckq T117-plain-count-unchanged 1 "${T117N:-x}"
 
+# ---------- T118 evals 档 Key 健康观测（工单153 E 条）：评分腿失效在健康面可见 ----------
+# 分裂形态：全局探针 ok、review_evals 评分腿 401 ⇒ evals_key_probe=invalid；换 ok 后翻 ok。
+# 复用 T108 的 mock 档位机制；本段自记录 stage_models 原值并自还原（不依赖清场段）。
+T118ORIG=$(dbq "SELECT value FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T118HAS=$(dbq "SELECT COUNT(*) FROM system_config WHERE key='stage_models'" 2>/dev/null | tr -d '\r')
+T118SM=$(python3 -c 'import json;print(json.dumps({"review_evals":{"api_base":"%s/v1","api_key":"sk-uat-judge","model":"judge-uat"}},ensure_ascii=False,separators=(",",":")))' "$T108MOCK")
+dbcfg stage_models "$T118SM"
+T118WAIT(){ local want="$1" i st; for i in $(seq 1 30); do st=$(curl -s --max-time 5 "$B/api/health" | jget evals_key_probe); [ "$st" = "$want" ] && { echo "$st"; return 0; }; sleep 0.5; done; echo "${st:-timeout}"; return 1; }
+# 健康面必须接出两格字段（守卫级：判据全绿但没接出＝零读数）。
+T118HEALTH=$(curl -s --max-time 5 "$B/api/health")
+ckF T118-health-has-evals-probe '"evals_key_probe"' "$T118HEALTH"
+ckF T118-health-has-evals-checked-at '"evals_key_probe_checked_at"' "$T118HEALTH"
+T118MODE(){ curl -s --max-time 5 -X POST "$T108MOCK/uat/models-mode" -H 'Content-Type: application/json' -d "{\"mode\":\"$1\"}" 2>/dev/null; }
+T118MODE 401 >/dev/null 2>&1
+T118INV=$(T118WAIT invalid)
+ck T118-evals-probe-invalid '^invalid$' "$T118INV"
+T118MODE ok >/dev/null 2>&1
+T118OK=$(T118WAIT ok)
+ck T118-evals-probe-ok-after-key-good '^ok$' "$T118OK"
+T108MODE_RESTORE
+if [ "${T118HAS:-0}" = "0" ]; then
+  dbq "DELETE FROM system_config WHERE key='stage_models'" >/dev/null 2>&1 || true
+else
+  dbcfg stage_models "$T118ORIG"
+fi
+
 # ---------- T108–T117 清场：逐键还原配置 + 按显式 id 摘工单 ----------
 T108MODE_RESTORE
 if [ "${T116HAS:-0}" = "0" ]; then
@@ -6899,7 +6925,7 @@ dbq "DELETE FROM output_artifacts WHERE ticket_id IN ($T117TIDS)" >/dev/null 2>&
 dbq "DELETE FROM usage_ledger WHERE ticket_id IN ($T117TIDS)" >/dev/null 2>&1 || true
 dbq "DELETE FROM tickets WHERE id IN ($T117TIDS)" >/dev/null 2>&1 || true
 T117LEFT=$(dbq "SELECT COUNT(*) FROM tickets WHERE id IN ($T117TIDS)" 2>/dev/null | tr -d '\r')
-ckq T108-T117-cleanup-gone 0 "${T117LEFT:-x}"
+ckq T108-T118-cleanup-gone 0 "${T117LEFT:-x}"
 
 DUR=$(( $(date +%s) - START ))
 echo "==T-PASS=$PASS FAIL=$FAIL DUR=${DUR}s=="

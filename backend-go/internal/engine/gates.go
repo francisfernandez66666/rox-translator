@@ -718,7 +718,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						// 271 段交付仍是 271 行；若门禁拿 m[s] 原文 join，一段串台的 6 个 \n
 						// 会把 271 放大成 277，STR-01 误报整单驳回。折行与写回同一把尺子
 						// （fileproc.FoldTranslationNewlines 薄委托 mdFoldNewlines），禁止另写 replacer。
-						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(m[s]))
+						orderedTr = append(orderedTr, docGateFoldTr(m[s]))
 					}
 				}
 			} else {
@@ -735,14 +735,14 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						// ★ 这不是「未译出」（AGENTS §19 族二），不计 coverage.empty。
 						//   判据按**源文**判、不按 m 里存了什么判：identity 段本该不进上游，
 						//   谁往 m 里写了什么都不该改变交付形态。
-						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(s))
+						orderedTr = append(orderedTr, docGateFoldTr(s))
 						cov.Identity++
 						buckets[i] = 'i'
 						if ackOn {
 							ack[i+1] = true
 						}
 					case v != "" && !IsFailurePlaceholder(v):
-						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(v))
+						orderedTr = append(orderedTr, docGateFoldTr(v))
 						cov.Translated++
 						buckets[i] = 't'
 					default:
@@ -751,7 +751,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						//   **不认 `tr == s`**——identity 预填与 C3 回退都是 m[s]==s，拿它当判据会把
 						//   数字/日期/符号行整片算成未译出（客户面多出一批指向不存在问题的点名）。
 						//   交付形态＝原文，并写 ack：已知未译出，不参与 FID-02/03 判定。
-						orderedTr = append(orderedTr, fileproc.FoldTranslationNewlines(s))
+						orderedTr = append(orderedTr, docGateFoldTr(s))
 						cov.Empty++
 						buckets[i] = 'e'
 						if ackOn {
@@ -1111,9 +1111,12 @@ func docRootCauseAgg(items []string) []string {
 		}
 		if gi, ok := seen[ln]; ok {
 			// 合并细节：去掉「第 N 段 」前缀后拼到主条目，保留全部数字读数。
+			// ★ 工单153 F 条：内嵌分隔用顿号「、」而非分号「；」——驳回串 body 用「；」join 各元素，
+			//   若元素内部也用「；」，客户按「；」一数就比「共 N 处」多（工单153 共9处实列10条）。
+			//   顿号是元素内明细分隔，与元素间「；」分层，计数 len(docGateAgg) 天然等于明细条数。
 			detail := strings.TrimSpace(strings.TrimPrefix(item, ln))
 			if detail != "" && !strings.Contains(out[gi], detail) {
-				out[gi] += "；" + detail
+				out[gi] += "、" + detail
 			}
 			continue
 		}
@@ -1166,6 +1169,27 @@ func docGateAckEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// docGateProductLinesEnabled 交付产物行数口径开关（默认开，工单153 D2）。
+// `DOC_GATE_PRODUCT_LINES=0` ⇒ docGateFoldTr 不再折行，STR-01 的 translation 回到
+// 「逐段原值 join」形态（段内 \n 会放大行数，逐字节回到工单161 的 271/274 旧行为）。
+// 开档下 orderedTr 每段过 FoldTranslationNewlines，与写回产物同一把尺子——
+// 前置复现坐实：工单161 he seg88 一段含 3 个 \n 正是 271→274 的来源，折行后归 271。
+func docGateProductLinesEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_PRODUCT_LINES"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// docGateFoldTr 按行数口径开关决定段级译文是否折行（与写回链同一把尺子 U3）。
+func docGateFoldTr(tr string) string {
+	if docGateProductLinesEnabled() {
+		return fileproc.FoldTranslationNewlines(tr)
+	}
+	return tr
 }
 
 // docGateRescueMaxRounds 重译轮次硬上限（owner 口径「重试三次」）。

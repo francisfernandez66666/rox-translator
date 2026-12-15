@@ -10,6 +10,7 @@ package engine
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +112,31 @@ func TestAggregationDoesNotTouchReportHits(t *testing.T) {
 	_ = docRootCauseAgg(items)
 	if !reflect.DeepEqual(items, orig) {
 		t.Fatalf("聚合不许原地改传入切片（那是展示层输入），实得：%v", items)
+	}
+}
+
+// TestAggregatedCountMatchesShownDetails 工单153 F 条：驳回串「共 N 处」必须等于客户按
+// 分号数出的明细条数。内嵌明细改用顿号后，每条聚合元素不含「；」，body 按「；」split
+// 的条数 == len(docGateAgg)，计数天然一致（工单153 曾共9处实列10条）。
+func TestAggregatedCountMatchesShownDetails(t *testing.T) {
+	t.Setenv("DOC_ROOT_CAUSE_AGG", "1")
+	items := []string{
+		"英语 第 184 段 数字缺失：5.1",
+		"英语 第 184 段 译文新增源文没有的数字：5",
+		"英语 第 178 段 数字缺失：16",
+	}
+	got := docRootCauseAgg(items)
+	// 第184段两条合并成一个元素（顿号内嵌），第178段独立 ⇒ 共 2 个元素。
+	if len(got) != 2 {
+		t.Fatalf("期望 2 条根因，实得 %d：%v", len(got), got)
+	}
+	for _, g := range got {
+		if strings.Contains(g, "；") {
+			t.Fatalf("聚合元素内不应再有分号（会让客户多数一条），实得：%q", g)
+		}
+	}
+	body := strings.Join(got, "；")
+	if n := strings.Count(body, "；") + 1; n != len(got) {
+		t.Fatalf("按分号数的明细条数 %d 应等于计数 %d，body=%q", n, len(got), body)
 	}
 }
