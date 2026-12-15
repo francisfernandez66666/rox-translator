@@ -150,10 +150,10 @@ run_checks() {
         if [ "$probe" = "$EXPECT" ]; then
           ok "D3 探针档位=$EXPECT 与换 Key 后的期望一致"
         else
-          bad "D3 换 Key 后期望 $EXPECT，实得 ${probe:-空}：换的不是正在被读的那把 Key（查 llmsource from 档位）"
+          bad "D3 换 Key 后期望 ${EXPECT}，实得 ${probe:-空}：换的不是正在被读的那把 Key（查 llmsource from 档位）"
         fi
         ;;
-      *) bad "D3 --expect-probe 非法值 $EXPECT（只允许 ok/invalid/unreachable/unknown）" ;;
+      *) bad "D3 --expect-probe 非法值 ${EXPECT}（只允许 ok/invalid/unreachable/unknown）" ;;
     esac
   fi
 

@@ -110,22 +110,30 @@ describe('阶段档配额 rpm/tpm：后端结构体 ⇔ 前端面板 跨侧等�
     // 回填：nf[c.key] = { … rpm: num(s.rpm ?? 0), tpm: num(s.tpm ?? 0), … }
     expect(code, '主档回填行没有 rpm/tpm ⇒ 打开面板显示 0，再保存就把库里的值写成 0')
       .toMatch(/nf\[c\.key\]\s*=\s*\{[^}]*rpm:\s*num\(s\.rpm[^}]*tpm:\s*num\(s\.tpm/)
-    // 保存：payload[c.key] = { … rpm: Number(rest.rpm ?? 0), tpm: Number(rest.tpm ?? 0), … }
+    // 保存：payload[c.key] = { … rpm: quotaNum(rest.rpm), tpm: quotaNum(rest.tpm), … }
+    // 2026-12-14：改走 quotaNum（空串/脏值/负数折回 0＝未声明），不再裸 Number——
+    // 否则库里存过的负数脏值会被原样送回后端、整批 400。
     expect(code, '主档保存载荷没有 rpm/tpm ⇒ 运营在卡面填的配额送不到后端')
-      .toMatch(/payload\[c\.key\]\s*=\s*\{[^}]*rpm:\s*Number\(rest\.rpm[^}]*tpm:\s*Number\(rest\.tpm/)
+      .toMatch(/payload\[c\.key\]\s*=\s*\{[^}]*rpm:\s*quotaNum\(rest\.rpm\)[^}]*tpm:\s*quotaNum\(rest\.tpm\)/)
   })
 
   it('X4 0 是真实档位（未声明），前端输入框不得把下限抬到 1（B4：0 非脏值）', () => {
     const code = stripLineComments(readSource(PANEL_FILE, '模型面板'))
     // 主档与候选的 rpm/tpm 输入都带 min={0}；只要有一个写成 min={1}，
     // "未声明"这一档就从运营手里被拿走了（而读数上完全看不出来）。
-    const rpmInputs = Array.from(code.matchAll(/type="number"[^>]*min=\{(\d+)\}[^>]*value=\{num\([^)]*rpm/g))
-    const tpmInputs = Array.from(code.matchAll(/type="number"[^>]*min=\{(\d+)\}[^>]*value=\{num\([^)]*tpm/g))
+    const rpmInputs = Array.from(code.matchAll(/type="number"[^>]*min=\{(\d+)\}[^>]*value=\{quotaVal\([^)]*rpm/g))
+    const tpmInputs = Array.from(code.matchAll(/type="number"[^>]*min=\{(\d+)\}[^>]*value=\{quotaVal\([^)]*tpm/g))
     expect(rpmInputs.length, 'rpm 数字输入解析不到（主档 + 候选各一）⇒ 锚漂了，本条锁失明，判红').toBeGreaterThanOrEqual(2)
     expect(tpmInputs.length, 'tpm 数字输入解析不到（主档 + 候选各一）⇒ 锚漂了，本条锁失明，判红').toBeGreaterThanOrEqual(2)
     for (const inp of [...rpmInputs, ...tpmInputs]) {
       expect(Number(inp[1]), 'rpm/tpm 输入框下限不是 0 ⇒ "未声明"这一档在界面上按不下去').toBe(0)
     }
+    // ★ 2026-12-14 用户令：rpm/tpm 是**选填**。显示值必须走 quotaVal（0 显示空串），
+    // 写成 num(...) 会让每格都摆着 0、看起来必须填一个数；占位文案必须点明"留空=未声明"。
+    const optionalInputs = Array.from(code.matchAll(/value=\{quotaVal\([^)]*?(?:rpm|tpm)/g))
+    expect(optionalInputs.length, 'rpm/tpm 输入没走 quotaVal（0 应显示空串＝选填）⇒ 判据/实现失配，判红')
+      .toBeGreaterThanOrEqual(4)
+    expect(code, 'rpm/tpm 输入缺少「留空=未声明」占位提示（quotaPlaceholder）').toMatch(/quotaPlaceholder/)
   })
 
   it('X5 写侧校验边界与方案一致（0–100000 / 0–10000000，越界整批不收）', () => {
@@ -241,5 +249,35 @@ describe('阶段档配额 rpm/tpm：回填→保存不丢字段（现网缺陷�
     expect(payload.review.tpm).toBe(0)
     expect(payload.review.candidates?.[0]?.rpm).toBe(0)
     expect(payload.review.candidates?.[0]?.tpm).toBe(0)
+  })
+
+  it('B3 选填：未声明档显示空串，填了再清空 ⇒ 保存上送 0（用户令 2026-12-14）', async () => {
+    mocks.stageModels.mockResolvedValue({
+      success: true,
+      stages: {
+        review: { provider: 'primary', api_base: 'https://p.example/v1', model: 'model-p' },
+      },
+    })
+    render(createElement(ModelsP))
+    const saveBtn = await screen.findByText('保存分阶段模型')
+    await waitFor(() => expect(document.querySelector('input[value="model-p"]')).toBeTruthy())
+
+    // 未声明（缺字段/0）⇒ 输入框显示空串而不是 0，否则"选填"在界面上不成立。
+    const rpm = screen.getByTestId('stage-review-rpm') as HTMLInputElement
+    const tpm = screen.getByTestId('stage-review-tpm') as HTMLInputElement
+    expect(rpm.value, '未声明档的 rpm 输入显示 0 ⇒ 用户会以为必须填').toBe('')
+    expect(tpm.value, '未声明档的 tpm 输入显示 0 ⇒ 用户会以为必须填').toBe('')
+
+    // 填了又清空（改主意）：空串必须折回 0，且不把 NaN/'' 送进接口。
+    fireEvent.change(rpm, { target: { value: '60' } })
+    expect(rpm.value).toBe('60')
+    fireEvent.change(rpm, { target: { value: '' } })
+    expect(rpm.value).toBe('')
+
+    fireEvent.click(saveBtn)
+    await waitFor(() => expect(mocks.stageModelsSave).toHaveBeenCalled())
+    const payload = mocks.stageModelsSave.mock.calls[0][0] as Record<string, any>
+    expect(payload.review.rpm).toBe(0)
+    expect(payload.review.tpm).toBe(0)
   })
 })

@@ -14,6 +14,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -61,15 +62,17 @@ func TestDocGateFoldsDeliveryNewlines(t *testing.T) {
 	srcs := make([]string, 271)
 	trs := make([]string, 271)
 	for i := range srcs {
-		srcs[i] = "源文段"
+		srcs[i] = fmt.Sprintf("源文段 %d", i+1)
 		trs[i] = "תרגום רגיל"
 	}
 	trs[84] = strings.Repeat("שורה\n", 6) + "שורה"
-	joinedTr := make([]string, 271)
-	for i, v := range trs {
-		joinedTr[i] = fileproc.FoldTranslationNewlines(v)
+	// ★ 交付形态必须由门禁自己重建（docGateProductText），**不许在测试里替它折行**：
+	//   自折一笔等于把「门禁接线」那一跳排除在射程外（M0460 曾因此 lock-stayed-green）。
+	prod := docGateProductText(context.Background(), "he", srcs, trs)
+	if got := strings.Count(prod, "\n") + 1; got != len(srcs) {
+		t.Fatalf("门禁重建的交付形态行数 %d ≠ 段数 %d（折行没接线）", got, len(srcs))
 	}
-	rep := translationqa.RunDocument(strings.Join(srcs, "\n"), strings.Join(joinedTr, "\n"), "he")
+	rep := translationqa.RunDocument(strings.Join(srcs, "\n"), prod, "he")
 	for _, h := range rep.Hits {
 		if h.ID == "STR-01" {
 			t.Fatalf("折行后门禁仍误报 STR-01：%s", h.Detail)
