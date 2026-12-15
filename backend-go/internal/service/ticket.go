@@ -775,9 +775,13 @@ func (s *TicketService) StartStallSweep() {
 				if rerr != nil {
 					return
 				}
-				if n > 0 {
+				// ★ 2026-12-15 孤儿补偿：RequeueStalledTickets 只把 ticket 翻回 queued，
+				//   不建 job；若旧 job 已 done/dead，工单将永久排队无人领取。补建 job 让
+				//   「已重新排队」这句告警名副其实。判据唯一出口在 store.FindQueuedTicketsWithoutJob。
+				built := s.RequeueOrphanJobs(context.Background())
+				if n > 0 || built > 0 {
 					s.Store.CreateAlert(0, "warning", "stall",
-						fmt.Sprintf("检测到 %d 个翻译卡死工单（>20min 无进展），已自动重新排队续跑", n))
+						fmt.Sprintf("检测到 %d 个翻译卡死工单（>20min 无进展），已重新排队并为 %d 个孤儿工单补建任务续跑", n, built))
 				}
 			}()
 		}
@@ -1398,5 +1402,11 @@ func (s *TicketService) BootResume() {
 	}
 	if n, err := s.Store.RequeueStalledTickets(0); err == nil && n > 0 {
 		log.Printf("[boot-resume] 已重新排队 %d 个中断工单", n)
+	}
+	// ★ 2026-12-15 孤儿补偿：上面的状态回退只改 ticket.status，不建 job——旧 job 已 done/dead
+	//   时工单会永久卡在 queued（工单 162 现网形态）。这里为所有「queued 无活跃 job」的工单补建。
+	//   关档 TICKET_ORPHAN_JOBS=0 时 RequeueOrphanJobs 直接返回 0，逐字节回退到旧行为。
+	if built := s.RequeueOrphanJobs(context.Background()); built > 0 {
+		log.Printf("[boot-resume] 已为 %d 个排队孤儿工单补建 job", built)
 	}
 }
