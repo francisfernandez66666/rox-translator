@@ -49,6 +49,11 @@ func TestSourceFragmentNoP0ArchivesSAFRAG(t *testing.T) {
 		if h.ID == idFID01 || h.ID == idSRC02A || h.ID == idSTR03 || h.ID == idFID07 {
 			t.Errorf("碎片编号的四类断言不应报 P0，实际：%s %s %s", h.ID, h.Severity, h.Detail)
 		}
+		// ★ U2：源文畸形归档只进 SourceIssues，绝不进 Hits（M0541：误写进 Hits 须红）。
+		//   本夹具源不含 0901，正常流程下不会有 SRC-01 命中，出现即归档走错了出口。
+		if h.ID == idSRC01 {
+			t.Fatalf("Hits 中不应有 SA-FRAG/SRC-01 归档（归档只进 SourceIssues），实际：%s %s", h.ID, h.Detail)
+		}
 	}
 	found := false
 	for _, si := range r.SourceIssues {
