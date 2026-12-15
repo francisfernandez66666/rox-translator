@@ -1021,8 +1021,9 @@ export default function TicketsPage() {
               render: (row) => fmtTime(row.created_at) },
             { key: 'op', title: t('org.colActions'), width: 280,
               // 操作列按 status 条件渲染整组按钮（draft→运行、completed→下载/反馈、
-              // completed|cancelled→删除、queued|in_progress→取消），一律"该状态才露这个钮"，
-              // 而不是全渲染再置灰：工单状态互斥，置灰态反而让人以为稍后能点。详情钮恒在。
+              // queued|in_progress→取消），一律"该状态才露这个钮"；删除钮与详情钮则恒在、
+              // 不受状态限制（2026-12-15 全状态可删，未完成态后端删前自动取消）。
+              // 置灰态反而让人以为稍后能点，故条件渲染而非全渲染再置灰。
               render: (row) => (
                 <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
                   {row.status === 'draft' && (
@@ -1083,12 +1084,16 @@ export default function TicketsPage() {
                   {row.status === 'completed' && (
                     <Link onClick={() => openFeedback(row)}><Icon n="chat" /> {t('fb.entry')}</Link>
                   )}
-                  {['completed', 'cancelled'].includes(row.status) && (
-                    <Link tone="danger" onClick={() => deleteTicket(row)}><Icon n="trash" /> {t('common.delete')}</Link>
-                  )}
                   {['queued', 'in_progress'].includes(row.status) && (
                     <Link onClick={() => cancelTicket(row)}>{t('tk.cancel')}</Link>
                   )}
+                  {/* 全状态可删（2026-12-15）：已驳回 rejected、草稿 draft、审批中 pending_approval、
+                      已批准 approved、失败等一切状态都露删除钮；未完成态（queued/in_progress）
+                      后端删前会自动取消（CancelTicket + ticket_cancel 审计），用户点一次即删。
+                      ★ 位置刻意放在「取消」之后、「详情」之前：progress_ws.dom 那批按「操作列
+                      第一个按钮」定位（in_progress＝取消、completed＝下载），挪到取消之前会
+                      改变第一个按钮语义、把那些用例搞坏。 */}
+                  <Link tone="danger" data-testid="tk-row-delete" onClick={() => deleteTicket(row)}><Icon n="trash" /> {t('common.delete')}</Link>
                   <Link onClick={() => toggleDetail(row)}>{t('tk.detail')}</Link>
                 </div>
               ) },

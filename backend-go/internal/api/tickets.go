@@ -48,6 +48,7 @@ import (
 	"translator/internal/engine"
 	apierrors "translator/internal/errors"
 	"translator/internal/fileproc"
+	"translator/internal/observability"
 	"translator/internal/orchestrator"
 	"translator/internal/qa"
 	"translator/internal/store"
@@ -1521,14 +1522,19 @@ func textDeliverableName(f *store.TicketFile) string {
 	return base + "-translated" + filepath.Ext(p)
 }
 
-// handleTicketDelete 删除已完成工单及其关联文件（创建者或超管；弹窗确认由前端负责）。
+// handleTicketDelete 删除任意状态的工单及其关联文件（创建者或超管；弹窗确认由前端负责）。
+// 状态机通用：所有状态都可删。对未完成态（排队中/翻译中）先走一遍取消语义——
+// CancelTicket 把 status 落 cancelled，让在途 worker 的心跳守卫（service/ticket.go）看到取消、
+// 放弃计费/完成态/通知；随后再删。顺序不能反：先删则 worker 在两次心跳之间看不到取消态，
+// 虽不会复活工单（写回全是 UPDATE、删后 0 行受影响），但会白跑一段 LLM。
+// 取消成功而删除失败时留下 cancelled 单（用户可再次删），比「已删但 worker 还在跑」安全。
 func (s *Server) handleTicketDelete(w http.ResponseWriter, r *http.Request) {
 	u := s.authUser(r)
 	if u == nil {
 		s.writeError(w, r, apierrors.New(apierrors.ErrUnauthorized, "未登录"))
 		return
 	}
-	// 校验链：登录 → body id 合法 → 工单存在 → 仅创建者/超管 → 进行中/排队中禁删
+	// 校验链：登录 → body id 合法 → 工单存在 → 仅创建者/超管 → 未完成态先取消 → 删除
 	var req struct {
 		ID int64 `json:"id"`
 	}
@@ -1545,10 +1551,18 @@ func (s *Server) handleTicketDelete(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, apierrors.New(apierrors.ErrForbidden, "无权删除他人工单"))
 		return
 	}
-	// 删除状态闸口：排队/翻译中禁删（避免 worker 写回已删工单），完成/取消才可删
+	// 未完成态自动取消：只用 store.CancelTicket 这一处出口（与 handleTicketCancel 同口径 U3），
+	// 它内部只接受 queued/in_progress，其余状态零行受影响返回 error——这里按本 handler 当前
+	// 读到的状态判断，不把那类 error 当故障（并发下状态可能已被别的请求推进）。
 	if t.Status == store.TicketInProgress || t.Status == store.TicketQueued {
-		s.writeError(w, r, apierrors.New(apierrors.ErrValidation, "工单正在翻译中，无法删除"))
-		return
+		if cerr := s.Store.CancelTicket(req.ID); cerr != nil {
+			// 并发窗口：工单已被取消/完成/推进到别态，仍允许继续删——最终态以删除结果为准。
+			observability.Warn(r.Context(), "删除工单：自动取消未生效（状态已被并发推进，继续删除）",
+				"ticket_id", req.ID, "status", t.Status, "err", cerr.Error())
+		} else {
+			// 留痕：删除未完成单时确实先走了取消（可追溯，也是 D2 判据的观察点）。
+			s.Store.LogAudit(s.effTenant(r, u), u.ID, "ticket_cancel", "tickets", t.TicketNo+"（删除前自动取消）")
+		}
 	}
 	if err := s.Store.DeleteTicketWithFiles(req.ID, s.effTenant(r, u)); err != nil {
 		s.writeError(w, r, apierrors.New(apierrors.ErrInternal, publicErrMessage(r.Context(), err)))
