@@ -21,13 +21,17 @@ import (
 	"time"
 
 	"translator/internal/config"
+	"translator/internal/store"
 )
 
 // seedReviewEvals 给 store 写一份 stage_models，其中 review_evals 指向指定的 base/key。
+// ★ 按生产形态写密文（写侧 encryptStage 用 store.EncryptSecret）：夹具若写真文，
+//
+//	会掩盖「resolveJudge 把 enc:v1: 密文当 Bearer 发出」这类缺陷（工单153 现网实证）。
 func seedReviewEvals(t *testing.T, s *Server, base, key string) {
 	t.Helper()
 	m := config.StageModels{
-		config.StageReviewEvals: {APIBase: base, APIKey: key, Model: "judge-test"},
+		config.StageReviewEvals: {APIBase: base, APIKey: store.EncryptSecret(key), Model: "judge-test"},
 	}
 	raw, _ := json.Marshal(m)
 	if err := s.Store.SetConfig("stage_models", string(raw)); err != nil {
@@ -88,6 +92,37 @@ func TestEvalsKeyProbeSplitInvalidVersusGlobalOK(t *testing.T) {
 	// 全局探针仍 ok（两格分裂）——显式拨一次全局探针读点。
 	s.llmKeyProbeState(context.Background())
 	waitProbeStatus(t, llmKeyProbeOK)
+}
+
+// TestEvalsKeyProbeDecryptsCipherKey 库内 review_evals key 是 enc:v1: 密文时，探针必须
+// 解密成明文再当 Bearer 发出（工单153 现网：密文当 key 恒 401 ⇒ 健康面假 invalid）。
+// 假上游只在 Bearer 等于明文时回 200，密文/损坏值一律 401——修复前这条必红在 invalid。
+func TestEvalsKeyProbeDecryptsCipherKey(t *testing.T) {
+	t.Setenv("EVALS_KEY_PROBE_TTL_SEC", "300")
+	t.Setenv("EVALS_KEY_PROBE", "1")
+	resetEvalsKeyProbe()
+	t.Cleanup(resetEvalsKeyProbe)
+
+	const plainKey = "pk-mobwo-REAL-plaintext"
+	judge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer "+plainKey {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer judge.Close()
+
+	s, _ := newModelsSaveServer(t)
+	s.Cfg.OnlineAPIBase = "http://127.0.0.1:1"
+	s.Cfg.OnlineAPIKey = "sk-global"
+	seedReviewEvals(t, s, judge.URL, plainKey) // helper 内部 store.EncryptSecret 写密文
+
+	st, _ := s.evalsKeyProbeState(context.Background())
+	if st != llmKeyProbeUnknown {
+		t.Fatalf("首读必须回 unknown（异步探测），实得 %q", st)
+	}
+	waitEvalsProbeStatus(t, llmKeyProbeOK) // 密文被正确解密 ⇒ 假上游收到明文 Bearer ⇒ ok
 }
 
 // TestEvalsKeyProbeUnconfiguredIsUnknown 未配独立档按 unknown 放行。

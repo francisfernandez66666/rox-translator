@@ -265,6 +265,40 @@ func TestResolveJudgePriority(t *testing.T) {
 	}
 }
 
+// TestResolveJudgeDecryptsCipherStageKey 库内 stage key 是 enc:v1: 密文时必须解密成明文返回。
+// 工单153 现网：写侧 encryptStage 落密文，resolveJudge 旧实现直接返回密文当 Bearer ⇒ 上游恒 401，
+// 评分腿静默失败、健康面 evals_key_probe 恒 invalid。与 qualityjudge 的 stage key 解密同口径。
+func TestResolveJudgeDecryptsCipherStageKey(t *testing.T) {
+	pinSQLite(t)
+	cfg := config.Default()
+	cfg.OnlineAPIBase = "https://online.example/v1"
+	cfg.OnlineAPIKey = "sk-online"
+	cfg.OnlineAPIKeyIsPlaceholder = false
+	cfg.OnlineAPIKeyOrigin = config.OriginAPIKeyEnv
+	cfg.OnlineModel = "online-model"
+	st := newStore(t)
+
+	const plain = "pk-mobwo-REAL-plaintext"
+	sm := config.StageModels{
+		config.StageReviewEvals: {APIBase: "https://rv.example/v1", APIKey: store.EncryptSecret(plain), Model: "rv-model"},
+	}
+	b, _ := json.Marshal(sm)
+	if err := st.SetConfig("stage_models", string(b)); err != nil {
+		t.Fatalf("写入密文 stage_models 失败: %v", err)
+	}
+	e := New(cfg, nil, st, "sk-judge")
+	if base, key, model := e.resolveJudge("review"); base != "https://rv.example/v1" || key != plain || model != "rv-model" {
+		t.Fatalf("密文 key 必须解密成明文返回，实得 base=%q key=%q model=%q", base, key, model)
+	}
+	// 损坏密文 ⇒ 解密失败 ⇒ 回退全局明文 Key（不把 enc:v1: 当 Bearer 发出）
+	sm[config.StageReviewEvals] = config.StageModel{APIBase: "https://rv.example/v1", APIKey: "enc:v1:@@坏@@", Model: "rv-model"}
+	b, _ = json.Marshal(sm)
+	_ = st.SetConfig("stage_models", string(b))
+	if _, key, _ := e.resolveJudge("review"); key != cfg.OnlineAPIKey {
+		t.Fatalf("损坏密文应回退全局 Key，实得 %q", key)
+	}
+}
+
 // TestResolveJudgeInheritsLiveKeyNotStartupCfg 是 ㊻「每台热加载」落在 Judge 这条腿上的锁。
 // 现场：一台实例**启动时**全局没配 Key（config.Default() 生成随机占位符），
 // 运营**之后**在另一台实例的管理台存了可用 Key，本机库里能读到——

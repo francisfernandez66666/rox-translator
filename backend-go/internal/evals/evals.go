@@ -19,6 +19,7 @@ import (
 	"translator/internal/config"
 	"translator/internal/llm"
 	"translator/internal/llmsource"
+	"translator/internal/secret"
 	"translator/internal/store"
 )
 
@@ -87,6 +88,23 @@ func (e *Evaluator) judgeKeyUsable(key string) bool {
 	return true
 }
 
+// judgeStageKey 把 stage_models 里的 Judge Key 还原成可直接当 Bearer 发出的明文。
+// 库内写侧统一用 store.EncryptSecret 加密（enc:v1: 前缀），历史明文由 DecryptSecret 原样放行；
+// 解密失败（密文损坏/JWT_SECRET 变更）返回空串，让 resolveJudge 回退到全局快照 key。
+// ★ 与 qualityjudge.modelForStage 的 stage key 解密是同一把尺（U3）：漏掉这一步，
+//
+//	enc:v1: 密文会被当明文 Bearer 发出，上游恒 401——评分腿静默失败、健康探针恒 invalid。
+func judgeStageKey(stored string) string {
+	if stored == "" {
+		return ""
+	}
+	plain := store.DecryptSecret(stored)
+	if plain == "" || secret.IsSecretMasked(plain) {
+		return ""
+	}
+	return plain
+}
+
 // resolveJudge 解析 Judge 模型的 base/key/model。
 // 优先级：stage_models[初翻评估/校对评估] → stage_models.evals（旧键兼容）→ ModelRoutes → Online*。
 // 参数 taskType: "translate"=初翻评估（initial_evals），"review"=校对评估（review_evals）。
@@ -106,15 +124,15 @@ func (e *Evaluator) resolveJudge(taskType string) (base, key, model string) {
 			var m config.StageModels
 			if json.Unmarshal([]byte(raw), &m) == nil {
 				if sm, ok := m[stage]; ok && sm.APIBase != "" && sm.Model != "" {
-					if sm.APIKey != "" {
-						return sm.APIBase, sm.APIKey, sm.Model
+					if key := judgeStageKey(sm.APIKey); key != "" {
+						return sm.APIBase, key, sm.Model
 					}
 					return sm.APIBase, snap.OnlineAPIKey, sm.Model
 				}
 				// 旧键兜底：未区分初翻/校对评估时共用 evals 阶段配置
 				if sm, ok := m[config.StageEvals]; ok && sm.APIBase != "" && sm.Model != "" {
-					if sm.APIKey != "" {
-						return sm.APIBase, sm.APIKey, sm.Model
+					if key := judgeStageKey(sm.APIKey); key != "" {
+						return sm.APIBase, key, sm.Model
 					}
 					return sm.APIBase, snap.OnlineAPIKey, sm.Model
 				}

@@ -18,32 +18,41 @@
 #        UAT/临时实例做（T108），现网只认「字段+新鲜度+与库侧粗判不矛盾」。
 #   D2   `/metrics` 的 `translator_adaptive_domains > 0`——必须在跑过一单真实
 #        翻译后读（空闲进程 Domains=0 正常）；读不到该行按"没测到"退 2，不判绿。
+#   D4   `/api/health` 有 `evals_key_probe` ∈ 同款四态，且 `evals_key_probe_checked_at`
+#        新鲜（TTL+60s）——工单153：全局探针 ok 而 review_evals 评分腿 401 的分裂
+#        必须在这格看见。字段缺失（EVALS_KEY_PROBE=0 关档或旧二进制）按 SKIP 退 2，
+#        不判绿；只探全局的 D1 永远替代不了这一格。
 #
-#   D3（人工换 Key 后单独跑）：`--expect-probe=ok|invalid` 比对当前档位。
+#   D3（人工换 Key 后单独跑）：`--expect-probe=ok|invalid` 比对全局档位，
+#        `--expect-evals-probe=ok|invalid` 比对评分腿档位。
 #        换 Key 后等待 ≤ TTL，档位应从 invalid 翻 ok；翻不动就是换错了 Key。
 #
 # 退出码：0 全绿；1 有红灯；2 有 N 项没测到（不判绿，也不当作通过）。
 # 用法：
 #   bash deploy/check_upstream_credential_face.sh [BASE_URL]
 #   bash deploy/check_upstream_credential_face.sh [BASE_URL] --expect-probe=ok
+#   bash deploy/check_upstream_credential_face.sh [BASE_URL] --expect-evals-probe=ok
 #   bash deploy/check_upstream_credential_face.sh --selftest
-# 环境覆盖：CURL_MAX_TIME / LLM_KEY_PROBE_TTL_SEC / SQLITE_DB / TRANSLATOR_DSN /
-#   PG_DSN（D1b 的库侧粗判，二者都不存在则 D1b 按"没测到"处理）。
+# 环境覆盖：CURL_MAX_TIME / LLM_KEY_PROBE_TTL_SEC / EVALS_KEY_PROBE_TTL_SEC /
+#   SQLITE_DB / TRANSLATOR_DSN / PG_DSN（D1b 的库侧粗判，二者都不存在则 D1b 按"没测到"处理）。
 # ============================================================================
 set -uo pipefail
 
 BASE="${1:-${UPSTREAM_FACE_BASE:-http://127.0.0.1:8789}}"
 EXPECT=""
+EXPECT_EVALS=""
 SELFTEST=0
 for a in "$@"; do
   case "$a" in
     --expect-probe=*) EXPECT="${a#--expect-probe=}" ;;
+    --expect-evals-probe=*) EXPECT_EVALS="${a#--expect-evals-probe=}" ;;
     --selftest) SELFTEST=1 ;;
     http://*|https://*) BASE="$a" ;;
   esac
 done
 CURL_MAX_TIME="${CURL_MAX_TIME:-10}"
 TTL="${LLM_KEY_PROBE_TTL_SEC:-300}"
+EVALS_TTL="${EVALS_KEY_PROBE_TTL_SEC:-300}"
 FAIL=0
 SKIP=0
 
@@ -78,15 +87,18 @@ face_curl() {
 run_checks() {
   local base="$1"
   FAIL=0; SKIP=0
+  # D4 必须在 /metrics 覆盖 body 之前从同一次 health 响应里取走，不能事后重拨。
+  local probe="" checked="" evals_probe="" evals_checked=""
 
   # ---------- D1 字段与新鲜度 ----------
   face_curl "$base/api/health"
   if [ "$code" != "200" ]; then
     bad "D1 /api/health HTTP ${code}（不是 200）：主站不可用，探针无从谈起"
-    probe=""; checked=""
   else
     probe=$(printf '%s' "$body" | jget llm_key_probe)
     checked=$(printf '%s' "$body" | jget llm_key_probe_checked_at)
+    evals_probe=$(printf '%s' "$body" | jget evals_key_probe)
+    evals_checked=$(printf '%s' "$body" | jget evals_key_probe_checked_at)
   fi
   case "$probe" in
     ok|invalid|unreachable|unknown) ok "D1 llm_key_probe=$probe" ;;
@@ -143,7 +155,40 @@ run_checks() {
     fi
   fi
 
+  # ---------- D4 evals 评分腿 Key 健康面（工单153，关档 SKIP 不判绿） ----------
+  if [ -z "$evals_probe" ]; then
+    skip "D4 health 无 evals_key_probe（EVALS_KEY_PROBE=0 或旧二进制）：评分腿 Key 没测到"
+  else
+    case "$evals_probe" in
+      ok|invalid|unreachable|unknown) ok "D4 evals_key_probe=$evals_probe" ;;
+      *) bad "D4 evals_key_probe 非法档位（得 ${evals_probe}）：四态契约未接出" ;;
+    esac
+    if [ -z "$evals_checked" ] || [ "$evals_checked" = "0" ]; then
+      bad "D4 evals_key_probe_checked_at=${evals_checked:-缺字段}（0=从未探过）"
+    else
+      local enow=$(( $(date +%s) - evals_checked ))
+      local eceiling=$(( EVALS_TTL + 60 ))
+      if [ "$enow" -le "$eceiling" ] && [ "$enow" -ge -60 ]; then
+        ok "D4 evals 探针新鲜度 ${enow}s ≤ ${eceiling}s"
+      else
+        bad "D4 evals 探针已过期：checked_at=${evals_checked}（${enow}s 前，上限 ${eceiling}s）"
+      fi
+    fi
+  fi
+
   # ---------- D3 换 Key 后翻档（可选，人工动作后单独跑） ----------
+  if [ -n "$EXPECT_EVALS" ]; then
+    case "$EXPECT_EVALS" in
+      ok|invalid|unreachable|unknown)
+        if [ "$evals_probe" = "$EXPECT_EVALS" ]; then
+          ok "D3b evals 档位=$EXPECT_EVALS 与换 Key 后的期望一致"
+        else
+          bad "D3b 换 review_evals 的 Key 后期望 ${EXPECT_EVALS}，实得 ${evals_probe:-空}：换的不是评分腿在读的那把 Key"
+        fi
+        ;;
+      *) bad "D3b --expect-evals-probe 非法值 ${EXPECT_EVALS}（只允许 ok/invalid/unreachable/unknown）" ;;
+    esac
+  fi
   if [ -n "$EXPECT" ]; then
     case "$EXPECT" in
       ok|invalid|unreachable|unknown)
@@ -190,7 +235,11 @@ class H(BaseHTTPRequestHandler):
             else:
                 checked = int(now)
                 probe = 'ok'
-            b = json.dumps({'llm_key_probe': probe, 'llm_key_probe_checked_at': checked}).encode()
+            d = {'llm_key_probe': probe, 'llm_key_probe_checked_at': checked}
+            if MODE != 'evals-omit':
+                d['evals_key_probe'] = probe
+                d['evals_key_probe_checked_at'] = checked
+            b = json.dumps(d).encode()
             self.send_response(200)
             self.send_header('Content-Type','application/json')
             self.end_headers(); self.wfile.write(b); return
