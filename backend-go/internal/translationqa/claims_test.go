@@ -4,6 +4,7 @@ package translationqa
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"translator/internal/numberclaim"
@@ -114,4 +115,179 @@ func TestRunDocumentAckWithClaimsDowngradesP1(t *testing.T) {
 		}
 	}
 	t.Fatal("应产生一条 FID-01 命中")
+}
+
+// TestRunDocumentAckWithClaimsHitClearsFID01 认领命中时 FID-01 被剔除、不产生 P0。
+func TestRunDocumentAckWithClaimsHitClearsFID01(t *testing.T) {
+	ctx := claimCtx()
+	res := &fakeResolver{accept: map[string]string{"7": "July"}}
+	rep := RunDocumentAckWithClaims(ctx, "7月上线", "July launch", "", "en", nil, BaselinePolicy(), res)
+	for _, h := range rep.Hits {
+		if h.ID == idFID01 {
+			t.Fatalf("认领回执放行后不应再有 FID-01：%+v", h)
+		}
+	}
+}
+
+// TestClaimUnavailableStrictKeepsP0 NUM_CLAIM_UNAVAILABLE=strict 时判据不可用维持 P0 阻断。
+func TestClaimUnavailableStrictKeepsP0(t *testing.T) {
+	ctx := claimCtx()
+	src, tr := "7月上线", "July launch"
+	t.Setenv("NUM_CLAIM_UNAVAILABLE", "strict")
+	rep := RunDocumentAckWithClaims(ctx, src, tr, "", "en", nil, BaselinePolicy(), nil)
+	found := false
+	for _, h := range rep.Hits {
+		if h.ID == idFID01 {
+			found = true
+			if h.Severity != "P0" {
+				t.Fatalf("strict 档应维持 P0，实得 %s", h.Severity)
+			}
+		}
+	}
+	if !found || rep.State != "BLOCK" {
+		t.Fatalf("strict 档不可用时应出 FID-01 P0 并 BLOCK，实得 state=%s hits=%+v", rep.State, rep.Hits)
+	}
+	// 默认 warn 档维持 P1 不阻断（反向对照）。
+	t.Setenv("NUM_CLAIM_UNAVAILABLE", "warn")
+	rep2 := RunDocumentAckWithClaims(ctx, src, tr, "", "en", nil, BaselinePolicy(), nil)
+	for _, h := range rep2.Hits {
+		if h.ID == idFID01 && h.Severity != "P1" {
+			t.Fatalf("warn 档不可用应降 P1，实得 %s", h.Severity)
+		}
+	}
+	if rep2.State == "BLOCK" {
+		t.Fatalf("warn 档不得 BLOCK：%+v", rep2.Hits)
+	}
+}
+
+// strictProductResolver 模拟生产证据校验：只有在本次 target 里逐字出现 evidence 才放行。
+type strictProductResolver struct {
+	accept map[string]string // literal → evidence
+	err    error
+	seen   []string // 收到过的 target 段
+}
+
+func (s *strictProductResolver) ClaimNumbers(ctx context.Context, src, tgt, lang string, missing []numberclaim.Claim) ([]numberclaim.Claim, error) {
+	s.seen = append(s.seen, tgt)
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := make([]numberclaim.Claim, 0)
+	for _, m := range missing {
+		if ev, ok := s.accept[m.Literal]; ok && strings.Contains(tgt, ev) {
+			out = append(out, numberclaim.Claim{Literal: m.Literal, Value: m.Value, Evidence: ev, Reason: "映射"})
+		}
+	}
+	return out, nil
+}
+
+func (s *strictProductResolver) ClaimMeaning(ctx context.Context, src, tgt, lang, concept string) (string, string, error) {
+	return "", "", nil
+}
+
+// TestFID07ClaimsThreeLegs FID-07 认领三层：命中清 P0 / 证据不在产物仍 P0 / 不可用降 P1。
+func TestFID07ClaimsThreeLegs(t *testing.T) {
+	ctx := claimCtx()
+	// 译文保留数字字面量 7（FID-01 不触发），只让产物缺 7 —— 独立测 FID-07。
+	src, tr := "7月上线", "7 July launch"
+
+	// ① 产物含 July：回执命中 ⇒ 无 FID-07。
+	hit := &strictProductResolver{accept: map[string]string{"7": "July"}}
+	rep := RunDocumentAckWithClaims(ctx, src, tr, "July launch", "en", nil, BaselinePolicy(), hit)
+	for _, h := range rep.Hits {
+		if h.ID == idFID07 {
+			t.Fatalf("产物证据命中后不应再有 FID-07：%+v", h)
+		}
+	}
+	// ② 产物不含证据（译文含 July，但产物是「上线」）：必须仍判 FID-07 P0，
+	//    并证明传给认领层的是产物文本而不是译文（否则 July 会在译文侧命中而误放行）。
+	miss := &strictProductResolver{accept: map[string]string{"7": "July"}}
+	rep2 := RunDocumentAckWithClaims(ctx, src, tr, "上线", "en", nil, BaselinePolicy(), miss)
+	foundP0 := false
+	for _, h := range rep2.Hits {
+		if h.ID == idFID07 && h.Severity == "P0" {
+			foundP0 = true
+		}
+	}
+	if !foundP0 {
+		t.Fatalf("产物不含证据时 FID-07 必须仍判 P0：%+v", rep2.Hits)
+	}
+	seenProduct := false
+	for _, tgt := range miss.seen {
+		if strings.Contains(tgt, "July") {
+			t.Fatalf("FID-07 认领入参误用了译文而非产物：%v", miss.seen)
+		}
+		if tgt == "上线" {
+			seenProduct = true
+		}
+	}
+	if !seenProduct {
+		t.Fatalf("FID-07 认领应把产物文本交给 resolver，实得入参 %v", miss.seen)
+	}
+	// ③ 判据不可用：FID-07 降 P1（默认 warn）。
+	deg := RunDocumentAckWithClaims(ctx, src, tr, "July launch", "en", nil, BaselinePolicy(), &strictProductResolver{err: context.DeadlineExceeded})
+	foundP1 := false
+	for _, h := range deg.Hits {
+		if h.ID == idFID07 {
+			if h.Severity != "P1" {
+				t.Fatalf("不可用应降 P1，实得 %s", h.Severity)
+			}
+			foundP1 = true
+		}
+	}
+	if !foundP1 {
+		t.Fatalf("不可用时 FID-07 应出 P1 警告：%+v", deg.Hits)
+	}
+}
+
+// TestTitleFidelityClaimReceiptDecidesNear 近义写法放行只认认领回执（静态近义表不再单独放行）。
+func TestTitleFidelityClaimReceiptDecidesNear(t *testing.T) {
+	ctx := claimCtx()
+	src := "# Project 0901 副本\n正文占位行"
+	tr := "# Project 0901 גרסה\nbody placeholder line"
+	// 无回执（resolver 给空证据）：即使命中静态近义词 גרסה 也必须判 P0。
+	noEv := &fakeResolver{}
+	rep := RunDocumentAckWithClaims(ctx, src, tr, "", "he", nil, BaselinePolicy(), noEv)
+	if !hasSRC01(t, rep, "P0") {
+		t.Fatalf("无回执时近义写法应判 P0：%+v", rep.Hits)
+	}
+	// 有回执（evidence=גרסה 逐字在译文）：判 P1 近义放行，不判 P0。
+	withEv := &fakeResolver{mean: "גרסה"}
+	rep2 := RunDocumentAckWithClaims(ctx, src, tr, "", "he", nil, BaselinePolicy(), withEv)
+	if !hasSRC01(t, rep2, "P1") {
+		t.Fatalf("有回执时近义写法应判 P1：%+v", rep2.Hits)
+	}
+	for _, h := range rep2.Hits {
+		if h.ID == idSRC01 && h.Severity == "P0" {
+			t.Fatalf("有回执时不应判 P0：%+v", h)
+		}
+	}
+}
+
+// TestTitleFidelityNoWordlistUsesClaims 无词表语种在认领层接入后按回执结论判（不再一律 U2 归档）。
+func TestTitleFidelityNoWordlistUsesClaims(t *testing.T) {
+	ctx := claimCtx()
+	src := "# Project 0901 副本\n正文占位行"
+	tr := "# Project 0901 עותק\nbody placeholder line"
+	// 有回执 ⇒ 近义 P1（拿不到定稿词表，不视为 P0）。
+	rep := RunDocumentAckWithClaims(ctx, src, tr, "", "xx", nil, BaselinePolicy(), &fakeResolver{mean: "עותק"})
+	if !hasSRC01(t, rep, "P1") {
+		t.Fatalf("无词表语种有回执应判 P1：%+v hits=%+v sourceIssues=%+v", rep.Hits, rep.Hits, rep.SourceIssues)
+	}
+	// 无回执 ⇒ P0。
+	rep2 := RunDocumentAckWithClaims(ctx, src, tr, "", "xx", nil, BaselinePolicy(), &fakeResolver{})
+	if !hasSRC01(t, rep2, "P0") {
+		t.Fatalf("无词表语种无回执应判 P0：%+v", rep2.Hits)
+	}
+}
+
+// hasSRC01 报告里是否有指定严重度的 SRC-01 命中。
+func hasSRC01(t *testing.T, rep *Report, sev string) bool {
+	t.Helper()
+	for _, h := range rep.Hits {
+		if h.ID == idSRC01 && h.Severity == sev {
+			return true
+		}
+	}
+	return false
 }

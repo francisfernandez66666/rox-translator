@@ -62,13 +62,13 @@ func (e *Engine) chatUsabilityIssue(ctx context.Context, src, srcLang, targetLan
 		}
 		return "identity" // 源/目标语言不同却原样回吐：不是翻译
 	}
-	if !IsTranslationUsable(src, out) {
+	if translationUsabilityIssueWithClaims(ctx, src, out, targetLang, e.NumberClaims) != "" {
 		return "unusable"
 	}
 	if hasLongTextExpansion(src, out) {
 		return "expansion"
 	}
-	if isProseInstructionEcho(src, out, targetLang, uiLangFromCtx(ctx)) {
+	if isProseInstructionEchoWithClaims(ctx, src, out, targetLang, uiLangFromCtx(ctx), e.NumberClaims) {
 		return "instruction_echo"
 	}
 	return ""

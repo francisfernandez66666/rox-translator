@@ -52,6 +52,9 @@ func main() {
 		id, lang, src, out := rec[0], rec[1], rec[2], rec[3]
 		// 数字与品牌两条写库判据都收在这里，与 tmWriteUsable 同源；
 		// 记忆跨租户复用，审计统一用 baseline policy。
+		// ★ 2026-12-16 方案 §4.1：离线审计刻意保留两参 NumberPairUsable（纯规则层严格口径，
+		// 不调认领模型、不依赖请求级缓存）；在线写库走 NumberPairUsableWithClaims（写法等价由
+		// 认领回执放行）。两者同属一把规则层尺子——差异只在于是不是接上了认领减免层。
 		if !translationqa.NumberPairUsable(src, out) ||
 			(brandGuard && !translationqa.BrandVerbatimUsable(src, out, lang, translationqa.BaselinePolicy())) {
 			bad++

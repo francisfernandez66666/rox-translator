@@ -16,6 +16,7 @@ import (
 
 	"translator/internal/fileproc"
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 )
 
 // verifyDeliveredNumbers 校验并修正 .md 交付件的数字守恒。
@@ -60,7 +61,7 @@ func (e *Engine) verifyDeliveredNumbers(ctx context.Context, srcPath, outPath, l
 			}
 			// 先尝试**就地补齐**缺失的数字字面量（长句格里的 "+150%" 是语言无关的，
 			// 直接拼回译文即可，既不丢译文也不制造未译段）；补不回来才逐格回落源文。
-			if repaired := repairMissingNumberTokens(sc[j], dc[j]); repaired != dc[j] &&
+			if repaired := repairMissingNumberTokens(ctx, sc[j], dc[j], lang, e.NumberClaims); repaired != dc[j] &&
 				gate.NumbersPreservedWithClaims(ctx, sc[j], repaired, lang, e.NumberClaims) {
 				dc[j] = repaired
 				lineChanged, changed = true, true
@@ -134,12 +135,12 @@ func joinMdCells(cells []string, lead, tail bool) string {
 var numberTokenRe = regexp.MustCompile(`[+\-–−]?[0-9][0-9,\.]*\s*%?`)
 
 // repairMissingNumberTokens 只补源格缺失的数字字面量，不改译文词语；数字已守恒时立即收手。
-func repairMissingNumberTokens(src, dst string) string {
+func repairMissingNumberTokens(ctx context.Context, src, dst, lang string, resolver numberclaim.Resolver) string {
 	clean := strings.NewReplacer("\\+", "+", "\\-", "-", "\\%", "%", "\\.", ".").Replace(src)
 	out := dst
 	for _, tok := range numberTokenRe.FindAllString(clean, -1) {
 		tok = strings.TrimSpace(tok)
-		if tok == "" || gate.NumbersPreserved(src, out) {
+		if tok == "" || gate.NumbersPreservedWithClaims(ctx, src, out, lang, resolver) {
 			break
 		}
 		if strings.Contains(out, tok) {

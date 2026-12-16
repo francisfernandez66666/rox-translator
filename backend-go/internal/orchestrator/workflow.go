@@ -21,6 +21,7 @@ import (
 	"translator/internal/kb"
 	"translator/internal/llm"
 	"translator/internal/notify"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/qa"
 	"translator/internal/store"
@@ -759,10 +760,27 @@ func (w *Workflow) kbTermHits(t *store.Ticket, lc string) ([]gate.TermRequiremen
 	return reqs, rows
 }
 
+// claimResolver 本工作流可用的数字语义认领判据（Engine 未注入/关档时 nil）。
+func (w *Workflow) claimResolver() numberclaim.Resolver {
+	if w == nil || w.Engine == nil {
+		return nil
+	}
+	return w.Engine.NumberClaims
+}
+
+// withClaimCache 给工单步骤 ctx 挂本步骤共享的认领缓存（未挂载时认领层不启用，§2.5）。
+func withClaimCache(ctx context.Context) context.Context {
+	if numberclaim.CacheFrom(ctx) == nil {
+		return numberclaim.WithCache(ctx, numberclaim.NewCache())
+	}
+	return ctx
+}
+
 // runGate 8 项硬校验 + KB 术语遵循校验。校验失败时自动附 KB 提示重译（硬闸护栏，≤ gate_retry_max 次），
 // 仍失败才返回错误置 rejected。
 // 参数：ctx=上下文，t=工单对象。
 func (w *Workflow) runGate(ctx context.Context, t *store.Ticket) error {
+	ctx = withClaimCache(ctx)
 	p := w.loadPayload(t)
 	if p == nil {
 		return fmt.Errorf("缺少翻译结果")
@@ -788,7 +806,7 @@ func (w *Workflow) runGate(ctx context.Context, t *store.Ticket) error {
 			log.Printf("[gate] 工单 %d/%s 术语强制替换 %d 处", t.ID, lc, n)
 		}
 		for attempt := 0; attempt <= maxRetry; attempt++ {
-			g := gate.RunWithTerms(p.SourceText, lc, cursor, termReqs)
+			g := gate.RunWithTermsAndClaims(p.SourceText, lc, cursor, termReqs, ctx, w.claimResolver())
 			if g.Pass {
 				p.Gate = g
 				p.Translations[lc] = cursor
@@ -962,11 +980,12 @@ func gateRetranslateFeedback(checks []gate.Check) string {
 // 报告写入 payload 的 qa_report 供下载对照表与审批参考；不阻断流程（error 由人工审批环节裁决）。
 // 参数：ctx=上下文，t=工单对象。
 func (w *Workflow) runQA(ctx context.Context, t *store.Ticket) error {
+	ctx = withClaimCache(ctx)
 	p := w.loadPayload(t)
 	if p == nil || len(p.Translations) == 0 {
 		return nil
 	}
-	p.QAReport = qa.Check(p.SourceText, p.Translations)
+	p.QAReport = qa.CheckWithClaims(ctx, p.SourceText, p.Translations, w.claimResolver())
 	w.savePayload(t, p)
 	// ★ 改造 5（2026-09-17）：质检摘要落 tickets 列，供工单列表零成本渲染质检徽标
 	//   （此前前端全仓零透出，用户仅下载 xlsx 才能看到 QA 列）。

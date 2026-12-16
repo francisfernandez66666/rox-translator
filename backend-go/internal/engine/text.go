@@ -17,6 +17,7 @@ import (
 	"translator/internal/config"
 	"translator/internal/gate"
 	"translator/internal/llm"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/tenant"
 )
@@ -218,6 +219,11 @@ func (e *Engine) HandleText(ctx context.Context, text string, options map[string
 func (e *Engine) handleTextCore(ctx context.Context, text string, options map[string]interface{}, prog Progress) *TextTranslateResult {
 	// 注入请求级用量记录器（供计量成本核算）
 	ctx = e.WithUsageRecorder(ctx)
+	// ★ 2026-12-16 方案 §2.5：文本链路也挂请求级认领缓存（同段被闸门/写库复核等反复判时只调一次模型，
+	//   并承载每单每语种调用上限）；文件链在 HandleFile 注入同一份。
+	if numberclaim.CacheFrom(ctx) == nil {
+		ctx = numberclaim.WithCache(ctx, numberclaim.NewCache())
+	}
 	// 界面语言（提示词语言跟随用户界面语言）：options["lang"] 缺省按中文
 	if l, ok := options["lang"].(string); ok && l != "" {
 		ctx = WithUILang(ctx, l)

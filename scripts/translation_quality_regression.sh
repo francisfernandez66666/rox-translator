@@ -219,6 +219,11 @@ run "12-16:G线认领证据六条硬校验" ./internal/qualityjudge/ -run 'TestV
 run "12-16:H线文档门禁认领编排" ./internal/translationqa/ -run 'TestReconcileMissingAccepted|TestReconcileMissingUnavailableDegrades|TestReconcileUnavailableResolverDegrades|TestNumberPairUsableWithClaims|TestRunDocumentAckWithClaimsDowngradesP1|TestNumberEquivalenceHintsStaticTableRemoved|TestNumberPairUsableStructuralNormalization'
 run "12-16:I线规则层写法补丁撤除" ./internal/gate/ -run 'TestNumberAuditLangLexiconDetached'
 run "12-16:J线救援候选折行与拒收" ./internal/engine/ -run 'TestDocGateRescueCandidateFoldAndReject'
+run "12-16:K线认领接线与降级档" ./internal/translationqa/ -run 'TestRunDocumentAckWithClaimsHitClearsFID01|TestClaimUnavailableStrictKeepsP0|TestFID07ClaimsThreeLegs|TestTitleFidelityClaimReceiptDecidesNear|TestTitleFidelityNoWordlistUsesClaims'
+run "12-16:L线引擎认领接线" ./internal/engine/ -run 'TestNumberClaimHintsFromReceipt|TestNumericDeliveryClaimsExempts|TestRepairMissingNumberTokensClaims|TestDocGateCallSitesAllUseClaims'
+run "12-16:M线QA认领减免" ./internal/qa/ -run 'TestQANumberClaimCutsError'
+run "12-16:N线探针与健康面" ./internal/api/ -run 'TestNumberClaimProbeReadsInitialEvals|TestNumberClaimProbeDoesNotReadReviewEvals|TestHealthExportsNumberClaimProbeFields'
+run "12-16:O线工作流认领接线" ./internal/orchestrator/ -run 'TestWorkflowClaimWiring'
 
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"

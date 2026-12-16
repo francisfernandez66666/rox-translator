@@ -5,9 +5,13 @@
 package qa
 
 import (
+	"context"
 	"regexp"
 	"sort"
+	"strings"
 	"testing"
+
+	"translator/internal/numberclaim"
 )
 
 // TestQANumberRangeNormalized 区间+量级词换写法必须放行。
@@ -83,5 +87,66 @@ func TestQANumberSingleRulerHasTeeth(t *testing.T) {
 	}
 	if r := Check(src, map[string]string{"he": tgt}); !r.Pass {
 		t.Fatalf("新判据应放行该输入，实得: %+v", r.Issues)
+	}
+}
+
+// qaFakeResolver 只按字面量回执的假认领器（qa 包测试用）。
+type qaFakeResolver struct {
+	accept map[string]string
+	err    error
+}
+
+func (q *qaFakeResolver) ClaimNumbers(ctx context.Context, src, tgt, lang string, missing []numberclaim.Claim) ([]numberclaim.Claim, error) {
+	if q.err != nil {
+		return nil, q.err
+	}
+	out := make([]numberclaim.Claim, 0)
+	for _, m := range missing {
+		if ev, ok := q.accept[m.Literal]; ok {
+			out = append(out, numberclaim.Claim{Literal: m.Literal, Value: m.Value, Evidence: ev, Reason: "映射"})
+		}
+	}
+	return out, nil
+}
+
+func (q *qaFakeResolver) ClaimMeaning(ctx context.Context, src, tgt, lang, concept string) (string, string, error) {
+	return "", "", q.err
+}
+
+// TestQANumberClaimCutsError 认领层是减免层：回执命中放行 number error，无命中/不可用维持严格。
+func TestQANumberClaimCutsError(t *testing.T) {
+	ctx := numberclaim.WithCache(context.Background(), numberclaim.NewCache())
+	src, tgt := "7月上线", "July launch"
+	// 回执命中 ⇒ number 问题消失。
+	r := CheckWithClaims(ctx, src, map[string]string{"en": tgt}, &qaFakeResolver{accept: map[string]string{"7": "July"}})
+	for _, iss := range r.Issues {
+		if iss.Rule == "number" {
+			t.Fatalf("回执命中后不应报 number 问题：%+v", iss)
+		}
+	}
+	if !r.Pass {
+		t.Fatalf("回执命中后应通过：%+v", r.Issues)
+	}
+	// resolver=nil（关档）⇒ 与 Check 逐字节同口径（仍报 error）。
+	r2 := CheckWithClaims(ctx, src, map[string]string{"en": tgt}, nil)
+	if r2.Pass {
+		t.Fatal("无认领回执时数字缺失仍应判 error")
+	}
+	// 不可用（err）⇒ 维持严格，不放行。
+	r3 := CheckWithClaims(ctx, src, map[string]string{"en": tgt}, &qaFakeResolver{err: context.DeadlineExceeded})
+	if r3.Pass {
+		t.Fatal("判据不可用时不得放行缺失数字")
+	}
+	// 反向对照：缺失被认领放行，但 extra 有真问题（多出 6）仍须保留 error。
+	r4 := CheckWithClaims(ctx, "7月上线 5", map[string]string{"en": "July launch 5 6"},
+		&qaFakeResolver{accept: map[string]string{"7": "July"}})
+	foundExtra := false
+	for _, iss := range r4.Issues {
+		if iss.Rule == "number" && iss.Level == "error" && strings.Contains(iss.Detail, "多出=[6]") {
+			foundExtra = true
+		}
+	}
+	if !foundExtra || r4.Pass {
+		t.Fatalf("认领只能减免缺失侧，不得吞掉 extra 真问题：%+v", r4.Issues)
 	}
 }

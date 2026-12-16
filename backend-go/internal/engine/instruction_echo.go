@@ -24,6 +24,7 @@ import (
 	"translator/internal/config"
 	"translator/internal/gate"
 	"translator/internal/llm"
+	"translator/internal/numberclaim"
 	"translator/internal/translationqa"
 )
 
@@ -184,11 +185,26 @@ const instrEchoRunFloorGrams = 20
 
 // isProseInstructionEcho 判断候选译文是否是「指令正文的翻译/回吐」。
 func isProseInstructionEcho(src, out, targetLang, uiLang string) bool {
+	return isProseInstructionEchoWithNum(src, out, targetLang, uiLang, nil)
+}
+
+// isProseInstructionEchoWithClaims 带数字语义认领的回显判据（引擎采纳链用）。
+func isProseInstructionEchoWithClaims(ctx context.Context, src, out, targetLang, uiLang string, resolver numberclaim.Resolver) bool {
+	return isProseInstructionEchoWithNum(src, out, targetLang, uiLang, func() bool {
+		return isCorrectNumericDeliveryWithClaims(ctx, src, out, targetLang, resolver)
+	})
+}
+
+// isProseInstructionEchoWithNum 判据体：numericOK 为 nil 时回退规则层豁免。
+func isProseInstructionEchoWithNum(src, out, targetLang, uiLang string, numericOK func() bool) bool {
 	// ★ 2026-11-22 tv12：纯数量表达的正确换算译文（`45–80 万`→`450,000–800,000`，
 	//   长度 ≥12 触发 4-gram 覆盖率）被当成"回显指令语料"误杀——它与指令语料毫无关系，
 	//   只是数字格式相似。与骨架判据共用 §15.4 的同一把尺子（数字守恒＋源段数字占主导），
 	//   不对长句/丢量级放行；放在最前面，后面语料统计一步都不跑。
-	if isCorrectNumericDelivery(src, out) {
+	if numericOK == nil {
+		numericOK = func() bool { return isCorrectNumericDelivery(src, out) }
+	}
+	if numericOK() {
 		return false
 	}
 	srcN := normalizeEchoText(src)
@@ -268,12 +284,12 @@ func (e *Engine) fileTranslationRejectReason(ctx context.Context, src, out, targ
 	// ★ 2026-12-04 A1：直接透出可用性判据的**子原因码**（empty／same_as_source／…），
 	// 不再返回 "IsTranslationUsable" 这个黑箱名——下游据此分类记账（A2 表）与收手（B 账本）。
 	// 源码锁 usability_reason_gate_test.go 会扫全仓，禁止任何 `=="IsTranslationUsable"` 分支长回来。
-	if issue := translationUsabilityIssue(src, out); issue != "" {
+	if issue := translationUsabilityIssueWithClaims(ctx, src, out, targetLang, e.NumberClaims); issue != "" {
 		return issue
 	}
 	// ★ P0 骨架判据补强（2026-11-20，Q5 定案）：带品牌英文的骨架（旧判据靠 hasLetterRun
 	//   会放行）在此拦下。放在 echoGuardOff() 之前——骨架是交付正确性问题，不受 echo 应急档控制。
-	if IsSkeletonForLang(src, out, targetLang) {
+	if isSkeletonForLangWithClaims(ctx, src, out, targetLang, e.NumberClaims) {
 		return "IsSkeletonForLang"
 	}
 	// ★ 2026-12-16 工单162 B 条：采纳链的脚本一致性。主链检查 11 只保护走
@@ -293,7 +309,7 @@ func (e *Engine) fileTranslationRejectReason(ctx context.Context, src, out, targ
 		return ""
 	}
 	ui := uiLangFromCtx(ctx)
-	if isProseInstructionEcho(src, out, targetLang, ui) {
+	if isProseInstructionEchoWithClaims(ctx, src, out, targetLang, ui, e.NumberClaims) {
 		return "isProseInstructionEcho"
 	}
 	if hasLongTextExpansion(src, out) {
@@ -510,7 +526,7 @@ func (e *Engine) candidateKind(ctx context.Context, src, cand, lang string) stri
 	if !hasLetterRun(PostProcessTranslation(t, lang), 2) {
 		return "skeleton"
 	}
-	if !e.echoGuardOff() && isProseInstructionEcho(src, t, lang, uiLangFromCtx(ctx)) {
+	if !e.echoGuardOff() && isProseInstructionEchoWithClaims(ctx, src, t, lang, uiLangFromCtx(ctx), e.NumberClaims) {
 		return "echo"
 	}
 	return "unusable"

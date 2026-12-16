@@ -12,12 +12,24 @@ package translationqa
 
 import (
 	"context"
+	"os"
 	"strconv"
 	"strings"
 
 	segGate "translator/internal/gate"
 	"translator/internal/numberclaim"
 )
+
+// claimUnavailableStrict 读 NUM_CLAIM_UNAVAILABLE（默认 warn；strict 为可选严格档）。
+// warn：判据不可用时候选的缺失降为 P1 警告、不阻断（"没测到"≠"测出有问题"）；
+// strict：维持 P0 阻断（语义层不减负，与改造前规则层收口后的严重度一致）。
+func claimUnavailableStrict() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NUM_CLAIM_UNAVAILABLE"))) {
+	case "strict":
+		return true
+	}
+	return false
+}
 
 // claimDeps 文档门禁的认领依赖：ctx（带请求级缓存）+ Resolver（生产注入，可 nil）。
 // 旧入口内部传 nil ⇒ 完全不接认领层，保持改造前的 P0 语义（离线 CLI/单测夹具）。

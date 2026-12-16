@@ -450,9 +450,15 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 			remain, degraded := deps.reconcileMissing(src, tr, lang, missing)
 			switch {
 			case degraded:
-				// §2.4：判据不可用 ⇒ 降级 P1 警告，不新增 P0（"没测到"≠"测出有问题"）。
-				r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P1",
-					Detail: degradedDetail("FID-01", remain), Action: "人工复核数字写法"})
+				// §2.4：判据不可用时默认（warn）降级为 P1 警告、不新增 P0；
+				// NUM_CLAIM_UNAVAILABLE=strict 维持 P0 阻断（语义层不减负）。
+				if claimUnavailableStrict() {
+					r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
+						Detail: "数字缺失：" + strings.Join(remain, ","), Action: "回填数值"})
+				} else {
+					r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P1",
+						Detail: degradedDetail("FID-01", remain), Action: "人工复核数字写法"})
+				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
 					Detail: "数字缺失：" + strings.Join(remain, ","), Action: "回填数值"})
@@ -612,8 +618,13 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 			remain, degraded := deps.reconcileMissing(auditTr, auditSrc, lang, extra)
 			switch {
 			case degraded:
-				r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P1",
-					Detail: degradedDetail("SRC-02a", remain), Action: "人工复核新增数字写法"})
+				if claimUnavailableStrict() {
+					r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
+						Detail: "译文新增源文没有的数字：" + strings.Join(remain, ","), Action: "删除新增内容并按源文重译"})
+				} else {
+					r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P1",
+						Detail: degradedDetail("SRC-02a", remain), Action: "人工复核新增数字写法"})
+				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
 					Detail: "译文新增源文没有的数字：" + strings.Join(remain, ","), Action: "删除新增内容并按源文重译"})
@@ -689,8 +700,13 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 			remain, degraded := deps.reconcileMissing(srcForAudit, prodForAudit, lang, missing)
 			switch {
 			case degraded:
-				r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P1",
-					Detail: degradedDetail("FID-07", remain), Action: "人工复核产物数字写法"})
+				if claimUnavailableStrict() {
+					r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
+						Detail: "交付产物数字未落齐：" + strings.Join(remain, ","), Action: "核对写回链，回填缺失数字"})
+				} else {
+					r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P1",
+						Detail: degradedDetail("FID-07", remain), Action: "人工复核产物数字写法"})
+				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
 					Detail: "交付产物数字未落齐：" + strings.Join(remain, ","), Action: "核对写回链，回填缺失数字"})
@@ -903,8 +919,11 @@ func checkTitleFidelity(r *Report, i int, src, tr, lang string, deps *claimDeps)
 	hasNum := strings.Contains(tr, "0901")
 	canonical := copyCanonical(lang)
 	all := copyEquivalents(lang)
-	// 无定稿词表的语种：编号在就放行，副本含义交给 U2 归档，不判 P0/P1（约束 2）。
-	if len(all) == 0 {
+	claimsOn := !deps.unavailable()
+	// 无定稿词表的语种：旧口径（认领层未接入）编号在就放行，副本含义交给 U2 归档，
+	// 不判 P0/P1（约束 2）。★ 2026-12-16 方案 §3.1：认领层接入后不再一律 U2 归档，
+	// 改按认领层回执结论（有证据⇒近义 P1；无证据⇒P0）。
+	if len(all) == 0 && !claimsOn {
 		if !hasNum {
 			r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
 				Detail: "标题中的编号 0901 丢失", Action: "回填 0901"})
@@ -919,21 +938,27 @@ func checkTitleFidelity(r *Report, i int, src, tr, lang string, deps *claimDeps)
 			break
 		}
 	}
-	if !hasCopy {
+	// 认领层可用时，近义放行只认回执（不再读静态近义表）；不可用（旧入口/关档）才回退静态表。
+	claimNear := false
+	if !hasCopy && claimsOn {
+		if evidence, _, ok := deps.claimMeaningSRC01(src, tr, lang, "副本"); ok && strings.Contains(tr, evidence) {
+			for _, w := range canonical {
+				if containsCopyForm(evidence, w) {
+					hasCopy = true // 回执证据就是定稿写法 ⇒ 定稿命中放行
+					break
+				}
+			}
+			if !hasCopy {
+				claimNear = true
+			}
+		}
+	}
+	if !hasCopy && !claimsOn {
 		for _, w := range all {
 			if containsCopyForm(tr, w) {
 				hasNear = true
 				break
 			}
-		}
-	}
-	// ★ 2026-12-16 方案 §3.1：canonical（定稿写法）属结构分档保留；"近义等价放行"改由认领层
-	// 回执决定——定稿未命中时问一次 ClaimMeaning("副本")，有逐字证据即视为近义承载（P1 放行），
-	// 不再依赖静态近义词表枚举。deps 不可用（旧入口/关档）⇒ 仍走 hasNear 静态表，逐字节回退。
-	claimNear := false
-	if !hasCopy && !deps.unavailable() {
-		if evidence, _, ok := deps.claimMeaningSRC01(src, tr, lang, "副本"); ok && strings.Contains(tr, evidence) {
-			claimNear = true
 		}
 	}
 	switch {
@@ -1401,6 +1426,13 @@ func LineHits(source, translation, lang string, line int) []Hit {
 
 // LineHitsWithPolicy 与 LineHits 同源，但使用调用方传入的品牌 policy。
 func LineHitsWithPolicy(source, translation, lang string, line int, p BrandPolicy) []Hit {
+	return LineHitsWithPolicyAndClaims(context.Background(), source, translation, lang, line, p, nil)
+}
+
+// LineHitsWithPolicyAndClaims 带认领回执的行级命中（方案 §3.1 段/行复用同一把尺子）。
+// resolver 为 nil 或无 ctx ⇒ 与旧版 LineHitsWithPolicy 逐字节一致（不改旧行为）。
+func LineHitsWithPolicyAndClaims(ctx context.Context, source, translation, lang string, line int,
+	p BrandPolicy, resolver numberclaim.Resolver) []Hit {
 	srcLines := strings.Split(source, "\n")
 	if line <= 0 || line > len(srcLines) {
 		return nil
@@ -1411,7 +1443,11 @@ func LineHitsWithPolicy(source, translation, lang string, line int, p BrandPolic
 			ack[i] = true
 		}
 	}
-	r := RunDocumentAckWithPolicy(source, translation, lang, ack, p)
+	var deps *claimDeps
+	if ctx != nil && resolver != nil {
+		deps = &claimDeps{ctx: ctx, resolver: resolver}
+	}
+	r := runDocumentCoreWithDeps(source, translation, "", lang, ack, p, deps)
 	out := make([]Hit, 0, 4)
 	for _, h := range r.Hits {
 		if h.Line == line {

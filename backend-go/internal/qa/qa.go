@@ -99,7 +99,7 @@ func checkOneWithHook(source, target, lang string, hook claimHook) []Issue {
 	}
 	// 只对 number error 的缺失做复核：解析既有 issue 的 Detail 不便，改用规则层重算。
 	src, tgt := strings.TrimSpace(source), strings.TrimSpace(target)
-	missing, _ := gate.NumberAuditLang(src, tgt, lang)
+	missing, extra := gate.NumberAuditLang(src, tgt, lang)
 	if len(missing) == 0 {
 		return out
 	}
@@ -107,13 +107,22 @@ func checkOneWithHook(source, target, lang string, hook claimHook) []Issue {
 	if len(remain) == len(missing) {
 		return out // 无认领命中，保持原报告
 	}
-	// 剔除被认领放行的 number error（保留 extra 的 warning 分支原样）。
-	filtered := out[:0]
+	// 剔除被认领放行的 number 问题后按剩余缺失/extra 重建（不得把 extra 真问题一起吞掉）。
+	filtered := make([]Issue, 0, len(out))
 	for _, iss := range out {
-		if iss.Rule == "number" && iss.Level == "error" && len(remain) == 0 {
+		if iss.Rule == "number" && iss.Level == "error" {
 			continue
 		}
 		filtered = append(filtered, iss)
+	}
+	if len(remain) > 0 || len(extra) > 0 {
+		if len(remain) > 0 || !isContiguousEnumer(extra) {
+			filtered = append(filtered, Issue{Lang: lang, Rule: "number", Level: "error",
+				Detail: fmt.Sprintf("数字不一致：缺失=%v 多出=%v", remain, extra)})
+		} else {
+			filtered = append(filtered, Issue{Lang: lang, Rule: "number", Level: "warning",
+				Detail: fmt.Sprintf("译文多出连续枚举序号：%v（疑似注释残留）", extra)})
+		}
 	}
 	return filtered
 }

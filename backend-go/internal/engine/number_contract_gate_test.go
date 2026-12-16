@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 )
 
 // TestNumberContractInUserMessageNotSystem A1 核心接线锁：契约必须进 user 消息、
@@ -150,5 +151,26 @@ func TestRescueAdoptionRejectsExtraNumber(t *testing.T) {
 	extraOnly := "65–120 万，另加 500000"
 	if reason := ctxRetryProblem("he", src, extraOnly); reason != gate.CheckNumberKeep {
 		t.Fatalf("译文多出数字应被拒（单向尺子会漏），实得：%q", reason)
+	}
+}
+
+// TestNumberClaimHintsFromReceipt 认领回执回灌提示词（方案 §3.2 NumberContract）：
+// 只有本段已获认领的写法才回灌，文案含「已接受/勿改成数字字面量」，无回执逐字节为空。
+func TestNumberClaimHintsFromReceipt(t *testing.T) {
+	ctx := numberclaim.WithCache(context.Background(), numberclaim.NewCache())
+	if got := NumberClaimHintsForSource(ctx, "7月上线"); got != "" {
+		t.Fatalf("无回执应返回空串，实得 %q", got)
+	}
+	numberclaim.CacheFrom(ctx).RecordAccepted("7月上线", []numberclaim.Claim{
+		{Literal: "7", Value: 7, Evidence: "July", Reason: "July 是 7 月"},
+	})
+	got := NumberClaimHintsForSource(ctx, "7月上线")
+	for _, want := range []string{`"July"`, "7", "已接受", "勿改成数字字面量"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("回灌提示词缺 %q：%q", want, got)
+		}
+	}
+	if other := NumberClaimHintsForSource(ctx, "8月发布"); other != "" {
+		t.Fatalf("回执不得串到别的源段：%q", other)
 	}
 }

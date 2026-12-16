@@ -24,6 +24,7 @@ import (
 	"translator/internal/culture"
 	"translator/internal/fileproc"
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/store"
 	"translator/internal/tenant"
@@ -277,9 +278,9 @@ func (g *gateCtx) enforceTermDrift(ctx context.Context, e *Engine, source, lang,
 		msg := "请修正以下术语一致性问题后重新翻译：" + drifts[0].Detail
 		if fixed := e.TranslateWithFeedback(ctx, source, lang, msg, config.StageReview); strings.TrimSpace(fixed) != "" &&
 			e.fileTranslationUsable(ctx, source, fixed, lang) &&
-		len(gate.CheckTermConsistency(source, fixed, snap)) == 0 &&
-		gate.RunWithTermsAndClaims(source, lang, fixed, terms, ctx, e.NumberClaims).Pass {
-		return fixed, warnings
+			len(gate.CheckTermConsistency(source, fixed, snap)) == 0 &&
+			gate.RunWithTermsAndClaims(source, lang, fixed, terms, ctx, e.NumberClaims).Pass {
+			return fixed, warnings
 		}
 	}
 	for _, c := range drifts {
@@ -830,7 +831,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						"%s 第 %d 段枚举序号缺失且无法自动回贴，已按原文保留", langLabel(lc), i+1))
 				}
 				if changed {
-					docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+					docReport = translationqa.RunDocumentAckWithClaims(ctx, strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx), e.NumberClaims)
 					docGateTouched = true
 				}
 			}
@@ -880,7 +881,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 								trial[j] = cand
 							}
 						}
-						if p0 := docGateLineP0IDs(orderedSrc, trial, lc, t.text, translationqa.BrandPolicyFromCtx(ctx)); len(p0) > 0 {
+						if p0 := docGateLineP0IDsWithClaims(ctx, orderedSrc, trial, lc, t.text, e.NumberClaims, translationqa.BrandPolicyFromCtx(ctx)); len(p0) > 0 {
 							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
 								"line", docGateLineOf(orderedSrc, t.text), "checks", p0,
 								"decision", docGateCandidateDecision(false, p0), "mark", ctxRetryMarker)
@@ -916,7 +917,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					// 无论本轮是否采纳都按最新译文重跑：采纳了要确认真的没复发（也可能引出新 P0），
 					// 一条都没采纳也要重跑，让下一轮基于最新报告重新抽句——复核模型是随机的，
 					// 同一行连试三次是 owner 明确要的口径（「重试三次」），不是"同样输入必然同样结果"。
-					docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+					docReport = translationqa.RunDocumentAckWithClaims(ctx, strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx), e.NumberClaims)
 					if adopted > 0 {
 						observability.Info(ctx, "文档门禁定点重译", "lang", lc, "round", round,
 							"candidates", len(targets), "adopted", adopted, "mark", ctxRetryMarker)
@@ -971,7 +972,8 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 				}
 			}
 			// ★ 2026-12-08 ③：终跑用带 ack 的同一条判据；acked 行不再参与行级项。
-			docReport = translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+			// ★ 终跑复判与首判/救援同用认领层入口（只换了带认领回执的同一把规则层尺子）。
+			docReport = translationqa.RunDocumentAckWithClaims(ctx, strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx), e.NumberClaims)
 			blockedAt := make([]int, 0, 2)
 			// ★ 2026-12-14 H2：客户可见位置只有一个格式化助手（`Line==0` ⇒「全文」；
 			//   `Line>0` ⇒「第 N 段」，有物理行号映射时再附「（行 N）」）。
@@ -1331,6 +1333,13 @@ func docGateRescueTargets(r *translationqa.Report, orderedSrc, orderedTr []strin
 // 判据唯一实现是 translationqa.LineHits，不许在这里另写行级判据；返回 ID 排序去重，
 // 供候选决策日志与 docGateLineP0Count 共用一把尺。
 func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string, policies ...translationqa.BrandPolicy) []string {
+	return docGateLineP0IDsWithClaims(nil, orderedSrc, orderedTr, lc, src, nil, policies...)
+}
+
+// docGateLineP0IDsWithClaims 带认领回执的行级 P0 判据（救援候选采纳与文档级同一把尺子）。
+// resolver 为 nil/ctx 为 nil ⇒ 与旧版 docGateLineP0IDs 逐字节一致。
+func docGateLineP0IDsWithClaims(ctx context.Context, orderedSrc, orderedTr []string, lc, src string,
+	resolver numberclaim.Resolver, policies ...translationqa.BrandPolicy) []string {
 	p := translationqa.BaselinePolicy()
 	if len(policies) > 0 {
 		p = policies[0]
@@ -1346,8 +1355,8 @@ func docGateLineP0IDs(orderedSrc, orderedTr []string, lc, src string, policies .
 		return nil
 	}
 	seen := map[string]bool{}
-	for _, h := range translationqa.LineHitsWithPolicy(
-		strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, line, p) {
+	for _, h := range translationqa.LineHitsWithPolicyAndClaims(ctx,
+		strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), lc, line, p, resolver) {
 		if h.Severity == "P0" {
 			seen[h.ID] = true
 		}

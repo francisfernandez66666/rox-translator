@@ -25,6 +25,7 @@ import (
 
 	"translator/internal/fileproc"
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/textscript"
 )
@@ -115,6 +116,15 @@ func IsTranslationUsable(src, out string) bool {
 	return translationUsabilityIssue(src, out) == ""
 }
 
+// translationUsabilityIssueWithClaims 带数字语义认领的可用性判据（文件链/即时链共用）：
+// 纯数量表达豁免（isCorrectNumericDelivery）在认领回执放行时同样生效；
+// resolver=nil 且无 lang 时与旧版 translationUsabilityIssue 逐字节一致。
+func translationUsabilityIssueWithClaims(ctx context.Context, src, out, lang string, resolver numberclaim.Resolver) string {
+	return translationUsabilityIssueCore(src, out, func() bool {
+		return isCorrectNumericDeliveryWithClaims(ctx, src, out, lang, resolver)
+	})
+}
+
 // translationUsabilityIssue 九类判据的**唯一实现体**，返回第一个命中的子原因（"" = 可用）。
 //
 // 参数 src: 送翻的源文段；out: 候选译文（KB 命中值或模型返回，未经判定前的原始候选）。
@@ -137,6 +147,11 @@ func IsTranslationUsable(src, out string) bool {
 //
 // ★ 不能只判非空：这是本文件存在的理由，任何新增写入点都必须先过本函数。
 func translationUsabilityIssue(src, out string) string {
+	return translationUsabilityIssueCore(src, out, func() bool { return isCorrectNumericDelivery(src, out) })
+}
+
+// translationUsabilityIssueCore 判据体：numericOK 是「纯数量表达正确交付」豁免的唯一注入点。
+func translationUsabilityIssueCore(src, out string, numericOK func() bool) string {
 	o := strings.TrimSpace(out)
 	if o == "" {
 		return usabilityEmpty
@@ -166,7 +181,7 @@ func translationUsabilityIssue(src, out string) string {
 	}
 	// ★ 判据 3″（2026-10-27 工单 136 复盘）：**中文回显被后处理洗成符号骨架**。
 	// 必须紧跟判据 3：它正是判据 3 被"后处理发生在判定之前"绕过之后留下的那个洞。
-	if cjkEchoWashedToSkeleton(src, out) {
+	if cjkEchoWashedToSkeletonWithNum(src, out, numericOK) {
 		return usabilityCJKSkeleton
 	}
 	if hasInstructionEcho(src, out) {
@@ -240,6 +255,11 @@ func sourceHasTranslatableLetters(src string) bool {
 // 反向保护：源文无中文（`0`／`¥1003.00`／`002584.SZ`／`manua`）时整条不适用——
 // 那些段的正确交付就是它自己，由判据 3′ 与判据 6 负责，这里不许多管一段。
 func cjkEchoWashedToSkeleton(src, out string) bool {
+	return cjkEchoWashedToSkeletonWithNum(src, out, nil)
+}
+
+// cjkEchoWashedToSkeletonWithNum 同上，numericOK 为 nil 时回退规则层 isCorrectNumericDelivery。
+func cjkEchoWashedToSkeletonWithNum(src, out string, numericOK func() bool) bool {
 	if !sourceHasTranslatableLetters(src) {
 		return false
 	}
@@ -257,7 +277,10 @@ func cjkEchoWashedToSkeleton(src, out string) bool {
 	//        （`כ-20%` 只有一个字母，够不到 hasLetterRun 的两个）那一档；数字同样必须没丢。
 	//   ⚠️ 这两档都要求源段「数字占主导」：`已实现=加权成本重放…30s刷新` 那种长句源文
 	//      letters 远多于数字，豁免完全不适用，原有骨架判据一字不动（E 腿钉住）。
-	if isCorrectNumericDelivery(src, out) {
+	if numericOK == nil {
+		numericOK = func() bool { return isCorrectNumericDelivery(src, out) }
+	}
+	if numericOK() {
 		return false
 	}
 	return !hasLetterRun(out, 2)
@@ -280,7 +303,14 @@ func cjkEchoWashedToSkeleton(src, out string) bool {
 //
 // 只判"这段是正确数量交付"，不判语言/风格；任何一条不满足都交回各判据原逻辑，射程不变。
 func isCorrectNumericDelivery(src, out string) bool {
-	if !isNumericDominantSource(src) || !gate.NumbersPreserved(src, out) {
+	return isCorrectNumericDeliveryWithClaims(context.Background(), src, out, "", nil)
+}
+
+// isCorrectNumericDeliveryWithClaims 是纯数量表达豁免的认领层版本：
+// 数字守恒判据改走 gate.NumbersPreservedWithClaims（写法等价由回执放行）；
+// resolver=nil 时与 gate.NumbersPreserved 逐字节一致。
+func isCorrectNumericDeliveryWithClaims(ctx context.Context, src, out, lang string, resolver numberclaim.Resolver) bool {
+	if !isNumericDominantSource(src) || !gate.NumbersPreservedWithClaims(ctx, src, out, lang, resolver) {
 		return false
 	}
 	if isNumericOnlyText(out) && !hasNonQuantityLetter(src) {
@@ -441,6 +471,18 @@ func countCJKFullWidthPunct(s string) int {
 // 口径分两档：拉丁目标靠中文全角标点残留≥2；非拉丁目标靠"目标脚本占比不足+骨架证据"。
 // 上方长注释含完整推导与误杀边界，本函数由 fileTranslationUsable 调用。
 func IsSkeletonForLang(src, out, lang string) bool {
+	return isSkeletonForLangCore(src, out, lang, func() bool { return isCorrectNumericDelivery(src, out) })
+}
+
+// isSkeletonForLangWithClaims 带认领回执的骨架判据（引擎采纳链用）。
+func isSkeletonForLangWithClaims(ctx context.Context, src, out, lang string, resolver numberclaim.Resolver) bool {
+	return isSkeletonForLangCore(src, out, lang, func() bool {
+		return isCorrectNumericDeliveryWithClaims(ctx, src, out, lang, resolver)
+	})
+}
+
+// isSkeletonForLangCore 判据体：numericOK 是纯数量表达豁免的唯一注入点。
+func isSkeletonForLangCore(src, out, lang string, numericOK func() bool) bool {
 	if !sourceHasTranslatableLetters(src) {
 		return false
 	}
@@ -448,7 +490,7 @@ func IsSkeletonForLang(src, out, lang string) bool {
 	//   没有目标语字母、却有数字 ⇒ 旧逻辑按"中文被洗成数字骨架"拒收，把正确译文丢了。
 	//   与 §15.4 的 cjkEchoWashedToSkeleton 共用同一把尺子（数字守恒＋源段数字占主导），
 	//   不对长句/丢量级/丢数字放行——反向对照见 quantity_delivery_gate_test.go。
-	if isCorrectNumericDelivery(src, out) {
+	if numericOK != nil && numericOK() {
 		return false
 	}
 	want := textscript.LangToScript(lang)
