@@ -35,6 +35,7 @@ import (
 	"translator/internal/fileproc"
 	"translator/internal/gate"
 	"translator/internal/llm"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/tenant"
 	"translator/internal/translationqa"
@@ -1177,9 +1178,12 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 			// segmentHintKey 是单槽，第二条走 extra 通道。
 			extra = append(extra, segmentHintNote(gate.CheckNumberKeep))
 		}
-		if tg.docGate && len(translationqa.NumberEquivalenceHintsFor(tg.text)) > 0 {
-			extra = append(extra, " Approved alternative renderings (not new numbers): "+
-				strings.Join(translationqa.NumberEquivalenceHintsFor(tg.text), "; ")+".")
+		// ★ 2026-12-16 方案 §3.2：写法等价提示由认领回执生成（替代已撤除的静态补丁表）。
+		// 只有本段在此任务里已被认领层放行过的写法才回灌，避免把没判过的写法提前喂给模型。
+		if tg.docGate {
+			if hint := NumberClaimHintsForSource(ctx, tg.text); hint != "" {
+				extra = append(extra, " "+hint)
+			}
 		}
 		cctx = WithSegmentExtraHints(cctx, extra)
 		// ★ 2026-11-22 tv9：数字档再带上**这一段**的换算结果。
@@ -1564,6 +1568,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	// 也不能放进下面 `for _, lc := range finalLangs` 的 he 分支内，否则非 he 语言拿不到契约。
 	// 用全量 texts 而非 qaSample：文档中部段落（如「65–120 万」）可能不在 2000 字采样里。
 	ctx = WithNumberContractSource(ctx, texts)
+	// ★ 2026-12-16 方案 §2.5：一次文件翻译任务共享一份认领缓存（同段被 FID-01/救援复核/
+	// TM 写库反复判时只调一次模型），任务结束即丢弃；键含语种避免 he 写法串到 en。
+	// 无论认领层开关是否开启都注入（关闭时 resolver=nil 不消费它，开销可忽略）。
+	ctx = numberclaim.WithCache(ctx, numberclaim.NewCache())
 	// ★ 工单150 A2：术语契约源文载体挂在本单语言循环之前（全语言可见）。
 	// 用全量 texts 而非 qaSample：定稿术语可能落在第 2000 rune 之后（本单「科目」在第 5984 rune），
 	// 采样外的命中此前完全不在射程内——判据按整篇判、首翻只按开头教，结构性不对称。

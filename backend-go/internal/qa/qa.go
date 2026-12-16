@@ -15,6 +15,7 @@
 package qa
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
@@ -22,7 +23,100 @@ import (
 	"strings"
 
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 )
+
+// claimHook 认领复核钩子：对某语言对规则层判出的数字缺失做语义认领，返回复核后的缺失。
+// Check（旁路 CLI/存量夹具）传 nil ⇒ 逐字节不变；CheckWithClaims 注入实现。
+type claimHook func(lang, src, tgt string, missing []string) []string
+
+// CheckWithClaims 是 Check 的认领层变体（方案 §3.2）：数字缺失经语义认领放行则不报 error。
+// extra 的连续枚举 warning 档照旧（只复核 missing，不动 extra 的 warning 语义）。
+// resolver=nil/无缓存 ⇒ 与 Check 逐字节一致。
+func CheckWithClaims(ctx context.Context, source string, translations map[string]string,
+	resolver numberclaim.Resolver) *Report {
+	var hook claimHook
+	if resolver != nil && ctx != nil && numberclaim.CacheFrom(ctx) != nil {
+		hook = func(lang, src, tgt string, missing []string) []string {
+			if len(missing) == 0 {
+				return missing
+			}
+			claims := make([]numberclaim.Claim, 0, len(missing))
+			for _, lit := range missing {
+				v, _ := strconv.ParseFloat(strings.ReplaceAll(lit, ",", ""), 64)
+				claims = append(claims, numberclaim.Claim{Literal: lit, Value: v})
+			}
+			accepted, err := resolver.ClaimNumbers(ctx, src, tgt, lang, claims)
+			if err != nil || len(accepted) == 0 {
+				return missing
+			}
+			ok := make(map[string]bool, len(accepted))
+			for _, c := range accepted {
+				ok[c.Literal] = true
+			}
+			out := make([]string, 0, len(missing))
+			for _, lit := range missing {
+				if !ok[lit] {
+					out = append(out, lit)
+				}
+			}
+			return out
+		}
+	}
+	return checkWithHook(source, translations, hook)
+}
+
+// checkWithHook Check 的内部实现：hook 非 nil 时在 number 分支复核缺失。
+func checkWithHook(source string, translations map[string]string, hook claimHook) *Report {
+	r := &Report{}
+	langs := make([]string, 0, len(translations))
+	for lc := range translations {
+		langs = append(langs, lc)
+	}
+	sort.Strings(langs)
+	for _, lc := range langs {
+		target := translations[lc]
+		for _, iss := range checkOneWithHook(source, target, lc, hook) {
+			if len(r.Issues) < maxIssues {
+				r.Issues = append(r.Issues, iss)
+			}
+			if iss.Level == "error" {
+				r.Errors++
+			} else {
+				r.Warnings++
+			}
+		}
+	}
+	r.Pass = r.Errors == 0
+	return r
+}
+
+// checkOneWithHook 对单语言对执行检查：hook 非 nil 时数字缺失先经认领复核。
+func checkOneWithHook(source, target, lang string, hook claimHook) []Issue {
+	out := checkOne(source, target, lang)
+	if hook == nil || len(out) == 0 {
+		return out
+	}
+	// 只对 number error 的缺失做复核：解析既有 issue 的 Detail 不便，改用规则层重算。
+	src, tgt := strings.TrimSpace(source), strings.TrimSpace(target)
+	missing, _ := gate.NumberAuditLang(src, tgt, lang)
+	if len(missing) == 0 {
+		return out
+	}
+	remain := hook(lang, src, tgt, missing)
+	if len(remain) == len(missing) {
+		return out // 无认领命中，保持原报告
+	}
+	// 剔除被认领放行的 number error（保留 extra 的 warning 分支原样）。
+	filtered := out[:0]
+	for _, iss := range out {
+		if iss.Rule == "number" && iss.Level == "error" && len(remain) == 0 {
+			continue
+		}
+		filtered = append(filtered, iss)
+	}
+	return filtered
+}
 
 // Issue 单条质检问题
 type Issue struct {
@@ -53,27 +147,7 @@ const maxIssues = 50
 // 参数：source=源文本；translations=语言 → 译文。
 // 返回：质检报告（Pass = Errors == 0）。
 func Check(source string, translations map[string]string) *Report {
-	r := &Report{}
-	langs := make([]string, 0, len(translations))
-	for lc := range translations {
-		langs = append(langs, lc)
-	}
-	sort.Strings(langs) // 输出顺序稳定
-	for _, lc := range langs {
-		target := translations[lc]
-		for _, iss := range checkOne(source, target, lc) {
-			if len(r.Issues) < maxIssues {
-				r.Issues = append(r.Issues, iss)
-			}
-			if iss.Level == "error" {
-				r.Errors++
-			} else {
-				r.Warnings++
-			}
-		}
-	}
-	r.Pass = r.Errors == 0
-	return r
+	return checkWithHook(source, translations, nil)
 }
 
 // checkOne 对单语言对执行六项规则。

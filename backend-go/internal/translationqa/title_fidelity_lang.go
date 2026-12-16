@@ -38,8 +38,27 @@ func copyEquivalents(lang string) []string {
 }
 
 // copyCanonical 返回该语种的「定稿写法」集合（hasCopy 档）。
-// 与 copyEquivalents 共用 copyForms 唯一词表，禁止另写第二份（U3）。
+// ★ 2026-12-16 方案 §1.1 P4：定稿写法的唯一事实源是 glossary.targets[lang]（D6 已钉），
+// 不再从 copyForms 静态表取——copyForms 仅保留给近义档使用（近义放行已交认领层）。
+// glossary 查不到该语种时回退 copyForms 的定稿写法（如 zh 简体），保证既有行为不回归。
 func copyCanonical(lang string) []string {
+	_ = loadAll()
+	l := strings.ToLower(strings.TrimSpace(lang))
+	for i := range glossaryData.Entries {
+		if glossaryData.Entries[i].Source != "副本" {
+			continue
+		}
+		if target, _, ok := glossaryData.Entries[i].TermFor(l); ok {
+			return []string{target}
+		}
+		// zh-hant 词条的规范写法也适用于 lang=zh（简体同形"副本"）。
+		if l == "zh" {
+			if target, _, ok := glossaryData.Entries[i].TermFor("zh-hant"); ok {
+				return []string{target}
+			}
+		}
+		break
+	}
 	canonical, _ := copyForms(lang)
 	return append([]string(nil), canonical...)
 }

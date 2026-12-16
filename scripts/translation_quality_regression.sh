@@ -210,6 +210,16 @@ run "12-16:C线FID03目标语口径" ./internal/translationqa/ -run 'TestFID03'
 run "12-16:D线清洗链统一剥离" ./internal/engine/ -run 'TestStripForeignScripts|TestPostProcessTranslationNoFalseStrip'
 run "12-16:E线重跑串语集成锁" ./internal/engine/ -run 'TestRerun'
 
+# ★ 2026-12-16 数字语义认领门禁与「教门禁认写法」补丁治理：
+#   规则层撤除 P1–P6 静态写法表（词表摘线/等价对删除/6月特化正则/行号特例）；
+#   新增 numberclaim 认领接口 + qualityjudge 带证据回执的生产实现 + 组合根注入；
+#   文档级 FID-01/FID-07/SRC-02a/SRC-01 与段级/写库/QA 接认领，判据不可用降级 P1 不阻断。
+run "12-16:F线认领层缓存与证据校验" ./internal/numberclaim/ -run 'TestCacheKeyLangScoped|TestCacheRoundTrip|TestCacheCallLimitPerLang|TestCacheAcceptedForSource'
+run "12-16:G线认领证据六条硬校验" ./internal/qualityjudge/ -run 'TestValidateClaimsSixRules|TestValidateClaimsSameEvidenceTwoValues|TestValidEvidence|TestValidReasonRejectsFormatPlaceholders|TestExtractJSONObject|TestClaimMeaningEvidenceGuardShape|TestSwitches'
+run "12-16:H线文档门禁认领编排" ./internal/translationqa/ -run 'TestReconcileMissingAccepted|TestReconcileMissingUnavailableDegrades|TestReconcileUnavailableResolverDegrades|TestNumberPairUsableWithClaims|TestRunDocumentAckWithClaimsDowngradesP1|TestNumberEquivalenceHintsStaticTableRemoved|TestNumberPairUsableStructuralNormalization'
+run "12-16:I线规则层写法补丁撤除" ./internal/gate/ -run 'TestNumberAuditLangLexiconDetached'
+run "12-16:J线救援候选折行与拒收" ./internal/engine/ -run 'TestDocGateRescueCandidateFoldAndReject'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

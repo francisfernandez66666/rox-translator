@@ -1157,6 +1157,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		healthBody["evals_key_probe"] = evalsWord
 		healthBody["evals_key_probe_checked_at"] = evalsCheckedAt
 	}
+	// ★ 2026-12-16：数字语义认领档（initial_evals）Key 探针，与认领层同一把 Key。
+	if numberClaimProbeEnabled() {
+		claimWord, claimCheckedAt := s.numberClaimProbeState(r.Context())
+		healthBody["number_claim_probe"] = claimWord
+		healthBody["number_claim_probe_checked_at"] = claimCheckedAt
+	}
 	writeJSON(w, 200, healthBody)
 }
 

@@ -49,19 +49,13 @@ func TestProperNounCanonicalsRejectHistoricalBadWording(t *testing.T) {
 	}
 }
 
-// TestNumberEquivalenceHintsForUsesSingleTable 数字等价提示只许从判据表长出，不许另起清单。
-func TestNumberEquivalenceHintsForUsesSingleTable(t *testing.T) {
-	got := NumberEquivalenceHintsFor("成本约 1/2，周期 2h")
-	joined := strings.Join(got, "\n")
-	if !strings.Contains(joined, "1/2 → חצי") || !strings.Contains(joined, "2h → שעתיים") {
-		t.Fatalf("数字等价提示另起清单一：实得 %q", joined)
-	}
-	for _, pair := range numberEquivalentPairs {
-		if !strings.Contains(strings.Join(NumberEquivalenceHintsFor(pair.Source), "\n"), pair.Target) {
-			t.Fatalf("判据表条目 %q → %q 未被导出", pair.Source, pair.Target)
+// TestNumberEquivalenceHintsStaticTableRemoved 2026-12-16 方案 P2 撤除静态写法表：
+// NumberEquivalenceHintsFor 恒返回空（写法等价改由认领层回执 NumberContract 生成），
+// 任何"教门禁认写法"的硬编码对都不许再长回来。
+func TestNumberEquivalenceHintsStaticTableRemoved(t *testing.T) {
+	for _, src := range []string{"成本约 1/2，周期 2h", "6月", "2 个月", "五级", "普通段落"} {
+		if got := NumberEquivalenceHintsFor(src); len(got) != 0 {
+			t.Fatalf("静态写法等价表已撤除，%q 必须返回空，实得 %q", src, strings.Join(got, ";"))
 		}
-	}
-	if len(NumberEquivalenceHintsFor("普通段落")) != 0 {
-		t.Fatal("无等价写法的源段必须返回空切片")
 	}
 }

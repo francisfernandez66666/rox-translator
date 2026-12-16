@@ -35,6 +35,7 @@ import (
 	"translator/internal/kb"
 	"translator/internal/llm"
 	"translator/internal/llmsource"
+	"translator/internal/numberclaim"
 	"translator/internal/observability"
 	"translator/internal/store"
 	"translator/internal/tenant"
@@ -60,6 +61,12 @@ type Engine struct {
 	//   判据的阈值/回译提示词/复核兜底全在 qualityjudge 一处，本包只消费它的结论
 	//   （接口定义见 semantic_sample.go，含「为什么不在这里定阈值」的理由）。
 	SemEval SemanticSampler
+
+	// ★ 2026-12-16 数字语义认领层（方案《数字语义认领门禁与写法补丁治理》）：生产注入
+	// qualityjudge.NumberClaimResolver（见 cmd/server/number_claim_resolver.go）。
+	// 为 nil 或 NUM_SEMANTIC_CLAIM=0 ⇒ 认领层关闭，规则层缺失按 §2.4 降级为 P1 警告、不阻断。
+	// 判据的证据校验/缓存/降级全在 numberclaim 与 qualityjudge 一处，本包只消费结论。
+	NumberClaims numberclaim.Resolver
 
 	// ★ S8 敏感词兑底闸（2026-09-14）：词包扫描器（main 注入；nil 或空词包=关闭，
 	// 运营开关 system_config sensitive_gate_enabled=0 亦可临时停用）。

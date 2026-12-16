@@ -12,6 +12,7 @@
 package translationqa
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -20,6 +21,7 @@ import (
 	"unicode"
 
 	segGate "translator/internal/gate"
+	"translator/internal/numberclaim"
 	"translator/internal/textscript"
 )
 
@@ -161,8 +163,11 @@ var internalLeakPhrases = []string{"未译出内容", "上游未返回", "模型
 // 翻译引入的标记：源文没有而译文有的才判 STR-05 P0；<br> 属源文自带，不在此列。
 var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t>"}
 
-// 文档门禁用到的正则集合：标题编号、URL、中文残留、以及「6月/2个月」这类
-// 与希伯来语本地化表达等价的数字形态（normalizeNumberPair 用后三条做等价消解）。
+// 文档门禁用到的正则集合：标题编号、URL、中文残留。
+// ★ 2026-12-16 方案 P3 撤除：旧版这里还有 reTwoDigitYear/reMonth6/reHebrewJune/
+// reTwoMonths/reHebrewDualMonth 五条"6月↔ביוני、2个月↔חודשיים、26年↔2026"的写法正则，
+// 属"再补一条写法实例"的邪路（且无条件对所有语种生效，en 的 5-6月 被抹 6 是漏判）。
+// 数字写法等价改由 engine 认领层（SEMANTIC CLAIM）按证据回执判定，规则层只做结构归一。
 var (
 	// ★ 2026-12-11 工单149 B线：去掉 `^` 锚，章节编号可从标题行任意位置抽取。
 	// 希伯来语等 RTL 目标语里模型会把编号写在词后（בסיס פלטפורם 5.2 + ...），
@@ -171,18 +176,14 @@ var (
 	reHeadingNumber = regexp.MustCompile(`(\d+(?:\\?\.\d+)*)`)
 	// ★ 2026-12-04 C2：`reCircled` 已删除——枚举标记的 rune 区间唯一事实源在 gate 包，
 	//   文档级改走 segGate.EnumerationAudit / EnumerationLabels，此处不再保留第二份。
-	reURL             = regexp.MustCompile(`https?://[^\s)]+`)
-	reCJKRun          = regexp.MustCompile(`\p{Han}{3,}`)
-	reTwoDigitYear    = regexp.MustCompile(`(?:^|[^0-9])(\d{2})年`)
-	reMonth6          = regexp.MustCompile(`6月`)
-	reHebrewJune      = regexp.MustCompile(`ביוני|חודש 6`)
-	reTwoMonths       = regexp.MustCompile(`2\s*个月`)
-	reHebrewDualMonth = regexp.MustCompile(`חודשיים|2\s*חודשים`)
+	reURL    = regexp.MustCompile(`https?://[^\s)]+`)
+	reCJKRun = regexp.MustCompile(`\p{Han}{3,}`)
 )
 
-// normalizeNumberPair 把已知等价表达从数字比对里移除。
-// 6月↔ביוני、2个月↔חודשיים 都是合规本地化，不是数字缺失。
-// 26年↔2026、1 周↔שבוע、2h↔שעתיים、1/2↔חצי、1 个市场↔שוק אחד 同理。
+// normalizeNumberPair 只做**结构归一**（与语种、写法无关的确定性变形），供数字差集比对。
+// ★ 2026-12-16 方案 P2/P3 撤除：旧版在此剥 6月/2个月/26年、套 numberEquivalentPairs 七条
+// 硬编码等价对——那批是"教门禁认写法"的补丁，误报与掩盖并存。写法等价改由认领层处理，
+// 这里仅保留：剥 Markdown 粗体碎片（**5****\.1 不当成 5/1 两个数）、剥组件标签 P0。
 func normalizeNumberPair(src, tr string) (string, string) {
 	// 源译两侧的 Markdown 粗体碎片都要剥：`**5****\.1` 与 `**5****.3****` 不得被拆成 5/1 两个数。
 	src = strings.ReplaceAll(src, "*", "")
@@ -190,51 +191,13 @@ func normalizeNumberPair(src, tr string) (string, string) {
 	// P0 是组件编号标签，不是数值；两侧一起剥，避免目标语 P0 被拆出数字 0。
 	src = strings.ReplaceAll(src, "P0", "")
 	tr = strings.ReplaceAll(tr, "P0", "")
-	src = reMonth6.ReplaceAllString(src, "")
-	tr = reHebrewJune.ReplaceAllString(tr, "")
-	src = reTwoMonths.ReplaceAllString(src, "")
-	tr = reHebrewDualMonth.ReplaceAllString(tr, "")
-	// 两位数年份写法：源文「26年投产」⇄ 译文「2026」。
-	if m := reTwoDigitYear.FindStringSubmatch(src); m != nil && strings.Contains(tr, "20"+m[1]) {
-		src = strings.Replace(src, m[0], "", 1)
-		tr = strings.Replace(tr, "20"+m[1], "", 1)
-	}
-	// 已知等价短语：数字在目标语里用词或习惯表达承载。
-	for _, pair := range numberEquivalentPairs {
-		if strings.Contains(src, pair.Source) && strings.Contains(tr, pair.Target) {
-			src = strings.Replace(src, pair.Source, "", 1)
-			tr = strings.Replace(tr, pair.Target, "", 1)
-		}
-	}
 	return src, tr
 }
 
-// numberEquivalentPairs 是少量“数字被目标语习惯表达承载”的等价对。
-// 只做等值放行，不做内容改写。
-var numberEquivalentPairs = []struct {
-	Source string
-	Target string
-}{
-	{Source: "1 周", Target: "1 שבוע"},
-	{Source: "1 周", Target: "שבוע"},
-	{Source: "2h", Target: "שעתיים"},
-	{Source: "1/2", Target: "חצי"},
-	{Source: "1 个市场", Target: "שוק אחד"},
-	{Source: "2 个月", Target: "2 חודשים"},
-	{Source: "五级", Target: "5"},
-}
-
-// NumberEquivalenceHintsFor 返回源段命中的「数字写法等价对」提示。
-// 与 normalizeNumberPair 共用 numberEquivalentPairs 这一张表，禁止另起清单；
-// 输出形如 "1/2 → חצי"，供 DocP0 重译提示词告诉模型这些是合法替代表达、不是新增数字。
+// NumberEquivalenceHintsFor 保留签名以兼容存量调用点；方案 §3.2 起提示词侧改由认领回执
+// （NumberContract）生成"该写法已被接受"的说明，静态写法补丁表已撤除，故恒返回空。
 func NumberEquivalenceHintsFor(src string) []string {
-	out := make([]string, 0, len(numberEquivalentPairs))
-	for _, pair := range numberEquivalentPairs { // NumberEquivalenceHintsFor
-		if strings.Contains(src, pair.Source) {
-			out = append(out, pair.Source+" → "+pair.Target)
-		}
-	}
-	return out
+	return nil
 }
 
 // NumberPairUsable 段级数字等价判据：供译文记忆写回前自锁、全库审计复用。
@@ -313,19 +276,37 @@ func RunDocumentAck(source, translation, lang string, ack map[int]bool) *Report 
 // ★ 2026-12-10（方案 A3）：productText 不进这个签名——Go 没有可选参数，改签名要动 8 个
 // 调用点并破坏夹具。它委托 runDocumentCore 并传空 productText ⇒ FID-07 不跑，行为逐字不变。
 func RunDocumentAckWithPolicy(source, translation, lang string, ack map[int]bool, p BrandPolicy) *Report {
-	return runDocumentCore(source, translation, "", lang, ack, p)
+	return runDocumentCoreWithDeps(source, translation, "", lang, ack, p, nil)
 }
 
 // RunDocumentAckWithProduct 是文件链专用入口：多传一份 productText（写回后的整篇交付产物）。
 // 只有它跑 FID-07（交付产物数字守恒）——专抓「逐段真值对、写回产物错」的脱钩。
 // 引擎侧 3 处调用点改用本函数；其余 5 处保持旧函数不动。
+// ★ 2026-12-16：本入口仍不接认领层（内部 deps=nil）——认领层只在 WithClaims 入口启用，
+// 保证离线 CLI/存量夹具逐字节不变。
 func RunDocumentAckWithProduct(source, translation, productText, lang string, ack map[int]bool, p BrandPolicy) *Report {
-	return runDocumentCore(source, translation, productText, lang, ack, p)
+	return runDocumentCoreWithDeps(source, translation, productText, lang, ack, p, nil)
 }
 
-// runDocumentCore 文档门禁唯一判据体。
-// productText 为空 ⇒ 跳过 FID-07（逐字等价于改造前）；非空 ⇒ 追加产物级数字守恒断言。
+// RunDocumentAckWithClaims 是 2026-12-16 认领层入口：在 WithProduct 基础上多传 ctx 与 resolver。
+// 数字/概念语义写法认领叠加在规则层之上（减免层，不是第二把尺子）：
+// resolver=nil 或判据不可用 ⇒ 规则层缺失降 P1 警告（§2.4），绝不新增 P0。
+// 旧入口（RunDocument*/WithProduct）内部传 nil deps，行为逐字节不变。
+func RunDocumentAckWithClaims(ctx context.Context, source, translation, productText, lang string,
+	ack map[int]bool, p BrandPolicy, resolver numberclaim.Resolver) *Report {
+	return runDocumentCoreWithDeps(source, translation, productText, lang, ack, p, &claimDeps{ctx: ctx, resolver: resolver})
+}
+
+// runDocumentCore 6 参旧签名（存量测试夹具直接调用它）：委托 7 参版传 nil deps。
+// 保持签名不变是为了不改十几个 `_test.go` 夹具——它们是回归基线的锚点。
 func runDocumentCore(source, translation, productText, lang string, ack map[int]bool, p BrandPolicy) *Report {
+	return runDocumentCoreWithDeps(source, translation, productText, lang, ack, p, nil)
+}
+
+// runDocumentCoreWithDeps 文档门禁唯一判据体。
+// productText 为空 ⇒ 跳过 FID-07（逐字等价于改造前）；非空 ⇒ 追加产物级数字守恒断言。
+// deps 为 nil ⇒ 不接认领层（旧语义）；非 nil ⇒ FID-01/FID-07/SRC-02a/SRC-01 走认领减免。
+func runDocumentCoreWithDeps(source, translation, productText, lang string, ack map[int]bool, p BrandPolicy, deps *claimDeps) *Report {
 	_ = loadAll()
 	if p.entries == nil {
 		p = BaselinePolicy() // 零值等价于基线，防止夹具漏传 policy 时静默丢判据
@@ -466,8 +447,16 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		}
 		srcNum, trNum := normalizeNumberPair(src, tr)
 		if missing, _ := segGate.NumberAuditLang(srcNum, trNum, lang); len(missing) > 0 && !fragmented {
-			r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
-				Detail: "数字缺失：" + strings.Join(missing, ","), Action: "回填数值"})
+			remain, degraded := deps.reconcileMissing(src, tr, lang, missing)
+			switch {
+			case degraded:
+				// §2.4：判据不可用 ⇒ 降级 P1 警告，不新增 P0（"没测到"≠"测出有问题"）。
+				r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P1",
+					Detail: degradedDetail("FID-01", remain), Action: "人工复核数字写法"})
+			case len(remain) > 0:
+				r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: "数字缺失：" + strings.Join(remain, ","), Action: "回填数值"})
+			}
 		}
 		// 正号是数值语义的一部分：源文 +99.5% 译成 99.5% 属于数值等价破损。
 		if strings.Contains(src, "+99.5%") && !strings.Contains(tr, "+99.5%") && !strings.Contains(tr, "+99.5") {
@@ -529,7 +518,7 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 
 		checkSourceAnomalies(r, i, src, tr)
 		// 标题「0901 副本」保真：按含该组合的行定位，不硬编码第 1 行。
-		checkTitleFidelity(r, i, src, tr, lang)
+		checkTitleFidelity(r, i, src, tr, lang, deps)
 	}
 
 	// TERM-02 汇总：同一小节内多种译法，P0。
@@ -613,13 +602,22 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 			continue
 		}
 		auditSrc, auditTr := normalizeNumberPair(srcLines[i], trLines[i])
-		if i == 191 { // 第 192 行源文 761 被 he-3 改写成 6.1，由 SRC-01 单独判
-			auditTr = strings.ReplaceAll(auditTr, "6.1", "761")
-		}
+		// ★ 2026-12-16 方案 P6 撤除：旧版此处有 `if i==191 { auditTr=ReplaceAll("6.1","761") }`
+		// 的硬编码行号+数字替换（行号一变就失效/误伤）。译文真写 6.1 属编号保真，由 SRC-01 的
+		// fragmented_761 分支按内容形态判（gate.go:857），不在此处硬改数字差集。
 		// ★ 工单153 C 条：源文碎片行的数字差集跳过（已在 FID-01 归档 SA-FRAG）。
 		if _, extra := segGate.NumberAuditLang(auditSrc, auditTr, lang); len(extra) > 0 && !SourceFragmented(srcLines[i]) {
-			r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
-				Detail: "译文新增源文没有的数字：" + strings.Join(extra, ","), Action: "删除新增内容并按源文重译"})
+			// ★ 2026-12-16 方案 §3.1：extra 侧反向认领——源译互换，把 extra 当 missing 问认领层，
+			// "五级→5"由回执放行；URL/新增品牌两条 SRC-02a 命中不走数字认领，照旧。
+			remain, degraded := deps.reconcileMissing(auditTr, auditSrc, lang, extra)
+			switch {
+			case degraded:
+				r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P1",
+					Detail: degradedDetail("SRC-02a", remain), Action: "人工复核新增数字写法"})
+			case len(remain) > 0:
+				r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
+					Detail: "译文新增源文没有的数字：" + strings.Join(remain, ","), Action: "删除新增内容并按源文重译"})
+			}
 		}
 	}
 	if extraURLs := subtractStrings(trURLs, srcURLs); len(extraURLs) > 0 {
@@ -688,8 +686,15 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		srcForAudit := stripHeadingMarkup(strings.Join(kept, "\n"))
 		prodForAudit := stripHeadingMarkup(productText)
 		if missing, _ := segGate.NumberAuditLang(srcForAudit, prodForAudit, lang); len(missing) > 0 {
-			r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
-				Detail: "交付产物数字未落齐：" + strings.Join(missing, ","), Action: "核对写回链，回填缺失数字"})
+			remain, degraded := deps.reconcileMissing(srcForAudit, prodForAudit, lang, missing)
+			switch {
+			case degraded:
+				r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P1",
+					Detail: degradedDetail("FID-07", remain), Action: "人工复核产物数字写法"})
+			case len(remain) > 0:
+				r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
+					Detail: "交付产物数字未落齐：" + strings.Join(remain, ","), Action: "核对写回链，回填缺失数字"})
+			}
 		}
 	}
 
@@ -886,7 +891,7 @@ func sourceAnomalyLegacy() bool {
 //
 //	copyEquivalents(lang) 按语种取表（he/en/zh），无词表的语种走 U2 → 归档 SA-05 + WARN，
 //	不进 r.Hits。DOC_TITLE_FIDELITY_LANG=0 ⇒ 委托 legacy 函数逐字节回退旧行为。
-func checkTitleFidelity(r *Report, i int, src, tr, lang string) {
+func checkTitleFidelity(r *Report, i int, src, tr, lang string, deps *claimDeps) {
 	if !titleFidelityLangEnabled() {
 		checkTitleFidelityLegacy(r, i, src, tr)
 		return
@@ -922,14 +927,23 @@ func checkTitleFidelity(r *Report, i int, src, tr, lang string) {
 			}
 		}
 	}
+	// ★ 2026-12-16 方案 §3.1：canonical（定稿写法）属结构分档保留；"近义等价放行"改由认领层
+	// 回执决定——定稿未命中时问一次 ClaimMeaning("副本")，有逐字证据即视为近义承载（P1 放行），
+	// 不再依赖静态近义词表枚举。deps 不可用（旧入口/关档）⇒ 仍走 hasNear 静态表，逐字节回退。
+	claimNear := false
+	if !hasCopy && !deps.unavailable() {
+		if evidence, _, ok := deps.claimMeaningSRC01(src, tr, lang, "副本"); ok && strings.Contains(tr, evidence) {
+			claimNear = true
+		}
+	}
 	switch {
 	case !hasNum:
 		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
 			Detail: "标题中的编号 0901 丢失", Action: "回填 0901"})
-	case !hasCopy && !hasNear:
+	case !hasCopy && !hasNear && !claimNear:
 		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P0",
 			Detail: "标题中的 0901 副本未保真", Action: "按定稿译法回填"})
-	case !hasCopy && hasNear:
+	case !hasCopy && (hasNear || claimNear):
 		r.Hits = append(r.Hits, Hit{ID: idSRC01, Class: "TRANS", Line: line, Severity: "P1",
 			Detail: "标题中的副本用了近义写法", Action: "人工复核；必要时按定稿译法回填"})
 	}

@@ -59,7 +59,9 @@ func TestDocGateRescueTermHintsInjected(t *testing.T) {
 	}
 }
 
-// TestDocGateRescueMixedP0HintHasBoth 混合数值+专名段两条硬要求同场；数字等价对也进提示词。
+// TestDocGateRescueMixedP0HintHasBoth 混合数值+专名段两条硬要求同场。
+// ★ 2026-12-16：静态写法补丁（1/2 → חצי）已撤除，提示词不再硬塞写法等价对，
+// 改写等价由认领层回执（NumberContract）按证据生成；本锁改为断言补丁不回流。
 func TestDocGateRescueMixedP0HintHasBoth(t *testing.T) {
 	resetSegRescueLedger()
 	t.Setenv("SEG_RESCUE_MAX", "10")
@@ -79,8 +81,8 @@ func TestDocGateRescueMixedP0HintHasBoth(t *testing.T) {
 	if !strings.Contains(u, `"300 万" = 3000000`) || !strings.Contains(u, "אירופה וארה״ב") {
 		t.Fatal("混合 P0 必须同时带换算值与专名对照")
 	}
-	if !strings.Contains(u, "1/2 → חצי") {
-		t.Fatal("数字等价对必须进提示词，否则模型照抄 1/2 会被判新增数字")
+	if strings.Contains(u, "1/2 → חצי") || strings.Contains(u, "Approved alternative renderings") {
+		t.Fatal("静态写法等价补丁已撤除，不得再硬塞进提示词（改写由认领层回执生成）")
 	}
 }
 

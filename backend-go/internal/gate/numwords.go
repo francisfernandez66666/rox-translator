@@ -56,7 +56,12 @@ func normalizeNumWordLang(lang string) string {
 // numberWordPresent 报告 text 里是否出现了 value 对应、且属于 lang 的数字词。
 // 这是「数字还在、写法变了」的**唯一**认领口，调用方（missingNumbersLang）不再各写一份。
 func numberWordPresent(text string, value float64, lang string) bool {
-	if !numWordLangEnabled() {
+	// ★ 2026-12-16 方案 D1 摘线：数字词写法认领（one..ten 静态枚举）属"再补一条写法"的邪路，
+	// 改由 engine 认领层（SEMANTIC CLAIM）接管；规则层只做确定性数值比对。
+	// numWordsByLang 词表与 NUM_LANG_LEXICON 开关原样保留，仅此处返回值置 false ⇒
+	// 调用点 number.go:554 的认领分支恒不生效。关档恢复时把 enabled 改回 numWordLangEnabled() 即可逐字节回退。
+	enabled := false
+	if !enabled || !numWordLangEnabled() {
 		return false
 	}
 	words := numWordsByLang[normalizeNumWordLang(lang)]

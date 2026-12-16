@@ -194,7 +194,9 @@ func (g *gateCtx) check(source, lang, translated string, retry bool, e *Engine, 
 			warnings = append(warnings, fmt.Sprintf("%s 术语强制替换 %d 处（KB 规定译法覆写）", langLabel(lang), n))
 		}
 	}
-	gr := gate.RunWithTerms(source, lang, tr, terms)
+	// ★ 2026-12-16 方案 §3.2：段级闸门走带认领复核的变体（数字写法由回执放行），
+	// resolver=nil/无缓存时与 RunWithTerms 逐字节一致。
+	gr := gate.RunWithTermsAndClaims(source, lang, tr, terms, ctx, e.NumberClaims)
 	if !gr.Pass {
 		// ★ 2026-11-21：复核链路关闭时，这条"带反馈重译"腿（走复核模型）整段不跑；
 		//   下面的"未通过质量校验"警告照旧出栈——关的是复核调用，不是闸门本身。
@@ -228,18 +230,18 @@ func (g *gateCtx) check(source, lang, translated string, retry bool, e *Engine, 
 				//   这里的源文级结构判定是同一方向的加严。
 				if fixed := e.TranslateWithFeedback(ctx, source, lang, msg, config.StageReview); strings.TrimSpace(fixed) != "" &&
 					reviewOutputKeepsStructure(source, source, fixed) == "" &&
-					e.fileTranslationUsable(ctx, source, fixed, lang) && gate.RunWithTerms(source, lang, fixed, terms).Pass {
+					e.fileTranslationUsable(ctx, source, fixed, lang) && gate.RunWithTermsAndClaims(source, lang, fixed, terms, ctx, e.NumberClaims).Pass {
 					tr = fixed
-					gr = gate.RunWithTerms(source, lang, tr, terms) // 采纳后重跑闸门，过闸即止
+					gr = gate.RunWithTermsAndClaims(source, lang, tr, terms, ctx, e.NumberClaims) // 采纳后重跑闸门，过闸即止
 				}
 			}
 		}
-		if gr = gate.RunWithTerms(source, lang, tr, terms); !gr.Pass {
+		if gr = gate.RunWithTermsAndClaims(source, lang, tr, terms, ctx, e.NumberClaims); !gr.Pass {
 			// ★ 2026-10-29 第十一轮（T-C）：固定标签（源段逐字等于术语源文、≤8 字、唯一命中）
 			//   直接采用规定译法——否则全英文译文只能靠重翻一次（概率性）。长句/包含关系不走这一档。
 			if fixed, ok := strictLabelTerm(source, terms); ok && fixed != tr {
 				tr = fixed
-				if gr = gate.RunWithTerms(source, lang, tr, terms); gr.Pass {
+				if gr = gate.RunWithTermsAndClaims(source, lang, tr, terms, ctx, e.NumberClaims); gr.Pass {
 					warnings = append(warnings, fmt.Sprintf("%s 固定标签按术语表采用 %q", langLabel(lang), fixed))
 				} else {
 					warnings = append(warnings, fmt.Sprintf("%s 固定标签按术语表采用 %q；仍有其他校验未通过(%s)", langLabel(lang), fixed, firstGateFail(gr.Checks)))
@@ -275,9 +277,9 @@ func (g *gateCtx) enforceTermDrift(ctx context.Context, e *Engine, source, lang,
 		msg := "请修正以下术语一致性问题后重新翻译：" + drifts[0].Detail
 		if fixed := e.TranslateWithFeedback(ctx, source, lang, msg, config.StageReview); strings.TrimSpace(fixed) != "" &&
 			e.fileTranslationUsable(ctx, source, fixed, lang) &&
-			len(gate.CheckTermConsistency(source, fixed, snap)) == 0 &&
-			gate.RunWithTerms(source, lang, fixed, terms).Pass {
-			return fixed, warnings
+		len(gate.CheckTermConsistency(source, fixed, snap)) == 0 &&
+		gate.RunWithTermsAndClaims(source, lang, fixed, terms, ctx, e.NumberClaims).Pass {
+		return fixed, warnings
 		}
 	}
 	for _, c := range drifts {
@@ -782,7 +784,7 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			// ★ J2（2026-12-13 工单152）：首判与复判必须**同一把尺**——旧形态首判走 RunDocument
 			// （内部 BaselinePolicy），复判走 BrandPolicyFromCtx(ctx)，于是同一行两次判、两套品牌口径，
 			// 现网「第 0 段 知识库专名应原样出现」就是首判的多余产物。这里与下面三处复判逐字同源。
-			docReport := translationqa.RunDocumentAckWithProduct(strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx))
+			docReport := translationqa.RunDocumentAckWithClaims(ctx, strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx), e.NumberClaims)
 			// docGateTouched 记录本轮真的发生过修复/回退（供 DOC_GATE_BLOCK 应急档判"该不该补阻断"）。
 			docGateTouched := false
 			// ★ 2026-12-04 C3：文档门禁从「发现即整单拒」改成「先确定性修、再按原文回退、最后才拒」。
@@ -857,7 +859,10 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 						}
 						seen[t.text] = true
 						cand, ok := cands[t.text]
-						if !ok || cand == "" || cand == t.old {
+						// ★ 2026-12-16 方案 §3.4：候选含段内换行（提示词回显泄漏形态）一律拒收，
+						// 与 tmWriteUsable 的"段级译文含换行拒写"同口径——折叠只是兜底，
+						// 源头是模型把术语指令译成目标语吐出，不该被当合法候选采纳。
+						if !ok || cand == "" || cand == t.old || strings.ContainsAny(cand, "\r\n") {
 							observability.Info(ctx, "文档门禁定点重译候选决策", "lang", lc, "round", round,
 								"line", docGateLineOf(orderedSrc, t.text), "checks", t.p0IDs,
 								"decision", docGateCandidateDecision(true, nil), "mark", ctxRetryMarker)
@@ -890,12 +895,15 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 								"decision", docGateCandidateDecision(false, []string{"TERM-03"}), "mark", ctxRetryMarker)
 							continue
 						}
+						// ★ 2026-12-16 方案 §3.4：救援候选写回前统一折行（与写回链同一把尺子 docGateFoldTr）。
+						// 旧版直接写原始 cand，段内换行（提示词回显泄漏形态）逃过折行 ⇒ he 272/278 行数误报。
+						foldedCand := docGateFoldTr(cand)
 						for j := range orderedSrc {
 							if orderedSrc[j] == t.text {
-								orderedTr[j] = cand // 同源文的所有行一起换（m 是源文→译文）
+								orderedTr[j] = foldedCand // 同源文的所有行一起换（m 是源文→译文）
 							}
 						}
-						m[t.text] = cand // 写 m 的唯一位置
+						m[t.text] = foldedCand // 写 m 的唯一位置
 						if rescue.commit != nil {
 							rescue.commit(ctx, lc, t.text, cand) // TM/模型命中/救回账本仍在 file.go
 						}

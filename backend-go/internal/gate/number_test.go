@@ -529,39 +529,27 @@ func TestNumberAuditIdentifierNumbersIgnored(t *testing.T) {
 	}
 }
 
-// TestNumberAuditLangLexicon I2：目标语数字词单向认领（`1 个市场 → one market`）。
-// 三条方向一起判：
-//   - lang=en 认 `one`；lang=zh 不认 `one`（词表不许跨语种乱认）；
-//   - 词表外语种（含 qa 的占位串 "_"）退回阿拉伯数字口径；
-//   - 关档 NUM_LANG_LEXICON=0 退回阿拉伯数字口径（回滚 I2）。
-func TestNumberAuditLangLexicon(t *testing.T) {
-	const src, tr = "1 个市场", "one market"
-	if miss, _ := NumberAuditLang(src, tr, "en"); len(miss) != 0 {
-		t.Errorf("lang=en 应认领 one，实得缺失 %v", miss)
+// TestNumberAuditLangLexiconDetached 2026-12-16 方案 D1 摘线：数字词静态枚举
+// （one..ten 等 9 语种词表）属"再补一条写法"的邪路，numberWordPresent 恒 false，
+// 规则层只做确定性数值比对。所有语种的写法词一律报缺失，放行交给认领层回执。
+// 若词表认领被重新接线（关档恢复），本锁必须红。
+func TestNumberAuditLangLexiconDetached(t *testing.T) {
+	for _, lang := range []string{"en", "ru", "zh", "he", "_"} {
+		src, tr := "1 个市场", "one market"
+		if lang == "ru" {
+			tr = "один рынок"
+		}
+		if miss, _ := NumberAuditLang(src, tr, lang); len(miss) == 0 {
+			t.Errorf("lang=%q 写法词不得被静态词表认领（已摘线），实得 %v", lang, miss)
+		}
 	}
-	if miss, _ := NumberAuditLang(src, tr, "zh"); len(miss) == 0 {
-		t.Errorf("lang=zh 不应认领英文 one（词表跨语种乱认）")
-	}
-	if miss, _ := NumberAuditLang(src, tr, "_"); len(miss) == 0 {
-		t.Errorf("占位语种 \"_\" 必须走缺语种 fail-soft，实得 %v", miss)
-	}
+	// 旧两参 NumberAudit 始终是阿拉伯数字口径（确定性换算仍在）。
 	if miss, _ := NumberAudit("1 个市场", "one market"); len(miss) == 0 {
 		t.Errorf("旧两参 NumberAudit 必须保持阿拉伯数字口径")
 	}
-
-	t.Setenv("NUM_LANG_LEXICON", "0")
-	if miss, _ := NumberAuditLang(src, tr, "en"); len(miss) == 0 {
-		t.Errorf("NUM_LANG_LEXICON=0 应退回旧口径（one 不再认领）")
-	}
-
-	// 词边界：`money` 里不许命中 `one`。
-	t.Setenv("NUM_LANG_LEXICON", "1")
-	if miss, _ := NumberAuditLang("1 个市场", "money market", "en"); len(miss) == 0 {
-		t.Errorf("one 必须过词边界，money 不算认领")
-	}
-	// 俄语（西里尔）子串形态。
-	if miss, _ := NumberAuditLang("1 个市场", "один рынок", "ru"); len(miss) != 0 {
-		t.Errorf("lang=ru 应认领 один，实得 %v", miss)
+	// 确定性数值换算仍在（摘线不碰规则层）：150万 ↔ 1.5 million 必须等值放行。
+	if miss, _ := NumberAuditLang("150 万", "1.5 million", "en"); len(miss) != 0 {
+		t.Errorf("确定性量级换算必须仍放行，实得缺失 %v", miss)
 	}
 }
 

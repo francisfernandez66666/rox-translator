@@ -335,6 +335,9 @@ func main() {
 		// ★ 2026-11-29 S4：语义回译抽检判据（阈值 0/依赖缺失 ⇒ nil，这一档不启用）。
 		//   必须排在 eng.St 赋值之后：适配器要读 system_config 判阈值与阶段模型。
 		eng.SemEval = newQualitySemanticSampler(cfg, eng, st)
+		// ★ 2026-12-16 数字语义认领层（方案《数字语义认领门禁与写法补丁治理》）：
+		//   NUM_SEMANTIC_CLAIM=0 / MAX_PER_TICKET=0 / 依赖缺失 ⇒ nil，认领层关闭。
+		eng.NumberClaims = newNumberClaimResolver(cfg, eng, st)
 	}
 	// ★ #41 S3 读数：引擎构造＋敏感词词包装载（本地文件，纯 CPU/IO）。
 	boot.stage("引擎与敏感词装载")

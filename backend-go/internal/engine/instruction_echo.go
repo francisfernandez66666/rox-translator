@@ -329,7 +329,9 @@ func (e *Engine) tmWriteUsable(ctx context.Context, src, out, targetLang string)
 	}
 	// 品牌专名写回判据与 TERM-03 同源；记忆跨租户复用，只认随代码发布的 baseline，
 	// 不把某租户的覆盖译法写进公共记忆再命中别的租户。
-	if !translationqa.NumberPairUsable(src, out) {
+	// ★ 2026-12-16 方案 §3.2：写库判据接认领层，保证"交付判过的合法写法也能写进 TM"。
+	// resolver=nil（关档）时 WithClaims 内部退回规则层口径，逐字节等价旧版。
+	if !translationqa.NumberPairUsableWithClaims(ctx, src, out, targetLang, e.NumberClaims) {
 		return false
 	}
 	if tmBrandGuardEnabled() &&

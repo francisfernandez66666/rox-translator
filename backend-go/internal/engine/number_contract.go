@@ -18,12 +18,34 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
 	"translator/internal/gate"
+	"translator/internal/numberclaim"
 )
+
+// NumberClaimHintsForSource 返回某源段已获认领的写法证据，供重译提示词回灌
+// （方案 §3.2：替代 P2 的 NumberEquivalenceHintsFor 静态表）。
+// 输入 ctx 带本任务认领缓存，命中过的写法（如 July 承载 7月）以"已被接受、勿改成数字字面量"
+// 的形态回灌；无回执返回空串，提示词逐字不变。
+func NumberClaimHintsForSource(ctx context.Context, source string) string {
+	cache := numberclaim.CacheFrom(ctx)
+	if cache == nil {
+		return ""
+	}
+	claims := cache.AcceptedForSource(source)
+	if len(claims) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(claims))
+	for _, c := range claims {
+		parts = append(parts, fmt.Sprintf("%q 承载源文数字 %s（已接受，勿改成数字字面量）", c.Evidence, c.Literal))
+	}
+	return "已被接受的等价写法：" + strings.Join(parts, "；") + "。"
+}
 
 // numberContractSourceKey 本单源文段的 ctx 键。
 //

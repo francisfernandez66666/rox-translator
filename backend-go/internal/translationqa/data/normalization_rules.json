@@ -1,6 +1,6 @@
 {
   "version": "he3-baseline-v1",
-  "note": "比较前归一；归一只用于判定，不改写交付文本。",
+  "note": "[归档材料·非判据事实源·2026-12-16] 本文件是早期声明式归一规则草案，loadAll() 从未加载、全仓无读取点；其中的写法等价条目（NUM-MONTH/NUM-YEAR2/NUM-PHRASE/NUM-HOURS）属『教门禁认写法』的邪路，已由认领层取代。禁止把本文件当判据事实源。确定性规则（量级换算/千分位/标识符边界）在 gate/number.go，以那里为准。原note: 比较前归一；归一只用于判定，不改写交付文本。",
   "rules": [
     {"id": "NUM-WAN", "kind": "number", "source_pattern": "X万", "canonical": "X*10000", "preserve_magnitude": true},
     {"id": "NUM-MILLION", "kind": "number", "source_pattern": "X百万", "canonical": "X*1000000", "preserve_magnitude": true},

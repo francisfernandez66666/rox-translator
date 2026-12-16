@@ -88,6 +88,9 @@ func (s *Server) handlePricingMeta(w http.ResponseWriter, r *http.Request) {
 		//   客户没有下单「再判一遍译文对不对」，抽检是平台为交付质量付的固定成本；
 		//   抽检只出信号、不自动重译（重译才扣客户钱），故对外恒 0。
 		"points_semantic_sample": 0,
+		// ★ 2026-12-16 数字语义认领：写法等价由平台请模型判一次、带证据回执，
+		//   客户没有为"认一个写法"下单，成本挂 llm.PlatformEvals，对外恒 0（同语义抽检口径）。
+		"points_number_claim": 0,
 	})
 }
 

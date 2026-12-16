@@ -55,13 +55,13 @@ func (e *Engine) verifyDeliveredNumbers(ctx context.Context, srcPath, outPath, l
 			if !hasDigitForGuard(sc[j]) || strings.TrimSpace(sc[j]) == strings.TrimSpace(dc[j]) {
 				continue
 			}
-			if gate.NumbersPreserved(sc[j], dc[j]) {
+			if gate.NumbersPreservedWithClaims(ctx, sc[j], dc[j], lang, e.NumberClaims) {
 				continue
 			}
 			// 先尝试**就地补齐**缺失的数字字面量（长句格里的 "+150%" 是语言无关的，
 			// 直接拼回译文即可，既不丢译文也不制造未译段）；补不回来才逐格回落源文。
 			if repaired := repairMissingNumberTokens(sc[j], dc[j]); repaired != dc[j] &&
-				gate.NumbersPreserved(sc[j], repaired) {
+				gate.NumbersPreservedWithClaims(ctx, sc[j], repaired, lang, e.NumberClaims) {
 				dc[j] = repaired
 				lineChanged, changed = true, true
 				changedRepair = true
@@ -70,7 +70,7 @@ func (e *Engine) verifyDeliveredNumbers(ctx context.Context, srcPath, outPath, l
 			// 就地补不齐 ⇒ 先对该格单独重译一次（最小指令腿；现网最小样本实证该格可翻对），
 			// 重译产物必须同时过可用性与数字守恒两把尺子；仍不行才逐字节回落源文并点名。
 			if v, ok := e.translateSegmentMinimal(ctx, sc[j], lang); ok &&
-				e.fileTranslationUsable(ctx, sc[j], v, lang) && gate.NumbersPreserved(sc[j], v) {
+				e.fileTranslationUsable(ctx, sc[j], v, lang) && gate.NumbersPreservedWithClaims(ctx, sc[j], v, lang, e.NumberClaims) {
 				dc[j] = v
 				lineChanged, changed, changedRepair = true, true, true
 				continue

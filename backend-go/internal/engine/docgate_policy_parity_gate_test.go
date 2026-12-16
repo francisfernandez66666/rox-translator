@@ -11,7 +11,8 @@
 //	① 行为腿：租户把 `ROX LEAD-AI` 覆盖成 `ROX 领航`（lang=de）后，
 //	   基线口径（旧首判）会报 TERM-03，policy 口径（现首判）不报；两者**不等值**本身证明
 //	   「口径分叉」是可观测的，而 gates.go 必须选 policy 那一侧；
-//	② 源码腿：首判调用点必须用 `RunDocumentAckWithProduct` + `BrandPolicyFromCtx(ctx)`，
+//	② 源码腿：首判调用点必须用 `RunDocumentAckWithClaims` + `BrandPolicyFromCtx(ctx)`
+//	   （2026-12-16 认领层接线由 WithProduct 升级为 WithClaims，仍带 ctx policy），
 //	   且不许退回无 policy 的 `RunDocument`（变异体 M0516）。
 //
 // =============================================
@@ -75,20 +76,20 @@ func TestDocGateFirstVerdictUsesPolicyCall(t *testing.T) {
 	if strings.Contains(srcText, "docReport := translationqa.RunDocument(") {
 		t.Fatalf("gates.go 仍有首判走无 policy 的 RunDocument（J2 口径分叉回归，变异体 M0516）")
 	}
-	if !strings.Contains(srcText, "docReport := translationqa.RunDocumentAckWithProduct(") {
-		t.Fatalf("gates.go 首判必须走 RunDocumentAckWithProduct（带 ctx policy）")
+	if !strings.Contains(srcText, "docReport := translationqa.RunDocumentAckWithClaims(") {
+		t.Fatalf("gates.go 首判必须走 RunDocumentAckWithClaims（带 ctx policy + 认领层）")
 	}
 	// 首判**那一行**必须带 ctx policy（不能只数全文件出现次数：文件别处还有 4 处 policy 调用，
 	// 只数次数会让"首判退回基线"这种单点破坏照样绿——本批变异体 M0502 首跑就卡在这里）。
 	firstLine := ""
 	for _, ln := range strings.Split(srcText, "\n") {
-		if strings.Contains(ln, "docReport := translationqa.RunDocumentAckWithProduct(") {
+		if strings.Contains(ln, "docReport := translationqa.RunDocumentAckWithClaims(") {
 			firstLine = ln
 			break
 		}
 	}
 	if firstLine == "" {
-		t.Fatalf("gates.go 找不到首判调用行（docReport := translationqa.RunDocumentAckWithProduct…）")
+		t.Fatalf("gates.go 找不到首判调用行（docReport := translationqa.RunDocumentAckWithClaims…）")
 	}
 	if !strings.Contains(firstLine, "BrandPolicyFromCtx(ctx)") {
 		t.Fatalf("首判那一行必须传 BrandPolicyFromCtx(ctx)（变异体 M0502：退回 BaselinePolicy 即口径分叉）")

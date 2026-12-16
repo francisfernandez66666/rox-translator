@@ -50,7 +50,7 @@ func TestTMWriteBackBrandGuardAllCallSites(t *testing.T) {
 	}
 	fn := string(body)
 	for _, anchor := range []string{
-		"translationqa.NumberPairUsable(src, out)",
+		"translationqa.NumberPairUsableWithClaims(ctx, src, out, targetLang, e.NumberClaims)",
 		"translationqa.BrandVerbatimUsable(src, out, targetLang",
 		"tmBrandGuardEnabled()",
 	} {
