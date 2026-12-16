@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"translator/internal/gate"
 	"translator/internal/numberclaim"
 )
 
@@ -20,6 +21,7 @@ type engineFakeClaimResolver struct {
 	err    error
 }
 
+// ClaimNumbers 假实现：按 literal 命中返回证据。
 func (f *engineFakeClaimResolver) ClaimNumbers(ctx context.Context, src, tgt, lang string, missing []numberclaim.Claim) ([]numberclaim.Claim, error) {
 	if f.err != nil {
 		return nil, f.err
@@ -33,6 +35,7 @@ func (f *engineFakeClaimResolver) ClaimNumbers(ctx context.Context, src, tgt, la
 	return out, nil
 }
 
+// ClaimMeaning 假实现：概念认领直接返回错误（本组用例不涉及）。
 func (f *engineFakeClaimResolver) ClaimMeaning(ctx context.Context, src, tgt, lang, concept string) (string, string, error) {
 	return "", "", f.err
 }
@@ -79,5 +82,25 @@ func TestDocGateCallSitesAllUseClaims(t *testing.T) {
 	}
 	if n := strings.Count(src, "translationqa.RunDocumentAckWithClaims("); n < 4 {
 		t.Fatalf("gates.go 文档门禁四处调用点应全部改走 RunDocumentAckWithClaims，实得 %d 处", n)
+	}
+}
+
+// TestCtxRetryClaimsWiring 上下文重译候选与替换采纳必须接认领回执（方案 §3.2）：
+// 合法等价写法（7月→July）不得被当作"数字不保持"送去重译，替换候选也不得因规则层不认写法被拒。
+func TestCtxRetryClaimsWiring(t *testing.T) {
+	ctx := numberclaim.WithCache(context.Background(), numberclaim.NewCache())
+	res := &engineFakeClaimResolver{accept: map[string]string{"7": "July"}}
+	src, out := "7月上线", "July launch"
+	if got := ctxRetryTargetsWithClaims(ctx, "en", []string{src}, map[string]string{src: out}, res); len(got) != 0 {
+		t.Fatalf("认领回执放行的写法不应进入重译候选：%+v", got)
+	}
+	if got := ctxRetryTargets("en", []string{src}, map[string]string{src: out}); len(got) != 1 || got[0].reason != gate.CheckNumberKeep {
+		t.Fatalf("无认领时规则层应仍判数字不保持（反向对照）：%+v", got)
+	}
+	if reason := ctxRetryProblemWithClaims(ctx, "en", src, out, res); reason != "" {
+		t.Fatalf("认领回执放行后替换候选判据应返回空：%q", reason)
+	}
+	if reason := ctxRetryProblem("en", src, out); reason != gate.CheckNumberKeep {
+		t.Fatalf("旧无认领判据应仍判数字不保持（反向对照）：%q", reason)
 	}
 }

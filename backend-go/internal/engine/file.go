@@ -1018,12 +1018,19 @@ type ctxRetryTarget struct {
 // 避免「救援腿判可用、门禁仍判死」的分裂。NumbersPreserved 的其余调用方（交付数字守卫）
 // 语义不同，保持单向不动。
 func ctxRetryProblem(lc, src, tr string) string {
+	return ctxRetryProblemWithClaims(context.Background(), lc, src, tr, nil)
+}
+
+// ctxRetryProblemWithClaims 是 ctxRetryProblem 的认领层变体（方案 §3.2 引擎采纳/救援）：
+// 数字判据走 gate.NumberAuditLangWithClaims（miss+extra 双向不变，写法等价由回执放行）；
+// resolver/ctx/cache 缺失时与 ctxRetryProblem 逐字节一致。
+func ctxRetryProblemWithClaims(ctx context.Context, lc, src, tr string, resolver numberclaim.Resolver) string {
 	if strings.TrimSpace(tr) == "" || strings.TrimSpace(src) == "" {
 		return ""
 	}
 	// 源文没有数字 ⇒ 数字判据恒真，跳过（长文档 200 段 × 多语种，正则也不是白跑的）。
 	if hasDigitRune(src) {
-		miss, extra := gate.NumberAuditLang(src, tr, lc)
+		miss, extra := gate.NumberAuditLangWithClaims(ctx, src, tr, lc, resolver)
 		if len(miss) > 0 || len(extra) > 0 {
 			return gate.CheckNumberKeep
 		}
@@ -1060,6 +1067,13 @@ func hasDigitRune(s string) bool {
 // 档内仍按源文序：上限截断时被截掉的总是**同一档的尾部**，与"按原文回落并点名"那条出口
 // 看到的顺序一致，排障时两处读数能对上（截断本身另有 WARN 点名，见 retranslateWithContextTargets）。
 func ctxRetryTargets(lc string, texts []string, have map[string]string) []ctxRetryTarget {
+	return ctxRetryTargetsWithClaims(context.Background(), lc, texts, have, nil)
+}
+
+// ctxRetryTargetsWithClaims 是 ctxRetryTargets 的认领层变体：候选集选定时
+// 数字判据走 ctxRetryProblemWithClaims，已获认领回执的合法写法不再被当作"数字不保持"送去重译。
+// resolver/ctx/cache 缺失时与 ctxRetryTargets 逐字节一致。
+func ctxRetryTargetsWithClaims(ctx context.Context, lc string, texts []string, have map[string]string, resolver numberclaim.Resolver) []ctxRetryTarget {
 	seen := make(map[string]bool, len(texts))
 	var missing, numbers, scripts []ctxRetryTarget
 	for _, t := range texts {
@@ -1073,7 +1087,7 @@ func ctxRetryTargets(lc string, texts []string, have map[string]string) []ctxRet
 			continue
 		}
 		// 已有译文：只有"形态不过"才重译；健康段一个都不许重发（否则覆盖正确译文、计费翻倍）。
-		switch reason := ctxRetryProblem(lc, t, old); reason {
+		switch reason := ctxRetryProblemWithClaims(ctx, lc, t, old, resolver); reason {
 		case "":
 			// 健康段：不送。
 		case gate.CheckNumberKeep:
@@ -1099,7 +1113,8 @@ func ctxRetryTargets(lc string, texts []string, have map[string]string) []ctxRet
 //     否则宁可留旧译文——把"数字错的"换成"另一种错的"是净亏，而屏幕上只会看到一次成功日志；
 //  4. 失败不写空、不覆盖已有译文——调用方按原文回落并点名，与既有出口同形。
 func (e *Engine) retranslateMissingWithContext(ctx context.Context, lc string, texts []string, have map[string]string, header string, maxSegs int) map[string]string {
-	return e.retranslateWithContextTargets(ctx, lc, texts, header, maxSegs, ctxRetryTargets(lc, texts, have))
+	return e.retranslateWithContextTargets(ctx, lc, texts, header, maxSegs,
+		ctxRetryTargetsWithClaims(ctx, lc, texts, have, e.NumberClaims))
 }
 
 // retranslateWithContextTargets 是 retranslateMissingWithContext 的实现体：
@@ -1181,7 +1196,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		// ★ 2026-12-16 方案 §3.2：写法等价提示由认领回执生成（替代已撤除的静态补丁表）。
 		// 只有本段在此任务里已被认领层放行过的写法才回灌，避免把没判过的写法提前喂给模型。
 		if tg.docGate {
-			if hint := NumberClaimHintsForSource(ctx, tg.text); hint != "" {
+			if hint := NumberClaimHintsForSource(ctx, lc, tg.text); hint != "" {
 				extra = append(extra, " "+hint)
 			}
 		}
@@ -1262,7 +1277,7 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		}
 		if tg.old != "" {
 			// 替换已有译文：内容没变、或新的仍然过不了那条判据 ⇒ 保留原译（见函数头第 3 条）。
-			if v == tg.old || ctxRetryProblem(lc, tg.text, v) != "" {
+			if v == tg.old || ctxRetryProblemWithClaims(ctx, lc, tg.text, v, e.NumberClaims) != "" {
 				// ★ 2026-12-04 B：这一枪花了钱但没换来更好的译文，同样记一次
 				//   （否则"反复重译同一段、每次都不采纳"可以在账本外无限循环）。
 				mark(ctx, lc, tg.text, "ctx_retry_not_improved")
@@ -2149,7 +2164,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		//   还收「已译但过不了这两条形态判据」的段——它们缺的同样是语境（见 ctxRetryTarget 注释）。
 		if ctx.Err() == nil {
 			if limit := e.fileCtxRetryMax(); limit > 0 {
-				targets := ctxRetryTargets(lc, texts, langTranslations[lc])
+				targets := ctxRetryTargetsWithClaims(ctx, lc, texts, langTranslations[lc], e.NumberClaims)
 				missing, problem := 0, 0
 				for _, tg := range targets {
 					if tg.old == "" {

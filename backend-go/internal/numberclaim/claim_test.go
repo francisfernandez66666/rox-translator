@@ -65,16 +65,23 @@ func TestCacheCallLimitPerLang(t *testing.T) {
 	}
 }
 
-// TestCacheAcceptedForSource 按源段回执必须去重证据。
+// TestCacheAcceptedForSource 按语种+源段回执必须去重证据且不跨语种串用。
 func TestCacheAcceptedForSource(t *testing.T) {
 	c := NewCache()
-	c.RecordAccepted("源段A", []Claim{{Literal: "7", Evidence: "July"}, {Literal: "7", Evidence: "July"}})
-	c.RecordAccepted("源段A", []Claim{{Literal: "7", Evidence: "July"}}) // 重复证据
-	got := c.AcceptedForSource("源段A")
+	c.RecordAccepted("en", "源段A", []Claim{{Literal: "7", Evidence: "July"}, {Literal: "7", Evidence: "July"}})
+	c.RecordAccepted("en", "源段A", []Claim{{Literal: "7", Evidence: "July"}}) // 重复证据
+	c.RecordAccepted("he", "源段A", []Claim{{Literal: "7", Evidence: "יולי"}})
+	got := c.AcceptedForSource("en", "源段A")
 	if len(got) != 1 || got[0].Evidence != "July" {
 		t.Fatalf("按源段回执必须去重证据：%+v", got)
 	}
-	if len(c.AcceptedForSource("源段B")) != 0 {
+	if he := c.AcceptedForSource("he", "源段A"); len(he) != 1 || he[0].Evidence != "יולי" {
+		t.Fatalf("he 回执必须独立保存：%+v", he)
+	}
+	if len(c.AcceptedForSource("en", "源段B")) != 0 {
 		t.Fatal("未认领的源段不得有回执")
+	}
+	if len(c.AcceptedForSource("de", "源段A")) != 0 {
+		t.Fatal("同源段不同语种不得串用回执")
 	}
 }

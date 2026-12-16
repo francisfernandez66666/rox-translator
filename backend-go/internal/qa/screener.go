@@ -6,7 +6,12 @@
 // ============================================================================
 package qa
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+
+	"translator/internal/numberclaim"
+)
 
 // ScreenResult 预筛结果。
 type ScreenResult struct {
@@ -16,7 +21,21 @@ type ScreenResult struct {
 
 // ScreenPair 对单对句打分（不判阈值，Pass 由调用方按配置比较 Score）。
 func ScreenPair(source, target string) ScreenResult {
-	r := Check(source, map[string]string{"_": target})
+	return screenReport(Check(source, map[string]string{"_": target}))
+}
+
+// ScreenPairWithClaims 是 ScreenPair 的认领层变体（方案 §3.2：TM 写回预筛与交付同源）：
+// 交付门禁已按认领回执放行的合法写法（如 7月→July）不得在 TM 预筛再被扣 40 分挡在人审池外。
+// resolver/ctx/cache 缺失时与 ScreenPair 逐字节一致（lang 为空按 "_" 处理，与旧口径同形）。
+func ScreenPairWithClaims(ctx context.Context, source, target, lang string, resolver numberclaim.Resolver) ScreenResult {
+	if lang == "" {
+		lang = "_"
+	}
+	return screenReport(CheckWithClaims(ctx, source, map[string]string{lang: target}, resolver))
+}
+
+// screenReport 把 QA 报告折算成 0-100 分（error -40 / warning -8，最多 3 条原因）。
+func screenReport(r *Report) ScreenResult {
 	score := 100 - 40*r.Errors - 8*r.Warnings
 	if score < 0 {
 		score = 0

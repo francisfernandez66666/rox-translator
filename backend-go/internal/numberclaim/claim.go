@@ -49,7 +49,7 @@ type Cache struct {
 	numbers  map[string][]Claim
 	meaning  map[string]meaningValue
 	calls    map[string]int     // lang → 本任务已调用次数（每单每语言上限）
-	bySource map[string][]Claim // 源段 → 已获认领的回执（供重译提示词回灌，§3.2 NumberContract）
+	bySource map[string][]Claim // lang+"\x00"+源段 → 已获认领的回执（按语种隔离，供重译提示词回灌，§3.2 NumberContract）
 }
 
 // meaningValue 概念认领回执的缓存值：证据片段 + 映射说明。
@@ -132,26 +132,35 @@ func (c *Cache) PutNumbers(key string, claims []Claim) {
 	c.numbers[key] = claims
 }
 
-// RecordAccepted 记录某源段已获认领的回执，供重译提示词回灌"该写法已被接受"（§3.2 NumberContract）。
-func (c *Cache) RecordAccepted(sourceSeg string, claims []Claim) {
+// claimedKey 按源段回执的键：必须含语种，否则多语种并发共享同一请求级缓存时
+// he 的认领证据（如 יולי）会被回灌进 en 的重译提示词（§2.5 键含语种）。
+func claimedKey(lang, sourceSeg string) string {
+	return lang + "\x00" + sourceSeg
+}
+
+// RecordAccepted 记录某语种某源段已获认领的回执，供重译提示词回灌"该写法已被接受"（§3.2 NumberContract）。
+func (c *Cache) RecordAccepted(lang, sourceSeg string, claims []Claim) {
 	if c == nil || len(claims) == 0 {
 		return
 	}
+	key := claimedKey(lang, sourceSeg)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.bySource[sourceSeg] = append(c.bySource[sourceSeg], claims...)
+	c.bySource[key] = append(c.bySource[key], claims...)
 }
 
-// AcceptedForSource 取某源段已获认领的回执（去重证据）；无则空。
-func (c *Cache) AcceptedForSource(sourceSeg string) []Claim {
+// AcceptedForSource 取某语种某源段已获认领的回执（去重证据）；无则空。
+func (c *Cache) AcceptedForSource(lang, sourceSeg string) []Claim {
 	if c == nil {
 		return nil
 	}
+	key := claimedKey(lang, sourceSeg)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	seen := map[string]bool{}
-	out := make([]Claim, 0, len(c.bySource[sourceSeg]))
-	for _, cl := range c.bySource[sourceSeg] {
+	items := c.bySource[key]
+	out := make([]Claim, 0, len(items))
+	for _, cl := range items {
 		if cl.Evidence != "" && !seen[cl.Evidence] {
 			seen[cl.Evidence] = true
 			out = append(out, cl)

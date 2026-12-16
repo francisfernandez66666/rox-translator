@@ -4,6 +4,7 @@
 package qualityjudge
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func TestValidateClaimsSixRules(t *testing.T) {
 	// missing 补一条 0，供习语用例对得上。
 	missing = append(missing, numberclaim.Claim{Literal: "0", Value: 0})
 	for _, c := range cases {
-		got := validateClaims([]numberclaim.Claim{c.claim}, missing, "July and from scratch and 7月", "en")
+		got := validateClaims(context.Background(), []numberclaim.Claim{c.claim}, missing, "July and from scratch and 7月", "en")
 		accepted := len(got) == 1
 		if accepted != c.want {
 			t.Errorf("%s：接受=%v 期望=%v（got=%+v）", c.name, accepted, c.want, got)
@@ -58,7 +59,7 @@ func TestValidateClaimsSameEvidenceTwoValues(t *testing.T) {
 		{Literal: "6", Value: 6, Evidence: "June", Reason: "June 是 6 月"},
 		{Literal: "7", Value: 7, Evidence: "June", Reason: "June 是 7 月"}, // 同一证据认领两个值
 	}
-	got := validateClaims(claims, missing, "June", "en")
+	got := validateClaims(context.Background(), claims, missing, "June", "en")
 	if len(got) != 1 || got[0].Literal != "6" {
 		t.Fatalf("同一 Evidence 不得认领两个不同 Value，应只留第一条：%+v", got)
 	}

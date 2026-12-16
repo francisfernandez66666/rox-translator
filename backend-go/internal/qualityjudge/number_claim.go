@@ -151,9 +151,9 @@ func (r *NumberClaimResolver) ClaimNumbers(ctx context.Context, sourceSeg, targe
 	if json.Unmarshal([]byte(extractJSONObject(content)), &out) != nil {
 		return nil, fmt.Errorf("认领输出 JSON 无效")
 	}
-	accepted := validateClaims(out.Claims, missing, targetSeg, lang)
+	accepted := validateClaims(ctx, out.Claims, missing, targetSeg, lang)
 	cache.PutNumbers(key, accepted)
-	cache.RecordAccepted(sourceSeg, accepted) // 供重译提示词回灌（§3.2 NumberContract）
+	cache.RecordAccepted(lang, sourceSeg, accepted) // 供重译提示词回灌（§3.2 NumberContract，按语种隔离）
 	return accepted, nil
 }
 
@@ -208,7 +208,7 @@ func (r *NumberClaimResolver) ClaimMeaning(ctx context.Context, sourceSeg, targe
 }
 
 // validateClaims 执行 §2.3 六条硬校验，返回全部通过的回执；任一条不满足即丢弃该条。
-func validateClaims(claims []numberclaim.Claim, missing []numberclaim.Claim, targetSeg, lang string) []numberclaim.Claim {
+func validateClaims(ctx context.Context, claims []numberclaim.Claim, missing []numberclaim.Claim, targetSeg, lang string) []numberclaim.Claim {
 	// 建 missing 的值集合与字面量集合（第3条：不许 LLM 自造数字）。
 	allowed := make(map[string]float64, len(missing))
 	for _, m := range missing {
@@ -240,7 +240,7 @@ func validateClaims(claims []numberclaim.Claim, missing []numberclaim.Claim, tar
 		if !validReason(c.Reason, c.Literal) {
 			continue
 		}
-		observability.Info(context.Background(), "数字语义认领", "lang", lang,
+		observability.Info(ctx, "数字语义认领", "lang", lang,
 			"literal", c.Literal, "value", c.Value, "evidence", c.Evidence, "reason", c.Reason)
 		out = append(out, c)
 	}

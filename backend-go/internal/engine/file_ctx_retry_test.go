@@ -321,7 +321,7 @@ func TestFileCtxRetryCandidatesOrderAndLimit(t *testing.T) {
 // 两条判据（缺一条都会让这条腿重新变回死码）：
 //
 //	① 源码里不许再出现 `if len(missing0) == 0` 这种前置 continue 形态；
-//	② `ctxRetryTargets(` 的调用点不许落在 `if len(missing0) > 0 { … }` 的块内
+//	② `ctxRetryTargetsWithClaims(` 的调用点不许落在 `if len(missing0) > 0 { … }` 的块内
 //	   （把前置 continue 改成包一层 if，效果一模一样）。
 func TestCtxRetryNotGatedByMissingSegments(t *testing.T) {
 	src := readEngineSource(t, "file.go")
@@ -333,7 +333,7 @@ func TestCtxRetryNotGatedByMissingSegments(t *testing.T) {
 	//   ② 再缩成 `ctxRetryTargets(lc, texts,` ⇒ 命中的是另一处**内部转发**（retranslateMissingWithContext 的
 	//      `... ctxRetryTargets(lc, texts, have)`）。两处都在 HandleFile 之前，于是"腿被包进 if"恒判绿。
 	//   教训：形态锁的锚点必须能唯一定位到被测的那一次调用，否则反证永远不红。
-	call := strings.Index(src, "ctxRetryTargets(lc, texts, langTranslations[lc])")
+	call := strings.Index(src, "ctxRetryTargetsWithClaims(ctx, lc, texts, langTranslations[lc], e.NumberClaims)")
 	if call < 0 {
 		t.Fatal("找不到上下文重译的候选集调用点（判据已失明，先核函数名）")
 	}

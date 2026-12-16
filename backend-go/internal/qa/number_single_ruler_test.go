@@ -96,6 +96,7 @@ type qaFakeResolver struct {
 	err    error
 }
 
+// ClaimNumbers 假实现：按 literal 命中返回证据。
 func (q *qaFakeResolver) ClaimNumbers(ctx context.Context, src, tgt, lang string, missing []numberclaim.Claim) ([]numberclaim.Claim, error) {
 	if q.err != nil {
 		return nil, q.err
@@ -109,6 +110,7 @@ func (q *qaFakeResolver) ClaimNumbers(ctx context.Context, src, tgt, lang string
 	return out, nil
 }
 
+// ClaimMeaning 假实现：概念认领直接返回错误（本组用例不涉及）。
 func (q *qaFakeResolver) ClaimMeaning(ctx context.Context, src, tgt, lang, concept string) (string, string, error) {
 	return "", "", q.err
 }
@@ -148,5 +150,24 @@ func TestQANumberClaimCutsError(t *testing.T) {
 	}
 	if !foundExtra || r4.Pass {
 		t.Fatalf("认领只能减免缺失侧，不得吞掉 extra 真问题：%+v", r4.Issues)
+	}
+}
+
+// TestQAScreenPairClaimsTM 写库预筛同源：认领回执放行的写法不得在 TM 反馈预筛被扣 40 分。
+func TestQAScreenPairClaimsTM(t *testing.T) {
+	ctx := numberclaim.WithCache(context.Background(), numberclaim.NewCache())
+	src, tgt := "7月上线", "July launch"
+	res := &qaFakeResolver{accept: map[string]string{"7": "July"}}
+	base := ScreenPair(src, tgt)
+	if base.Score != 60 {
+		t.Fatalf("无认领旧口径应因数字缺失扣 40 分（60），实得 %d", base.Score)
+	}
+	got := ScreenPairWithClaims(ctx, src, tgt, "en", res)
+	if got.Score != 100 {
+		t.Fatalf("认领回执命中后 TM 预筛应为满分，实得 %d（%v）", got.Score, got.Reasons)
+	}
+	// resolver=nil（关档）逐字节退回旧口径。
+	if none := ScreenPairWithClaims(ctx, src, tgt, "en", nil); none.Score != base.Score {
+		t.Fatalf("无 resolver 应与旧口径一致：%d vs %d", none.Score, base.Score)
 	}
 }

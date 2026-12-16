@@ -19,6 +19,7 @@ func TestWorkflowClaimWiring(t *testing.T) {
 	for _, want := range []string{
 		"gate.RunWithTermsAndClaims(p.SourceText, lc, cursor, termReqs, ctx, w.claimResolver())",
 		"qa.CheckWithClaims(ctx, p.SourceText, p.Translations, w.claimResolver())",
+		"qa.ScreenPairWithClaims(ctx, p.SourceText, tr, lc, w.claimResolver())",
 		"ctx = withClaimCache(ctx)",
 		"w.Engine.NumberClaims",
 	} {

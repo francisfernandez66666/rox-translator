@@ -25,12 +25,8 @@ func checkNumbersClaimed(ctx context.Context, source, translation, lang string, 
 	if resolver == nil || ctx == nil || numberclaim.CacheFrom(ctx) == nil || len(missing) == 0 {
 		return false
 	}
-	claims := make([]numberclaim.Claim, 0, len(missing))
-	for _, lit := range missing {
-		v, _ := strconv.ParseFloat(strings.ReplaceAll(lit, ",", ""), 64)
-		claims = append(claims, numberclaim.Claim{Literal: lit, Value: v})
-	}
-	accepted, err := resolver.ClaimNumbers(ctx, source, translation, lang, claims)
+	claimed := literalClaims(missing)
+	accepted, err := resolver.ClaimNumbers(ctx, source, translation, lang, claimed)
 	if err != nil || len(accepted) == 0 {
 		return false
 	}
@@ -46,6 +42,58 @@ func checkNumbersClaimed(ctx context.Context, source, translation, lang string, 
 	return true
 }
 
+// literalClaims 把规则层缺失字面量转成认领入参（Value 由字面量归一解析）。
+func literalClaims(lits []string) []numberclaim.Claim {
+	out := make([]numberclaim.Claim, 0, len(lits))
+	for _, lit := range lits {
+		v, _ := strconv.ParseFloat(strings.ReplaceAll(lit, ",", ""), 64)
+		out = append(out, numberclaim.Claim{Literal: lit, Value: v})
+	}
+	return out
+}
+
+// filterClaimed 把规则层判缺失的字面量交给认领层复核，返回提交回执后仍未被认领的项。
+// 认领不可用/出错/无缓存（锁语种与调用上限）⇒ 原样返回，维持严格规则层口径。
+func filterClaimed(ctx context.Context, sourceSeg, targetSeg, lang string, lits []string, resolver numberclaim.Resolver) []string {
+	if resolver == nil || ctx == nil || numberclaim.CacheFrom(ctx) == nil || len(lits) == 0 {
+		return lits
+	}
+	accepted, err := resolver.ClaimNumbers(ctx, sourceSeg, targetSeg, lang, literalClaims(lits))
+	if err != nil || len(accepted) == 0 {
+		return lits
+	}
+	ok := make(map[string]bool, len(accepted))
+	for _, c := range accepted {
+		ok[c.Literal] = true
+	}
+	out := make([]string, 0, len(lits))
+	for _, lit := range lits {
+		if !ok[lit] {
+			out = append(out, lit)
+		}
+	}
+	return out
+}
+
+// NumberAuditLangWithClaims 是 NumberAuditLang 的认领层变体（方案 §3.2 引擎采纳/救援）：
+// 规则层决定判什么（归一/量级/双向多重集不变），认领层只做"写法等价"减免——
+// missing 侧正向问（证据逐字出现在译文），extra 侧源译互换反向问（证据逐字出现在源段）。
+// resolver/ctx/cache 缺失或认领不可用 ⇒ 逐字节等于 NumberAuditLang。
+func NumberAuditLangWithClaims(ctx context.Context, source, translation, lang string,
+	resolver numberclaim.Resolver) (missing, extra []string) {
+	missing, extra = NumberAuditLang(source, translation, lang)
+	if resolver == nil || ctx == nil || numberclaim.CacheFrom(ctx) == nil {
+		return missing, extra
+	}
+	if len(missing) > 0 {
+		missing = filterClaimed(ctx, source, translation, lang, missing, resolver)
+	}
+	if len(extra) > 0 {
+		extra = filterClaimed(ctx, translation, source, lang, extra, resolver)
+	}
+	return missing, extra
+}
+
 // NumbersPreservedWithClaims 是 NumbersPreserved 的认领层变体（方案 §3.2 交付数字守卫）：
 // 规则层判缺失但若认领层给出逐字证据，视为"数字还在、只是写法变了"，不回落原文。
 // resolver=nil ⇒ 与 NumbersPreserved 逐字节一致（旧签名调用点不变）。
@@ -55,6 +103,13 @@ func NumbersPreservedWithClaims(ctx context.Context, source, translation, lang s
 	}
 	missing := missingNumbersLang(source, translation, lang)
 	return checkNumbersClaimed(ctx, source, translation, lang, resolver, missing)
+}
+
+// RunWithClaims 是 Run 的认领层变体（无术语要求时使用；方案 §3.2）。
+// resolver/ctx/cache 缺失时与 Run 逐字节一致。
+func RunWithClaims(source, target, translation string, ctx context.Context,
+	resolver numberclaim.Resolver) *GateResult {
+	return RunWithTermsAndClaims(source, target, translation, nil, ctx, resolver)
 }
 
 // RunWithTermsAndClaims 带认领复核的闸门：先跑完整 RunWithTerms，再对"数字保持"失败项复核。

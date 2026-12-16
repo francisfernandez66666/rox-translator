@@ -770,6 +770,9 @@ func (w *Workflow) claimResolver() numberclaim.Resolver {
 
 // withClaimCache 给工单步骤 ctx 挂本步骤共享的认领缓存（未挂载时认领层不启用，§2.5）。
 func withClaimCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if numberclaim.CacheFrom(ctx) == nil {
 		return numberclaim.WithCache(ctx, numberclaim.NewCache())
 	}
@@ -1011,6 +1014,8 @@ func (w *Workflow) runFeedback(ctx context.Context, t *store.Ticket) error {
 	if t.Status != store.TicketApproved {
 		return nil // 未批准不回写
 	}
+	// ★ 2026-12-16 方案 §3.2：TM 反馈预筛接认领层（与交付门禁/写库判据同源），先挂请求级缓存。
+	ctx = withClaimCache(ctx)
 	p := w.loadPayload(t)
 	if p == nil || w.KB == nil {
 		return nil
@@ -1046,7 +1051,7 @@ func (w *Workflow) runFeedback(ctx context.Context, t *store.Ticket) error {
 			skipped++
 			continue
 		}
-		res := qa.ScreenPair(p.SourceText, tr)
+		res := qa.ScreenPairWithClaims(ctx, p.SourceText, tr, lc, w.claimResolver())
 		if res.Score >= thr {
 			_, _ = w.KB.SaveBack(p.SourceText, map[string]string{lc: tr}, "approved", t.TenantID)
 			if w.Engine != nil {
