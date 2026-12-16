@@ -20,7 +20,19 @@ import (
 	"unicode"
 
 	segGate "translator/internal/gate"
+	"translator/internal/textscript"
 )
+
+// docFID03TargetScriptEnabled FID-03 目标语脚本口径开关（2026-12-16 工单162 C 条，默认开）。
+// `DOC_FID03_TARGET_SCRIPT=0|off|false` ⇒ 回到旧两参 translatedCharRatio（任意体系字母
+// 都算"已翻译"），逐字节回退。translationqa 是无 store 依赖的纯门禁包，沿用纯 env 形态。
+func docFID03TargetScriptEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_FID03_TARGET_SCRIPT"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
 
 // docFID07Disabled FID-07 的 kill-switch（默认开）。
 // `DOC_FID07_PRODUCT=0|off|false` ⇒ 整条断言不跑，回到"产物数字只 WARN 不阻断"的旧行为。
@@ -474,7 +486,9 @@ func runDocumentCore(source, translation, productText, lang string, ack map[int]
 		}
 
 		// FID-03：未译行检测。分母为源行非空白非标记字符数。
-		if ratio := translatedCharRatio(src, tr); ratio >= 0 && ratio < 0.60 {
+		// ★ 2026-12-16 工单162 C 条：传 lang 让分子只计该目标语书写体系的字母——
+		// 旧口径把任意体系字母都算"已翻译"，en 目标语译成希伯来语时占比照样高而放行。
+		if ratio := translatedCharRatio(src, tr, lang); ratio >= 0 && ratio < 0.60 {
 			r.Hits = append(r.Hits, Hit{ID: idFID03, Class: "TRANS", Line: line, Severity: "P0",
 				Detail: fmt.Sprintf("目标语字符占比 %.2f", ratio), Action: "回译该行后重跑"})
 		}
@@ -1107,7 +1121,57 @@ func isKnowledgeBaseCJK(s string) bool {
 }
 
 // translatedCharRatio 计算目标语字符占比；源行太短或译文无目标语字母时不适用，返回 -1。
-func translatedCharRatio(src, tr string) float64 {
+//
+// ★ 2026-12-16 工单162 C 条：分子从"任意体系字母都算已翻译"改为"只计目标语对应书写体系
+// 的字母"——复用 textscript.LangToScript/Share，与脚本污染拦截同一套体系映射（不另立
+// lang→脚本表、不按语种分叉）。拉丁白名单/假名等体系细节由 Share 的 Script 分类承载；
+// 未知语种（Other）fail-soft 委托旧口径，缺映射时不误杀正常译文。
+// ★ 2026-12-16 用户口径：阿拉伯数字（0-9）是各书写体系通用的数字语言，不是任何一门
+// 目标语的"已译字符"，也**不得进分母**——旧分母 len([]rune(...)) 把数字/标点一并计入，
+// 带数字的源行会被凭空压低占比造成 FID-03 假阳性。分母改为与分子同源的"字母总数"
+// （textscript.Share 只统计 unicode.IsLetter，数字/标点/空白一概不进）。
+// 开关 DOC_FID03_TARGET_SCRIPT=0 ⇒ 回到下方两参旧函数，逐字节回退。
+func translatedCharRatio(src, tr, lang string) float64 {
+	if !docFID03TargetScriptEnabled() {
+		return translatedCharRatioLegacy(src, tr)
+	}
+	srcLetters := 0
+	for _, n := range textscript.Share(stripMarkup(src)) {
+		srcLetters += n
+	}
+	if srcLetters < 8 {
+		return -1
+	}
+	want := textscript.LangToScript(lang)
+	if want == textscript.Other {
+		return translatedCharRatioLegacy(src, tr) // 未知语种 fail-soft
+	}
+	trLetters := 0
+	allTrLetters := 0
+	nonHanLetters := 0
+	for s, n := range textscript.Share(tr) {
+		allTrLetters += n
+		if s != textscript.Han {
+			nonHanLetters += n
+		}
+		if s == want || (want == textscript.Han && s.Kana()) {
+			trLetters += n
+		}
+	}
+	// ★ 不适用两档：① 译文连一个字母都没有（纯数字/符号格——阿拉伯数字是所有国家通用的
+	// 数字语言，既不算目标语字符也不进分母）；② 译文只有源语言汉字（Han）残留——
+	// 这一档由 FID-02「中文残留」独占，FID-03 不重复计，保持存量双命中口径不变。
+	// 其它情形若目标体系字母为 0（如 he 目标收到纯拉丁 `abc`、en 目标收到纯希伯来），
+	// 占比就是 0，必须触发 FID-03——否则"完全没译成目标语"的串语反而被当不适用放行。
+	if allTrLetters == 0 || (trLetters == 0 && nonHanLetters == 0) {
+		return -1
+	}
+	return float64(trLetters) / float64(srcLetters)
+}
+
+// translatedCharRatioLegacy 旧 FID-03 口径（任意体系的字母都算已翻译、分母含数字标点），
+// 只作 DOC_FID03_TARGET_SCRIPT=0 的逐字节回退分支，生产默认路径不走这里。
+func translatedCharRatioLegacy(src, tr string) float64 {
 	srcLen := len([]rune(stripMarkup(src)))
 	if srcLen < 8 {
 		return -1

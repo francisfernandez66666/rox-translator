@@ -198,6 +198,18 @@ run "12-13:E线AIMD自适应调速" ./internal/adaptive/ -run 'TestAIMDMultiplic
 run "12-13:E4复核腿自适应接线形状锁" ./internal/engine/ -run 'TestAdaptiveRateWired'
 run "12-13:D5历史回放集含TERM/FID04" ./internal/translationqa/ -run 'TestReplayCoversAllHistoricalIDs|TestReplayCasesActuallyFire'
 
+# ★ 2026-12-16 工单162「目标语脚本污染与重启串语闭环」A–E 五条腿：
+#   A 统一 ScriptConsistent 判据（拉丁体系目标语不再整类放行）；
+#   B 采纳链补脚本判据（堵住不过闸门的写入点）；
+#   C FID-03 只计目标语体系字母（阿拉伯数字不进分母、源语言汉字归 FID-02）；
+#   D 清洗链统一剥离外来字母簇；E 重跑三入口共用 HandleFile 的集成锁。
+#   判据一律按书写体系（Script）组织，夹具不含工单/语种字面量常量。
+run "12-16:A线脚本一致性统一判据" ./internal/gate/ -run 'TestScriptConsistent'
+run "12-16:B线采纳链脚本判据" ./internal/engine/ -run 'TestFileScriptAdoptGuard'
+run "12-16:C线FID03目标语口径" ./internal/translationqa/ -run 'TestFID03'
+run "12-16:D线清洗链统一剥离" ./internal/engine/ -run 'TestStripForeignScripts|TestPostProcessTranslationNoFalseStrip'
+run "12-16:E线重跑串语集成锁" ./internal/engine/ -run 'TestRerun'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

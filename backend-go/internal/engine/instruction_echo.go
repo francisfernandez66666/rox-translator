@@ -22,9 +22,22 @@ import (
 	"unicode"
 
 	"translator/internal/config"
+	"translator/internal/gate"
 	"translator/internal/llm"
 	"translator/internal/translationqa"
 )
+
+// fileScriptAdoptGuardEnabled 采纳链脚本一致性开关（2026-12-16 工单162 B 条，默认开）。
+// `FILE_SCRIPT_ADOPT_GUARD=0|off|false` ⇒ 不插入该判据，逐字节回到旧采纳链。
+// 与 A 的 SCRIPT_CONSISTENCY_GUARD 独立：A 关档时本判据对拉丁体系目标语仍会放行
+// （共同薄委托到 gate.ScriptConsistent），这是"关档即整体回退"的预期行为。
+func fileScriptAdoptGuardEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FILE_SCRIPT_ADOPT_GUARD"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
 
 // instructionCorpusCache 指令语料缓存（key=targetLang|uiLang），只生成一次。
 var instructionCorpusCache sync.Map // key: targetLang|uiLang → string
@@ -262,6 +275,14 @@ func (e *Engine) fileTranslationRejectReason(ctx context.Context, src, out, targ
 	//   会放行）在此拦下。放在 echoGuardOff() 之前——骨架是交付正确性问题，不受 echo 应急档控制。
 	if IsSkeletonForLang(src, out, targetLang) {
 		return "IsSkeletonForLang"
+	}
+	// ★ 2026-12-16 工单162 B 条：采纳链的脚本一致性。主链检查 11 只保护走
+	// applySegmentGates 的段，而本函数还被 KB 命中预填、identity 预填、极简补译、
+	// 文档门禁定点重译候选采纳等**不过闸门**的写入点调用；那些点若拿到串语候选，
+	// 只有 A 单独改仍会漏进 langTranslations。此处复用 A 的唯一出口统一堵住。
+	// 放在 echoGuardOff() 之前——串语是交付正确性问题，不受 echo 应急档控制。
+	if fileScriptAdoptGuardEnabled() && !gate.ScriptConsistent(targetLang, src, out) {
+		return usabilityForeignScriptInTarget
 	}
 	// ★ 2026-11-22 tv13 终轮：数字格被吞成 1–3 个字母的静默垃圾（L150 → `ו`），
 	//   旧判据全放行。放在 echo 应急档之前——交付正确性问题不受 echo 开关影响。

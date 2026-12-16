@@ -1,7 +1,8 @@
 // ============ foreign_script_strip_test.go · 职责说明 ============
-// P2 字符级外来脚本清洗的单测（2026-11-20）：韩文/西里尔整词删除、目标脚本/拉丁品牌/
-// 数字/标点/孤立字母保留；拉丁目标与未知语言 fail-soft 不清洗；反劣化确保正常译文过
-// PostProcessTranslation 后数字不丢。
+// P2 字符级外来脚本清洗的单测（2026-11-20；2026-12-16 工单162 D 条扩展）：
+// 韩文/西里尔整词删除、目标脚本/拉丁品牌/数字/标点/孤立字母保留；未知语言 fail-soft
+// 不清洗；拉丁体系目标语原整类早退已删除，现与其它体系同规则清洗（串入的外来字母簇
+// 一律剥离）。反劣化确保正常译文过 PostProcessTranslation 后数字不丢。
 // ============================================
 package engine
 
@@ -27,8 +28,12 @@ func TestStripForeignScriptsInNonTarget(t *testing.T) {
 		{"he", "שלום עולם", "שלום עולם", ""},                           // 纯目标不动
 		{"ar", "عبر القناة 신호", "عبر القناة ", ""},
 		{"ru", "Через 신호 канал", "Через  канал", ""}, // 西里尔目标：韩文删、西里尔留
-		{"en", "Hello 世界", "Hello 世界", ""},           // 拉丁目标不清洗（中文由 StripChineseInNonZh 管）
-		{"xx", "anything 신호", "anything 신호", ""},     // 未知语言 fail-soft
+		// ★ 2026-12-16 D 条：拉丁目标语不再整类早退，串入的 Han 外来簇同样剥离。
+		{"en", "Hello 世界", "Hello ", ""},
+		{"en", "2 months POC, ניסיונות", "2 months POC, ", ""},             // 拉丁目标←希伯来外来簇 ⇒ 剥离
+		{"en", "Through Facebook channel", "Through Facebook channel", ""}, // 拉丁品牌词原样保留
+		{"ru", "Через Facebook канал", "Через Facebook канал", ""},         // 西里尔目标+品牌词零回归
+		{"xx", "anything 신호", "anything 신호", ""},                           // 未知语言 fail-soft
 
 		// ★ 2026-11-22 真值验收 L143：模型串语时吐出的泰文「组合符 + 单字母」残片必须清掉。
 		//   旧实现只数「字母」，组合符（Mn）被当普通字符逐个放行 ⇒ 交付物里留下看不懂的脏字符，
@@ -76,5 +81,17 @@ func TestPostProcessTranslationNoFalseStrip(t *testing.T) {
 		if !strings.Contains(got, "30") {
 			t.Errorf("清洗误删数字：lang=%s in=%q got=%q", c.lang, c.in, got)
 		}
+	}
+}
+
+// TestStripForeignScriptsGuardOffRollback 开关 STRIP_FOREIGN_SCRIPT=0 逐字节回退：
+// 恢复"拉丁体系目标语整类不清洗"的旧分支；其它体系目标语不受影响。
+func TestStripForeignScriptsGuardOffRollback(t *testing.T) {
+	t.Setenv("STRIP_FOREIGN_SCRIPT", "0")
+	if got := StripForeignScriptsInNonTarget("Hello 世界", "en"); got != "Hello 世界" {
+		t.Errorf("关档应恢复拉丁目标整类不清洗，实得 %q", got)
+	}
+	if got := StripForeignScriptsInNonTarget("דרך 신호 פרסום", "he"); got != "דרך  פרסום" {
+		t.Errorf("关档只回退拉丁早退，其它体系仍须照洗，实得 %q", got)
 	}
 }

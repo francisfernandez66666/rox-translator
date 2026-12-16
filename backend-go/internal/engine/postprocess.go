@@ -12,6 +12,7 @@ package engine
 import (
 	"context"
 	"log"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -20,6 +21,17 @@ import (
 	"translator/internal/observability"
 	"translator/internal/textscript"
 )
+
+// stripForeignScriptEnabled 清洗链外来脚本剥离开关（2026-12-16 工单162 D 条，默认开）。
+// `STRIP_FOREIGN_SCRIPT=0|off|false` ⇒ 恢复"拉丁体系目标语整类不清洗"的旧提前返回，
+// 逐字节回退。engine 是纯函数链，沿用同包其它开关的纯 env 形态。
+func stripForeignScriptEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("STRIP_FOREIGN_SCRIPT"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
 
 // ============ 退化输出观测计数（★ P0-4，2026-09-18） ============
 // IsSuspectOutput 的检出结果除了日志，还必须进入 /metrics——否则模型退化只能靠
@@ -368,8 +380,15 @@ func StripChineseInNonZh(text, langCode string) string {
 //   - 孤立**无**组合符的单字母仍保留（数学符号 α、品牌首字母等，误删代价更大）。
 func StripForeignScriptsInNonTarget(text, langCode string) string {
 	want := textscript.LangToScript(langCode)
-	if want == textscript.Other || want == textscript.Latin {
-		return text // 未知语言/拉丁目标：不清洗（拉丁目标只有中文残留，已由 StripChineseInNonZh 管）
+	if want == textscript.Other {
+		return text // 未知语言 fail-soft：缺映射不误杀
+	}
+	// ★ 2026-12-16 工单162 D 条：删掉"拉丁体系目标语整类提前返回"——它和 A 的
+	// ScriptConsistent 同款结构缺陷，让拉丁目标语对一切跨体系串语敞开（en 稿里
+	// 混入希伯来语整簇无人清洗）。现在所有已知体系统一按"外来字母簇"剥离。
+	// 关档仅作应急回滚：逐字节恢复旧的整类不清洗分支。
+	if want == textscript.Latin && !stripForeignScriptEnabled() {
+		return text
 	}
 	isTarget := func(s textscript.Script) bool {
 		return s == want || s == textscript.Latin || s == textscript.Other || (want == textscript.Han && s.Kana())

@@ -14,6 +14,7 @@ package gate
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -255,8 +256,12 @@ func RunWithTerms(source, target, translation string, terms []TermRequirement) *
 // 闸门说"过"、重译腿说"不过"（或反过来）就会长期并存，而两边都不报错
 // （AGENTS §一·11「多把尺子」）；抄字面量 0.15/0.10 是同一个病的轻症形态。
 //
-// 拉丁体系与其他（Other）目标语不判：拉丁译文本就允许混入品牌名/术语，
-// 硬判会把所有英文交付打成"脚本不纯"（阈值与检查 11 完全同源）。
+// ★ 2026-12-16 工单162：原注释「拉丁体系目标语不判」已作废——那句
+// `want == Latin ⇒ return true` 让拉丁体系目标语对一切跨体系串语整类放行
+// （en 段拿到 he 译文全程绿灯，产物与真值表双双被污染）。现所有已知语种统一走
+// TargetConsistency 同一把尺：目标为拉丁体系时拉丁字母计入目标占比分子，
+// 外来非拉丁脚本计入污染占比；品牌名/技术词的拉丁白名单是 TargetConsistency
+// 内部的通用规则（对任何目标语都合法），故删提前返回不会误杀品牌词。
 //
 // ★ 2026-11-22 tv9 补第三档「脚本中立格不判」（source 参数为此而来）：
 // 表格里 `SaaS`、`650,000–1,200,000<br>` 这类格两侧的字母**全是拉丁**——它本来就没有
@@ -267,16 +272,61 @@ func RunWithTerms(source, target, translation string, terms []TermRequirement) *
 // 判据方向：只有**两侧都没有非拉丁字母**才豁免（`SaaS`→`סאס` 不豁免、`SaaS`→`사스` 不豁免、
 // 中文源→韩文译文更不豁免——中文源有汉字，第一步就不成立）。这样"拉丁格不动"与
 // "回显原文/串语照样抓"两件事同时成立。
+//
+// 开关 `SCRIPT_CONSISTENCY_GUARD`（默认开）：关档逐字节恢复旧的"拉丁体系整类放行"
+// 分支，仅作线上异常时的应急回滚；新语种只要 LangToScript 有映射即自动受保护。
+func scriptConsistencyGuardEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("SCRIPT_CONSISTENCY_GUARD"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// ScriptConsistent 目标语言脚本一致性（检查 11）的唯一出口：判一段译文是否混入
+// 外来书写体系。所有已知语种统一走 TargetConsistency 同一把尺（详见本文件上方契约）。
 func ScriptConsistent(target, source, translation string) bool {
 	want := textscript.LangToScript(target)
-	if want == textscript.Other || want == textscript.Latin || strings.TrimSpace(translation) == "" {
+	// 与语种无关的两档早退：未知语种 fail-soft（缺映射不误杀）、空译文交给别的判据。
+	if want == textscript.Other || strings.TrimSpace(translation) == "" {
 		return true
 	}
-	// 脚本中立格：源与译文两侧的字母都只有拉丁（纯数字/术语/HTML 标签/缩写）⇒ 无从判纯度。
-	if !hasNonLatinLetters(source) && !hasNonLatinLetters(translation) {
+	// ★ 应急关档：逐字节恢复旧分支；默认开时拉丁体系目标语同样走下面的统一判据。
+	if want == textscript.Latin && !scriptConsistencyGuardEnabled() {
+		return true
+	}
+	// 脚本中立格：译文里没有任何可判纯度的目标语字母 ⇒ 无从判纯度，豁免。
+	if scriptNeutralCell(source, translation) {
 		return true
 	}
 	return textscript.TargetConsistency(translation, want, scriptMinTargetRatio, scriptMaxForeignRatio)
+}
+
+// scriptNeutralCell 报告这一段是否属于"脚本中立格"（译文侧没有可判纯度的目标语字母）。
+// 两档都是与语种无关的形态判据：
+//
+//	① 源与译文两侧的字母都只有拉丁（tv9：`SaaS` / `650,000–1,200,000<br>` 这类格
+//	   本来就没有目标语内容可写）；
+//	② 译文侧没有任何非拉丁字母，且拉丁字母极少（≤2，典型 `<br>` / `<p>` 标签）——
+//	   中文源的数字格译文 `650,000–1,200,000<br>` 属此类：它只有标签字母 br，
+//	   拿它去算"目标体系占比"必然是 0%，但那是**格式标签**不是串语。
+//	   tv12 三格正确数字译文经 B 采纳链接入后曾因此被误判为 foreignScriptInTarget，
+//	   故在此一并按形态补齐豁免；真正的拉丁回显（`Through the channel` 等成词文本）
+//	   字母数远超 2，仍照判不误。
+func scriptNeutralCell(source, translation string) bool {
+	if !hasNonLatinLetters(source) && !hasNonLatinLetters(translation) {
+		return true
+	}
+	latin := 0
+	for s, n := range textscript.Share(translation) {
+		if s != textscript.Latin && s != textscript.Other {
+			return false // 译文侧出现任何非拉丁字母 ⇒ 有可判内容，照判
+		}
+		if s == textscript.Latin {
+			latin += n
+		}
+	}
+	return latin <= 2
 }
 
 // hasNonLatinLetters 文本里是否出现非拉丁字母（数字/标点/空白不算）。

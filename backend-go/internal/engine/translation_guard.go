@@ -101,6 +101,10 @@ const (
 	usabilityNonlinguistic         = "nonlinguistic_verbatim"   // 无需翻译的段被改写
 	usabilityDegenerate            = "degenerate_function_word" // 实义词退化成孤立功能词
 	usabilityQuotedSourceExplained = "quoted_source_explained"  // 逐字引用源文再解释
+	// ★ 2026-12-16 工单162 B 条：带目标语维度的脚本污染原因码，只由
+	// fileTranslationRejectReason 产出（不属于上面十档无 lang 的 translationUsabilityIssue）。
+	// 与 IsSkeletonForLang 同族——交付正确性问题，不受 echo 应急档控制。
+	usabilityForeignScriptInTarget = "foreignScriptInTarget" // 译文混入其它书写体系的字母簇（跨语串语）
 )
 
 // IsTranslationUsable 判定一份候选译文能否作为交付（文件主链 5 个写入点的唯一口径）。
