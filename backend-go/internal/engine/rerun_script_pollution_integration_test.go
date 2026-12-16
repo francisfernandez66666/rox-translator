@@ -96,9 +96,10 @@ func newRerunHarness(t *testing.T) *rerunHarness {
 func TestRerunEntriesShareHandleFile(t *testing.T) {
 	type anchor struct{ file, needle string }
 	for _, a := range []anchor{
-		{"../api/stream.go", "Engine.HandleFile("},       // 首跑（含流式）
-		{"../service/ticket.go", "Engine.HandleFile("},   // 重跑/恢复
-		{"file.go", "e.applySegmentGatesDetailedRetry("}, // 产物链共同门禁
+		{"../api/stream.go", "Engine.HandleFile("},            // 首跑（含流式）
+		{"../service/ticket.go", "Engine.HandleFile("},        // 重跑/恢复
+		{"file.go", "e.applySegmentGatesDetailedRetry("},      // 产物链共同门禁
+		{"../service/ticket.go", "strings.TrimSpace(tr[s0])"}, // 真值表逐条取自同一份 Data.Translations
 	} {
 		b, err := os.ReadFile(a.file)
 		if err != nil {
@@ -131,6 +132,16 @@ func TestRerunForeignScriptNeverReachesArtifact(t *testing.T) {
 	res := h.eng.HandleFile(context.Background(), srcPath, options, nil, nil)
 	if res == nil {
 		t.Fatal("HandleFile 返回 nil")
+	}
+	// 真值表代理：persistTicketSegments 按 (lang, 源文段) 把 Data.Translations 写进
+	// ticket_segments（上一把锚点锁钉住这条映射），所以串语若没被产物链拦住，必然先在这里出现。
+	// 三入口共用同一 HandleFile 链，真跑一次即可覆盖三入口的判据形态；入口接线由锚点锁证明。
+	for lang, segs := range res.Data.Translations {
+		for src, tr := range segs {
+			if n := textscript.Share(tr)[textscript.Hebrew]; n > 0 {
+				t.Errorf("真值表候选不得混入希伯来字母：lang=%s src=%q tr=%q hebrew=%d", lang, src, tr, n)
+			}
+		}
 	}
 	if len(res.Files) == 0 {
 		// 文档门禁 BLOCK 拦下整单也是合法结局——关键是串语没进客户手里。
