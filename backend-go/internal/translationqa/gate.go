@@ -17,6 +17,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -34,6 +35,65 @@ func docFID03TargetScriptEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// fid03MinHanShare 读 FID03_MIN_HAN_SHARE（默认 0.5，钳 0–1）。
+// 0.5 的实证依据：真实 textscript.Share 下纯品牌格 share=0.00、混合标签格 0.11–0.14、
+// 真中文句段 1.00——三者被这一条线干净分开（见 fid03_target_script_test.go 表驱动用例）。
+func fid03MinHanShare() float64 {
+	raw := strings.TrimSpace(os.Getenv("FID03_MIN_HAN_SHARE"))
+	if raw == "" {
+		return 0.5
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0.5
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// fid03SourceCJKGateEnabled 读 FID03_SOURCE_CJK_GATE（默认 on；0/off/false 整体回退改前）。
+func fid03SourceCJKGateEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FID03_SOURCE_CJK_GATE"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// fid03Applicable 判 FID-03（目标语字符占比）是否适用于本格。
+//
+// ★ 2026-12-17 工单 393HJ B 条：不能用"源文有无汉字"判适用域——`官方账号`、
+// `国际 CRM 套件` 源文都有 4 个汉字，仍会被 P0 判死。正确判据是**源文可译内容占比**：
+//   - A 纯品牌/编号格（汉字极少、拉丁为主）⇒ 不适用，原样保留正确；
+//   - B 混合标签格（少量汉字 + 大段品牌）⇒ 不适用 FID-03，由 FID-02/TERM-05 覆盖；
+//   - C 真中文句段（汉字占主导）⇒ 适用，译成纯拉丁仍是脚本污染，必须触发。
+//
+// 这里只判"这一格该不该用这把尺子"，translatedCharRatio 本体一行不改——
+// 12-16 脚本污染护栏的第二档（目标字母 0 但其它体系字母非 0 ⇒ ratio=0）仍在。
+func fid03Applicable(src string) bool {
+	if !fid03SourceCJKGateEnabled() {
+		return true // 关档逐字节回到改前：所有格都过 FID-03
+	}
+	counts := textscript.Share(stripMarkup(src))
+	han := counts[textscript.Han]
+	if han == 0 {
+		return false // 纯拉丁/数字/标记格：没有可译中文，FID-03 无从谈起
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	if total == 0 {
+		return false
+	}
+	return float64(han)/float64(total) >= fid03MinHanShare()
 }
 
 // docFID07Disabled FID-07 的 kill-switch（默认开）。
@@ -158,7 +218,17 @@ func properNounCanonicalsFor(src, lang string, legacyHe bool) map[string][]strin
 }
 
 // 内部工单措辞：译文出现而源文对应位置没有时判 DEL-01 P0。
-var internalLeakPhrases = []string{"未译出内容", "上游未返回", "模型多轮", "请求作画", "待人工补译"}
+// internalLeakPhrases 内部措辞泄漏清单（命中条件：译文含而源文不含 ⇒ P0）。
+// ★ 2026-12-17 工单 393HJ D 条：补三条英文 glossary 注入指令——工单 165 的 EN 产物
+//
+//	第 29 行仍有 `These items come from a system terminology document…`，原 5 条中文短语射程外。
+//	清单只认提示词骨架句，不是静态品牌/写法白名单（12-16 裁示：不教门禁认写法）。
+var internalLeakPhrases = []string{
+	"未译出内容", "上游未返回", "模型多轮", "请求作画", "待人工补译",
+	"These items come from a system terminology document",
+	"A reference glossary was cross-checked",
+	"ignore any entry that does not fit the context",
+}
 
 // 翻译引入的标记：源文没有而译文有的才判 STR-05 P0；<br> 属源文自带，不在此列。
 var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t>"}
@@ -456,8 +526,10 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 					r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
 						Detail: "数字缺失：" + strings.Join(remain, ","), Action: "回填数值"})
 				} else {
+					// ★ 2026-12-17 A：降级原因档进 Detail，严重度仍是 P1（"没测到"≠"测出有问题"）。
 					r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P1",
-						Detail: degradedDetail("FID-01", remain), Action: "人工复核数字写法"})
+						Detail: degradedDetailWithReason("FID-01", remain, deps.lastDegradeReason),
+						Action: claimUnavailableAction(deps.lastDegradeReason, "人工复核数字写法")})
 				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idFID01, Class: "TRANS", Line: line, Severity: "P0",
@@ -483,16 +555,23 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 		// FID-03：未译行检测。分母为源行非空白非标记字符数。
 		// ★ 2026-12-16 工单162 C 条：传 lang 让分子只计该目标语书写体系的字母——
 		// 旧口径把任意体系字母都算"已翻译"，en 目标语译成希伯来语时占比照样高而放行。
-		if ratio := translatedCharRatio(src, tr, lang); ratio >= 0 && ratio < 0.60 {
-			r.Hits = append(r.Hits, Hit{ID: idFID03, Class: "TRANS", Line: line, Severity: "P0",
-				Detail: fmt.Sprintf("目标语字符占比 %.2f", ratio), Action: "回译该行后重跑"})
+		// ★ 2026-12-17 工单 393HJ B 条：先按源文可译内容占比判适用域——品牌格/混合标签格
+		// 不进这把尺子，真中文句段仍进（12-16 脚本污染护栏保住）。
+		// ★ RunDocumentAckWithClaims / WithPolicy 共用本 RunDocument 主体，一处改动全覆盖。
+		if fid03Applicable(src) {
+			if ratio := translatedCharRatio(src, tr, lang); ratio >= 0 && ratio < 0.60 {
+				r.Hits = append(r.Hits, Hit{ID: idFID03, Class: "TRANS", Line: line, Severity: "P0",
+					Detail: fmt.Sprintf("目标语字符占比 %.2f", ratio), Action: "回译该行后重跑"})
+			}
 		}
 
 		// FID-04：长度比抽检，只提示不阻断。
 		if lang == "he" {
-			if ratio := heLengthRatio(src, tr); ratio > 0 && !within(configData.Thresholds.FID04LengthRatio.Interval, ratio) {
+			interval := configData.Thresholds.FID04LengthRatio.Interval
+			if ratio := heLengthRatio(src, tr); ratio > 0 && !within(interval, ratio) {
+				// ★ 2026-12-17 C：文案带区间/源文汉字数/超界方向，阈值与严重度均不动。
 				r.Hits = append(r.Hits, Hit{ID: idFID04, Class: "TRANS", Line: line, Severity: "P1",
-					Detail: fmt.Sprintf("译源长度比 %.2f 超出标定区间", ratio), Action: "人工复核该段是否漏译"})
+					Detail: fid04Detail(src, ratio, interval), Action: "人工复核该段是否漏译"})
 			}
 		}
 
@@ -622,8 +701,10 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 					r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
 						Detail: "译文新增源文没有的数字：" + strings.Join(remain, ","), Action: "删除新增内容并按源文重译"})
 				} else {
+					// ★ 2026-12-17 A：第三处降级 Hit 同样带原因档（方案只列两处，实际三处）。
 					r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P1",
-						Detail: degradedDetail("SRC-02a", remain), Action: "人工复核新增数字写法"})
+						Detail: degradedDetailWithReason("SRC-02a", remain, deps.lastDegradeReason),
+						Action: claimUnavailableAction(deps.lastDegradeReason, "人工复核新增数字写法")})
 				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idSRC02A, Class: "TRANS", Line: i + 1, Severity: "P0",
@@ -705,7 +786,8 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 						Detail: "交付产物数字未落齐：" + strings.Join(remain, ","), Action: "核对写回链，回填缺失数字"})
 				} else {
 					r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P1",
-						Detail: degradedDetail("FID-07", remain), Action: "人工复核产物数字写法"})
+						Detail: degradedDetailWithReason("FID-07", remain, deps.lastDegradeReason),
+						Action: claimUnavailableAction(deps.lastDegradeReason, "人工复核产物数字写法")})
 				}
 			case len(remain) > 0:
 				r.Hits = append(r.Hits, Hit{ID: idFID07, Class: "TRANS", Line: 0, Severity: "P0",
@@ -1227,8 +1309,10 @@ func translatedCharRatioLegacy(src, tr string) float64 {
 	return float64(trLetters) / float64(srcLen)
 }
 
-// heLengthRatio 计算希伯来语译源长度比，分母只计中文字符，分子只计希伯来字母。
-func heLengthRatio(src, tr string) float64 {
+// heLengthParts 是 FID-04 判据与文案**共用的一把尺子**：返回 (源文汉字数, 译文希伯来字母数, 长度比)。
+// 拆出来的理由（工单 393HJ C 条）：文案要带源文字数与超界方向，若另算一遍就可能与判据各说各话。
+// 短格（源文 <8 汉字或译文 <8 希伯来字母）按原判据返回 ratio=0，不提示。
+func heLengthParts(src, tr string) (int, int, float64) {
 	srcN, trN := 0, 0
 	for _, r := range src {
 		if unicode.In(r, unicode.Han) {
@@ -1241,9 +1325,32 @@ func heLengthRatio(src, tr string) float64 {
 		}
 	}
 	if srcN < 8 || trN < 8 {
-		return 0
+		return srcN, trN, 0
 	}
-	return float64(trN) / float64(srcN)
+	return srcN, trN, float64(trN) / float64(srcN)
+}
+
+// heLengthRatio 计算希伯来语译源长度比（薄委托到共用尺子，判据口径一行未变）。
+func heLengthRatio(src, tr string) float64 {
+	_, _, ratio := heLengthParts(src, tr)
+	return ratio
+}
+
+// fid04Detail 生成带值文案：区间 / 源文汉字数 / 超界方向。
+// 区间缺档（配置异常）时退回旧文案，不靠猜写的数字误导排障人。
+func fid04Detail(src string, ratio float64, interval []float64) string {
+	if len(interval) < 2 {
+		return fmt.Sprintf("译源长度比 %.2f 超出标定区间", ratio)
+	}
+	han, _, _ := heLengthParts(src, "")
+	// heLengthParts 对译文不足 8 字母会返回 ratio=0，这里只取它数出的源文汉字数；
+	// 译文侧的字数不进文案，故空译文不影响读数。
+	direction := "低于下界"
+	if ratio > interval[1] {
+		direction = "高于上界"
+	}
+	return fmt.Sprintf("译源长度比 %.2f 超出标定区间 [%.1f,%.1f]（源文汉字 %d，%s）",
+		ratio, interval[0], interval[1], han, direction)
 }
 
 // within 判断数值是否闭区间内。

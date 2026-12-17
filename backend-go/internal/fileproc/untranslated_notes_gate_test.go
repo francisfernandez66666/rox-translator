@@ -105,3 +105,40 @@ func TestUntranslatedNotesCounterIsReal(t *testing.T) {
 		t.Errorf("自证失败：空清单让计数变成 %d（期望仍是 1）⇒ 那一节被重复追加或整体重写", notesSectionCount(string(b2)))
 	}
 }
+
+// TestUntranslatedCausePrefix 工单 393HJ D 条：Cause 非空 ⇒ 加客户可见前缀；空值兼容旧调用。
+// 标题的唯一物理行计数口径不受新增字段影响。
+func TestUntranslatedCausePrefix(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "causes-en.md")
+	if err := os.WriteFile(p, []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("写底稿: %v", err)
+	}
+	items := []UntranslatedItem{
+		{Line: 1, Source: "甲", Reason: "没翻出来", Unit: "行", Cause: "upstream_no_output"},
+		{Line: 2, Source: "乙", Reason: "门禁没过", Unit: "行", Cause: "doc_gate_reject"},
+		{Line: 3, Source: "丙", Reason: "旧文案", Unit: "行"},
+		{Line: 4, Source: "丁", Reason: "吐了被拒", Unit: "行", Cause: "reject_echo"},
+		{Line: 4, Source: "戊", Reason: "同一物理行第二片", Unit: "行", Cause: "batch_parse_gap"},
+	}
+	if err := AppendUntranslatedNotes(p, items); err != nil {
+		t.Fatalf("追加: %v", err)
+	}
+	b, _ := os.ReadFile(p)
+	md := string(b)
+	for _, want := range []string{
+		"【上游未译出】没翻出来",
+		"【门禁拒收】门禁没过",
+		"- 第 3 行：原文「丙」，旧文案",
+		"【译文被拒收】吐了被拒",
+		"【批量解析漏槽】同一物理行第二片",
+		"## 未译出内容（共 4 行）", // 5 条落在 4 个物理行：标题仍按唯一行计
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("交付文档缺 %q：\n%s", want, md)
+		}
+	}
+	if got := untranslatedCauseLabel("not_a_cause"); got != "" {
+		t.Errorf("未知成因档不得凭空加前缀：%q", got)
+	}
+}

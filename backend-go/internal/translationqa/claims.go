@@ -36,6 +36,9 @@ func claimUnavailableStrict() bool {
 type claimDeps struct {
 	ctx      context.Context
 	resolver numberclaim.Resolver
+	// lastDegradeReason 最近一次 reconcileMissing 降级的档位（请求级，非全局）。
+	// 由 gate.go 在调用后立刻读走拼进 P1 文案——不新增返回值，避免触碰所有调用点。
+	lastDegradeReason string
 }
 
 // unavailable 判据是否不可用（无依赖 / 无 resolver / 无 ctx）。
@@ -72,12 +75,15 @@ func (d *claimDeps) reconcileMissing(sourceSeg, targetSeg, lang string, missing 
 		return missing, false
 	}
 	if d.unavailable() {
+		d.lastDegradeReason = "resolver_unavailable"
 		return missing, true
 	}
 	claims, err := d.resolver.ClaimNumbers(d.ctx, sourceSeg, targetSeg, lang, literalsToClaims(missing))
 	if err != nil {
+		d.lastDegradeReason = claimDegradeReason(err)
 		return missing, true
 	}
+	d.lastDegradeReason = ""
 	accepted := acceptedLiterals(claims)
 	remain = make([]string, 0, len(missing))
 	for _, lit := range missing {
@@ -88,9 +94,47 @@ func (d *claimDeps) reconcileMissing(sourceSeg, targetSeg, lang string, missing 
 	return remain, false
 }
 
+// claimDegradeReason 把认领接口的错误归到三档可自助判断的原因词（+未注入档）。
+// 只做只读分类，不碰错误本身、不改严重度；档位名是排障契约，不许随文案美化改名。
+func claimDegradeReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "quota"), strings.Contains(msg, "配额"),
+		strings.Contains(msg, "429"), strings.Contains(msg, "限流"):
+		return "quota_exceeded"
+	case strings.Contains(msg, "取键失败"), strings.Contains(msg, "key_unavailable"),
+		strings.Contains(msg, "401"), strings.Contains(msg, "403"):
+		return "key_unavailable"
+	}
+	return "model_call_failed"
+}
+
+// degradedDetailWithReason 带降级原因档位的警告文案（工单 393HJ A 条）。
+// reason 为空时逐字等于旧文案——存量断言零改，开关关档也能原样回退。
+func degradedDetailWithReason(kind string, lits []string, reason string) string {
+	base := "数字语义认领未判定：" + kind + "(" + strings.Join(lits, ",") + ")"
+	if strings.TrimSpace(reason) == "" {
+		return base
+	}
+	return base + "（未判定原因：" + reason + "）"
+}
+
 // degradedDetail 降级警告文案（§2.4 固定前缀，供人工复核区分"真缺失"与"没测到"）。
+// 保留原签名作兼容壳：没有原因档位时文案逐字不变。
 func degradedDetail(kind string, lits []string) string {
-	return "数字语义认领未判定：" + kind + "(" + strings.Join(lits, ",") + ")"
+	return degradedDetailWithReason(kind, lits, "")
+}
+
+// claimUnavailableAction 给出降级警告的处置话术：有原因档才点名"复核判据可用性"，
+// 无档位（兼容壳/关档）保持旧 Action 逐字不变。
+func claimUnavailableAction(reason, fallback string) string {
+	if strings.TrimSpace(reason) == "" {
+		return fallback
+	}
+	return "复核认领判据可用性后重跑"
 }
 
 // claimMeaningSRC01 为 SRC-01 认领"副本"概念：返回 evidence/reason 与是否可用。

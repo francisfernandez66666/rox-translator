@@ -391,6 +391,7 @@ func (s *Store) RecordUsage(tid, userID int64, taskType, provider, model, lang s
 	return s.recordUsage(tid, userID, taskType, provider, model, lang, quantity, bizKind, bizMode, 0, "")
 }
 
+// recordUsage 在既有账单上累计一次用量（只补注释，遵循 store 冻结规则）。
 func (s *Store) recordUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, ticketID int64, stage string) (int64, error) {
 	price, cost := s.pricingCost(taskType, provider, lang, quantity) // ★ C1：统一 cost=qty×price×mult
 	// D-9：可用池判定**必须在 Begin 之前**——它在另一条连接上读部门子树用量，
@@ -573,6 +574,7 @@ func (s *Store) LogUsage(tid, userID int64, taskType, provider, model, lang stri
 	return s.logUsage(tid, userID, taskType, provider, model, lang, quantity, bizKind, bizMode, 0, "")
 }
 
+// logUsage 把一次用量记入流水表，供对账与配额核算读取。
 func (s *Store) logUsage(tid, userID int64, taskType, provider, model, lang string, quantity int64, bizKind, bizMode string, ticketID int64, stage string) error {
 	// ★ C1（2026-09-12）：与 RecordUsage/批量路径同一 cost 公式，SUM(cost) 可对账
 	price, cost := s.pricingCost(taskType, provider, lang, quantity)

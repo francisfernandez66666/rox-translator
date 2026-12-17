@@ -15,6 +15,7 @@ import (
 	"translator/internal/llm"
 )
 
+// main 是 chunkworker 命令行入口：启动分块翻译 worker 并阻塞至任务结束。
 func main() {
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<20))
 	if err != nil {

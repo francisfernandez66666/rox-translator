@@ -6,6 +6,7 @@ package llm
 
 import "context"
 
+// 本组常量是 LLM 使用量归因的阶段名，跨包共用同一组字面量。
 const (
 	UsageStageKBMatch          = "kb_match"
 	UsageStageDomainDetect     = "domain_detect"
@@ -31,7 +32,9 @@ const (
 	UsageStageFileDispatch     = "file_dispatch"
 )
 
+// ticketIDKey 是工单号在 ctx 中的私有载体键。
 type ticketIDKey struct{}
+// usageStageKey 是当前用量阶段在 ctx 中的私有载体键。
 type usageStageKey struct{}
 
 // WithTicketID 把工单主键注入 ctx；非正数等价于未注入。

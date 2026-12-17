@@ -23,6 +23,7 @@ import (
 	"translator/internal/translationqa"
 )
 
+// main 是 translationgate 命令行入口：按规则判定翻译产物能否放行。
 func main() {
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "用法: translationgate <源文.md> <译文.md> [目标语言码]")

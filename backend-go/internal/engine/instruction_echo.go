@@ -503,6 +503,9 @@ func (e *Engine) retryLineUntilUsableDiag(ctx context.Context, src, targetLang s
 			e.rescueMark(ctx, targetLang, src, "review_empty")
 		}
 	}
+	// ★ 2026-12-17 E1：把补译梯的诊断读数透传进本单成因账（判据本体一行未改）。
+	// 即时链（无 HandleFile ctx）没有账本，这里天然空转；只有文件链能读到。
+	noteUntranslatedCause(ctx, targetLang, src, untranslatedDiagCause(diag.LastCandKind))
 	return "", false, diag
 }
 

@@ -40,6 +40,7 @@ const quotaVal = (v: unknown): string => {
   const n = Number(v ?? 0)
   return Number.isFinite(n) && n > 0 ? String(Math.floor(n)) : ''
 }
+// quotaNum 把输入折算成上送值：空/非法/负数归 0（未声明），正数向下取整。
 const quotaNum = (v: unknown): number => {
   const n = Number(v)
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0

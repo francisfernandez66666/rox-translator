@@ -22,10 +22,12 @@ import (
 	"translator/internal/store"
 )
 
+// hardGateJudge 是硬闸裁定的最小依赖面；注入接口便于离线回放与单测替换。
 type hardGateJudge interface {
 	Evaluate(context.Context, string, string, string) (qualityjudge.Result, error)
 }
 
+// evidenceRec 记录一条判定证据及其出处，让裁定结果可追溯。
 type evidenceRec struct {
 	Time       string   `json:"time"`
 	ID         int64    `json:"id"`
@@ -47,6 +49,7 @@ type evidenceRec struct {
 	Flags      []string `json:"flags"`
 }
 
+// decisionRec 是一条清理裁定（保留或删除及理由），逐行写出供人工复核。
 type decisionRec struct {
 	Time    string `json:"time"`
 	ID      int64  `json:"id"`
@@ -58,10 +61,12 @@ type decisionRec struct {
 	Reason  string `json:"reason"`
 }
 
+// hardStat 汇总本次清理的计数，末行输出给值班人对账。
 type hardStat struct {
 	Kept, Replaced, Demoted, Unknown, WriteFail int
 }
 
+// writeJSONLine 把一条记录序列化成 JSON 行写入文件，保持逐行可流式读取。
 func writeJSONLine(f *os.File, v interface{}) error {
 	if f == nil {
 		return nil

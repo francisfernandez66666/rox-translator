@@ -16,6 +16,7 @@ import (
 	"translator/internal/qualityjudge"
 )
 
+// canonicalKey 是知识条目的规范去重键（语种+归一词面），用于同一实体的多写法归并。
 type canonicalKey struct {
 	TenantID  int64
 	PackageID int64
@@ -31,6 +32,7 @@ var hardgateCanonical = map[canonicalKey]string{
 	{1, 18, "经销商", "ru"}: "дилер",
 }
 
+// 本组常量集中 kb-clean 的判定阈值与档位名，避免散落成无出处的魔数。
 const (
 	actionKeep    = "KEEP"
 	actionReplace = "REPLACE"
@@ -71,6 +73,7 @@ func conflictWinners(entries []cleanEntry) map[string]int64 {
 	return best
 }
 
+// tierRank 把分层名折算成可比较的序值，便于按层级高低排序。
 func tierRank(tier int) int {
 	switch tier {
 	case 2:
@@ -132,6 +135,7 @@ func decideHardGate(e cleanEntry, r qualityjudge.Result, jerr error, minScore fl
 	}
 }
 
+// containsFlag 判断标志位切片里是否含指定项，空切片恒为 false。
 func containsFlag(flags []string, want string) bool {
 	for _, f := range flags {
 		if f == want {

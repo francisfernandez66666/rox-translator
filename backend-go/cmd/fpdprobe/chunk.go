@@ -88,6 +88,7 @@ func runChunkProbeWithKey(inPath, probeKey, probeBase, probeModel string) int {
 	return 0
 }
 
+// fileSize 返回路径对应文件的字节数；取不到时回 0，只作探针的粗粒度读数。
 func fileSize(p string) int64 {
 	if fi, err := os.Stat(p); err == nil {
 		return fi.Size()

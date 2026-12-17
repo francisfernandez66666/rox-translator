@@ -236,6 +236,7 @@ func untranslatedNotesFromSegments(texts []string, tr map[string]string, lineMap
 			Source: src,
 			Reason: "模型多轮补译后仍无可用输出，已按原文交付（成因见工单质量提示：上游未返回／输出被截断）",
 			Unit:   "段",
+			Cause:  causeIfEnabled(causeUpstreamNoOutput), // 默认档；notesFor 会用本单账本里的真因覆盖
 		}
 		if lm != nil {
 			if physLine, ok := lm[src]; ok && physLine > 0 {
@@ -288,6 +289,7 @@ func mergeDocGateNotes(items []fileproc.UntranslatedItem, docP0, texts []string,
 			Source: src,
 			Reason: "文档门禁三次复核重译仍未通过，已按原文交付（未改动内容，仅供对照）",
 			Unit:   unit,
+			Cause:  causeIfEnabled(causeDocGateReject),
 		})
 	}
 	return out
@@ -315,6 +317,7 @@ func (e *Engine) retryImageSegments(ctx context.Context, texts []string, tr map[
 			out = append(out, fileproc.UntranslatedItem{
 				Line: i + 1, Source: src,
 				Reason: fmt.Sprintf("上游未返回可用译文（连续 %d 段为空/失败占位后本段未再逐行重拨），已按原样保留", deadMin),
+				Cause:  causeIfEnabled(causeUpstreamEarlyStop),
 			})
 			continue
 		}
@@ -336,11 +339,14 @@ func (e *Engine) retryImageSegments(ctx context.Context, texts []string, tr map[
 				"last_kind", diag.LastCandKind)
 		}
 		reason := fmt.Sprintf("模型补译 %d 轮仍无可用输出，已按原样保留", rounds)
+		cause := causeIfEnabled(untranslatedDiagCause(diag.LastCandKind))
 		emptyHave := have == "" || IsFailurePlaceholder(have)
 		if emptyHave {
 			reason = fmt.Sprintf("上游未返回可用译文（补译 %d 轮仍为空），已按原样保留", rounds)
+			cause = causeIfEnabled(causeUpstreamNoOutput)
 		} else if IsLengthExplosion(src, have) {
 			reason = "上游输出被截断/长度异常（补译轮内未恢复），已按原样保留"
+			cause = causeIfEnabled(causeLengthExplosion)
 		}
 		// ★ 2026-10-27（C 项）：**回落必须点名成因**，且读数随行报出来。
 		// 本单（136）排障时这一行 WARN 不存在，只能拿交付 .md 与 gate_warnings 反推"到底是没回、
@@ -361,7 +367,7 @@ func (e *Engine) retryImageSegments(ctx context.Context, texts []string, tr map[
 			"pre_had_value", !emptyHave,
 			"pre_explosion", !emptyHave && IsLengthExplosion(src, have),
 			"length_info", LengthExplosionInfo(src, have))
-		out = append(out, fileproc.UntranslatedItem{Line: i + 1, Source: src, Reason: reason})
+		out = append(out, fileproc.UntranslatedItem{Line: i + 1, Source: src, Reason: reason, Cause: cause})
 	}
 	return out, upstreamDead
 }
@@ -1297,6 +1303,9 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[string]interface{}, prog Progress, emit SegmentEmit) *FileTranslateResult {
 	// 注入请求级用量记录器（供计量成本核算）
 	ctx = e.WithUsageRecorder(ctx)
+	// ★ 2026-12-17（工单 393HJ E 条）：注入本单「未译出成因」账本——与用量/命中计数器并列，
+	//   随这一单的 ctx 生灭；多语种协程并发写同一份（内部带锁），键含语种防串档。
+	ctx = withUntranslatedCauses(ctx)
 	// ★ 2026-10-28 计价与成本批：注入请求级「译文记忆命中数」计数器（S4 载荷 tm_hits）。
 	//   位置与用量记录器并列：两者都是「本单读数」，都在这一单的 ctx 里活、随这一单结束消失。
 	//   计数器由批量腿（含逐段兜底腿）在命中处自增，这里只负责建与最后读出——
@@ -2023,6 +2032,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				}
 				// ★ N-01：轮首复核 token 预算（与墙钟预算并列，两条各拦一种失控形态）。
 				if stopForTokenBudget(lc, len(still)) {
+					// ★ 2026-12-17 E4：轮首预算止损也要落账，否则附录仍写"上游未返回"。
+					for _, m := range still {
+						noteUntranslatedCause(ctx, lc, m, causeBudgetStop)
+					}
 					break
 				}
 				log.Printf("[tm-hardgate] lang=%s round=%d 重启LLM重译 %d 段", lc, attempt, len(still))
@@ -2051,6 +2064,10 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 				if len(allowed) == 0 {
 					observability.Info(ctx, "文件翻译：硬闸段级救援账本已用尽，本轮不再重拨",
 						"lang", lc, "segments", len(still))
+					// ★ 2026-12-17 E4：账本耗尽进本单成因账，交付附录不再写死"上游未返回"。
+					for _, m := range still {
+						noteUntranslatedCause(ctx, lc, m, causeLedgerExhausted)
+					}
 					break
 				}
 				protStill, _ := protectSourceByLang(allowed, brandTermsAll[lc])
@@ -2076,6 +2093,8 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						} else {
 							noteRefusal(lc, m, batch[i]) // ★ M1：硬闸这一轮仍是回绝 ⇒ 记账
 							reject = e.fileTranslationRejectReason(ctx, m, batch[i], lc)
+							// ★ 2026-12-17 E2：吐了但被可用性判据拒 ⇒ 落子原因码（判据本体只有一份）。
+							noteUntranslatedCause(ctx, lc, m, untranslatedRejectCause(reject))
 						}
 					}
 					// ★ B：真拨过就记账（成功传空串＝只记账、不记失败行；失败传子原因码）。
@@ -2093,11 +2112,16 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					// ★ N-01：逐段之间同样复核 token 预算（与上面那条墙钟复核同位）——
 					//   一轮内部的逐段兜底可以是几十次整块调用，只在轮首判等于给一轮开了无限额度。
 					if stopForTokenBudget(lc, len(missingSegments(texts, langTranslations[lc]))) {
+						// ★ 2026-12-17 E4：token 预算止损与"上游没吐"是两种成因，分开落账。
+						noteUntranslatedCause(ctx, lc, m, causeBudgetStop)
 						break
 					}
 					if v, ok := e.translateSegmentMinimal(ctx, m, lc); ok {
 						if !e.fileTranslationUsable(ctx, m, v, lc) {
 							noteRefusal(lc, m, v) // ★ M1：逐段兜底仍是回绝 ⇒ 记账
+							// ★ 2026-12-17 E2：与硬闸同一形态——布尔判据先守写入点，
+							//   原因版只在拒绝分支取一次（两者同体，不会各说各话）。
+							noteUntranslatedCause(ctx, lc, m, untranslatedRejectCause(e.fileTranslationRejectReason(ctx, m, v, lc)))
 							continue
 						}
 						addTrans(lc, m, v)
@@ -2125,6 +2149,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 					}
 					// ★ N-01：追加补译同样受 token 预算约束（次数上限只管"打几次"，管不住"每次多大"）。
 					if stopForTokenBudget(lc, len(still)) {
+						for _, m := range still {
+							noteUntranslatedCause(ctx, lc, m, causeBudgetStop)
+						}
 						break
 					}
 					log.Printf("[file-repair] lang=%s round=%d 定向补译 %d 段（阈值 %.0f%%）", lc, round, len(still), e.fileLeakRatio()*100)
@@ -2136,6 +2163,7 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 						//   账本用完就**不拨**（这里不是 break——still 里别的段可能还有机会，
 						//   而 calls 记账只算真拨出去的次数，提前 ++ 会把额度白扣掉）。
 						if !e.rescueAllow(ctx, lc, m) {
+							noteUntranslatedCause(ctx, lc, m, causeLedgerExhausted)
 							continue
 						}
 						calls++
@@ -2150,6 +2178,8 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 								reject = e.fileTranslationRejectReason(ctx, m, v, lc)
 							}
 						}
+						// ★ 2026-12-17 E2：定向补译拒收同样落子原因码（含没吐内容的 minimal_empty）。
+						noteUntranslatedCause(ctx, lc, m, untranslatedRejectCause(reject))
 						e.rescueMark(ctx, lc, m, reject)
 					}
 				}
@@ -2340,6 +2370,9 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 	//   序号口径与既有 notes 完全一致（有物理行号写行号，否则写段号）。
 	notesFor := func(lc string, tr map[string]string, lineMap ...map[string]int) []fileproc.UntranslatedItem {
 		items := untranslatedNotesFromSegments(texts, tr, lineMap...)
+		// ★ 2026-12-17 E：先用本单账本把默认上游档换成真因，再并门禁兜底行
+		//   （门禁Cause 更硬，merge 必须在回填之后，避免被账本里的软成因覆盖）。
+		items = applyUntranslatedCauses(ctx, lc, items)
 		if docGateFallback == nil {
 			return items
 		}
@@ -2521,6 +2554,8 @@ func (e *Engine) HandleFile(ctx context.Context, filePath string, options map[st
 		if len(notes) == 0 {
 			return
 		}
+		// ★ 2026-12-17 E5：交付前打一次本单成因分布（只记码与计数，不记客户原文）。
+		reportUntranslatedCauses(ctx, lc)
 		// ★ 2026-12-10 方案 D3：客户"删附录"指的是这一节，不是译文正文。
 		// 关掉只停追加、不修改译文，也不假装未译出已译出；票面仍记账，便于对账。
 		if !e.deliveryUntranslatedNotesEnabled() {

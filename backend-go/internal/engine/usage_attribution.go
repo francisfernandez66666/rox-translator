@@ -11,6 +11,7 @@ import (
 	"translator/internal/tenant"
 )
 
+// markUsageStage 在请求级用量记录器上标注阶段与状态，供成本归因按阶段拆分。
 func (e *Engine) markUsageStage(ctx context.Context, stage, status string) {
 	if e == nil || e.St == nil || stage == "" {
 		return

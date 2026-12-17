@@ -3393,6 +3393,12 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 						e.tmStore(ctx, sc, chunk[i], final)
 					}
 				}
+			} else if i < len(chunk) && i < len(idx) && err == nil && finish != "length" {
+				// ★ 2026-12-17 E3：正常结束却没给这一编号 = 模型漏槽（runChunk 上方注释原话），
+				//   不是上游断、不是截断。只落账不改解析阈值/二次收编（本批只让事实可见）。
+				if idx[i] < len(texts) {
+					noteUntranslatedCause(ctx, targetLang, texts[idx[i]], causeBatchParseGap)
+				}
 			}
 		}
 		mu.Unlock()

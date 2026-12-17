@@ -204,11 +204,45 @@ func WriteTranslationMd(outPath string, sourceTexts []string, translations map[s
 // 行号与原文都点名到具体那一行（用户裁决 7：交付文档**只**记录未翻译内容，不写别的），
 // Reason 由调用方给**成因原话**——三族（上游未返回／输出被截断／补译多轮仍非译文）不许混成
 // 一句"部分未译出"，那是把归因藏起来。
+//
+// ★ 2026-12-17（工单 393HJ）：Cause 是机器可读的成因档（如 upstream_no_output /
+// doc_gate_reject / batch_parse_gap），渲染成客户可见前缀；空值兼容旧调用——
+// 老夹具不填 Cause 时逐字保持旧文案，零改存量断言。
 type UntranslatedItem struct {
 	Line   int    // 1 起的序号（Unit="行" 时为物理行号；Unit="段" 时为片段序号）
 	Source string // 该段原文（图上/文内已按原样保留，这里点名它）
 	Reason string // 成因一句话，由调用方按族给
 	Unit   string // "行"或"段"（空值按"行"兼容旧调用）；P4：无法保证物理行号时诚实写"段"
+	Cause  string // 机器可读成因档；非空时在 Reason 前加【…】前缀
+}
+
+// untranslatedCauseLabel 把成因档译成客户可见前缀（空档/未知档 ⇒ 空串，逐字保持旧文案）。
+// 判据只在 engine 侧产出，这里只做展示映射——不许在本包另造一套成因分类。
+func untranslatedCauseLabel(cause string) string {
+	switch cause {
+	case "upstream_no_output":
+		return "【上游未译出】"
+	case "doc_gate_reject":
+		return "【门禁拒收】"
+	case "upstream_early_stop":
+		return "【上游早停】"
+	case "upstream_retry_exhausted":
+		return "【补译耗尽】"
+	case "length_explosion", "reject_length_explosion":
+		return "【输出截断】"
+	case "number_guard_reject":
+		return "【数字守卫拒收】"
+	case "batch_parse_gap":
+		return "【批量解析漏槽】"
+	case "ledger_exhausted":
+		return "【救援账本耗尽】"
+	case "budget_stop":
+		return "【预算止损】"
+	}
+	if strings.HasPrefix(cause, "reject_") {
+		return "【译文被拒收】"
+	}
+	return ""
 }
 
 // AppendUntranslatedNotes 在已写好的 .md 末尾追加「未译出内容」一节。
@@ -250,7 +284,10 @@ func AppendUntranslatedNotes(outPath string, items []UntranslatedItem) error {
 	}
 	fmt.Fprintf(&sb, "\n## 未译出内容（共 %d %s）\n", count, firstUnit)
 	for _, it := range items {
-		fmt.Fprintf(&sb, "- 第 %d %s：原文「%s」，%s\n", it.Line, unitOf(it.Unit), it.Source, it.Reason)
+		// ★ 2026-12-17：成因档非空才加前缀（空值兼容旧调用，老断言逐字不变）。
+		// 标题的唯一物理行计数口径不受影响。
+		prefix := untranslatedCauseLabel(it.Cause)
+		fmt.Fprintf(&sb, "- 第 %d %s：原文「%s」，%s%s\n", it.Line, unitOf(it.Unit), it.Source, prefix, it.Reason)
 	}
 	return os.WriteFile(outPath, []byte(sb.String()), 0o644)
 }

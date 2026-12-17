@@ -225,6 +225,16 @@ run "12-16:M线QA认领减免" ./internal/qa/ -run 'TestQANumberClaimCutsError'
 run "12-16:N线探针与健康面" ./internal/api/ -run 'TestNumberClaimProbeReadsInitialEvals|TestNumberClaimProbeDoesNotReadReviewEvals|TestHealthExportsNumberClaimProbeFields'
 run "12-16:O线工作流认领接线" ./internal/orchestrator/ -run 'TestWorkflowClaimWiring'
 
+# ★ 2026-12-17 工单 T202612162352393HJ（警告与未译根因治理）A–E 五腿：
+#   A 认领降级原因可见（三处 Hit）/ B FID-03 适用域按可译内容占比 + 12-16 反证 /
+#   C FID-04 文案带值（含 DEL-01 英文注入泄漏，同属文案面）/ D 附录成因前缀 /
+#   E 上游拒因落账（请求级载体 + 源码接线锚点）。
+run "12-17:A线认领降级原因可见" ./internal/translationqa/ -run 'TestDegradeReasonVisibleInHits|TestReconcileMissingUnavailableDegrades|TestRunDocumentAckWithClaimsDowngradesP1'
+run "12-17:B线FID03适用域与反证" ./internal/translationqa/ -run 'TestFID03ApplicableByHanShare|TestFID03BrandCellsExemptChineseStillBlocked|TestFID03TargetScriptReport|TestFID03TargetScriptGuardOffRollback|TestFID03DigitsNeverInDenominator'
+run "12-17:C线FID04带值与DEL01" ./internal/translationqa/ -run 'TestFID04DetailCarriesValues|TestDEL01EnglishGlossaryLeak'
+run "12-17:D线未译成因前缀" ./internal/fileproc/ -run 'TestUntranslatedCausePrefix|TestUntranslatedNotesCounterIsReal'
+run "12-17:E线拒因落账与接线" ./internal/engine/ -run 'TestUntranslatedCause|TestMergeDocGateNotes|TestFileTranslationWritePointsAllGuarded'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

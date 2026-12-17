@@ -81,6 +81,7 @@ func (e *Engine) verifyDeliveredNumbers(ctx context.Context, srcPath, outPath, l
 			notes = append(notes, fileproc.UntranslatedItem{
 				Line: i + 1, Source: sc[j], Unit: "行",
 				Reason: "译文数字未保持（写回后校验），已按原文交付",
+				Cause:  causeIfEnabled(causeNumberGuardReject),
 			})
 		}
 		if lineChanged {

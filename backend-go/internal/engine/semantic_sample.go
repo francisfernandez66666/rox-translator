@@ -47,6 +47,7 @@ type SemanticSampler interface {
 	EvaluateVerdict(ctx context.Context, source, translation, lang string) (pass bool, reason string, err error)
 }
 
+// 本组常量定义语义抽检的档位名与默认阈值，判据与文案共用同一组字面量。
 const (
 	// semanticSampleEnv 每单每语言抽检段数（0=关）。运行期 env，改档需重启进程。
 	semanticSampleEnv = "SEMANTIC_SAMPLE_PER_TICKET"

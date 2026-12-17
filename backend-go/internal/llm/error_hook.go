@@ -50,6 +50,7 @@ type ErrorEvent struct {
 // ErrorObserver 接收脱敏后的事件（api 层实现去重/缓冲/站内信）。
 type ErrorObserver func(ErrorEvent)
 
+// 本组变量是上游错误分类的可读档位名，日志与排障共用同一组字面量。
 var (
 	errObserverMu sync.RWMutex
 	errObserver   ErrorObserver
@@ -109,11 +110,13 @@ func failChat(ctx context.Context, endpoint, model string, err error) (string, s
 	return "", "", err
 }
 
+// failStream 把流式调用失败归一成统一错误文案与档位，不重试、只上报。
 func failStream(ctx context.Context, endpoint, model string, err error) (string, string, error) {
 	reportLLMError(ctx, "stream", endpoint, model, err)
 	return "", "", err
 }
 
+// failEmbed 把向量化调用失败归一成统一错误与空结果，避免调用方各自拼文案。
 func failEmbed(ctx context.Context, endpoint, model string, err error) ([][]float32, error) {
 	reportLLMError(ctx, "embed", endpoint, model, err)
 	return nil, err
@@ -151,6 +154,7 @@ func classifyLLMError(err error) (int, string) {
 // redactDetailMax 详情上限（字符数）。取 160：够看清供应商那句报错，又装不下一整段响应体。
 const redactDetailMax = 160
 
+// 本组变量是错误回调链的兜底实现，随环境装配可替换。
 var (
 	// 常见密钥形态：sk-xxx / Bearer xxx / 32 位以上 hex 或 base64 串。
 	// 这不是"防住所有形态"（不可能），而是把**最可能被顺手打出来的那几类**抹掉。

@@ -23,6 +23,7 @@ import (
 	"translator/internal/translationqa"
 )
 
+// main 是 tm_audit 命令行入口：审计译文记忆条目并输出统计。
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: tm_audit <tm_dump.csv>")

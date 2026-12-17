@@ -22,6 +22,7 @@ import (
 	"translator/internal/store"
 )
 
+// stagedJudge 是分阶段裁定的窄接口，隔离外部判定实现便于单测替换。
 type stagedJudge interface {
 	Evaluate(context.Context, string, string, string) (qualityjudge.Result, error)
 }
