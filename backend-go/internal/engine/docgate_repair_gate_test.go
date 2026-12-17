@@ -191,6 +191,168 @@ func TestApplySegmentGatesRepairsAndAccounts(t *testing.T) {
 	}
 }
 
+// TestRepairHeadingNumbers 章节编号回贴腿五锁（工单 EE8 B2）。
+// 逐条钉：普通编号回贴、转义编号回贴（致命交叉）、已带编号不重复贴、译行非标题 unfixable、
+// 译行为空不修；行数不等整段不修另有一条。
+func TestRepairHeadingNumbers(t *testing.T) {
+	t.Setenv("DOC_HEADING_POSITION_FREE", "1")
+	cases := []struct {
+		name      string
+		src       []string
+		tr        []string
+		wantOut   []string
+		wantFixed int
+		wantBad   []int
+	}{
+		{
+			name:      "普通标题编号丢失：回贴裸 3.6",
+			src:       []string{"**3.6 纠错机制**"},
+			tr:        []string{"**מנגנון תיקון**"},
+			wantOut:   []string{"**3.6 מנגנון תיקון**"},
+			wantFixed: 1,
+		},
+		{
+			name:      "★致命交叉：转义编号回贴 3\\.6（绝不能贴裸 3.6）",
+			src:       []string{`**3\.6 纠错机制**`},
+			tr:        []string{"**מנגנון תיקון**"},
+			wantOut:   []string{`**3\.6 מנגנון תיקון**`},
+			wantFixed: 1,
+		},
+		{
+			name:      "译行已带转义编号：不重复回贴",
+			src:       []string{`**3\.6 纠错机制**`},
+			tr:        []string{`**3\.6 מנגנון תיקון**`},
+			wantFixed: 0,
+		},
+		{
+			name:      "译行是正文非标题：unfixable 按原文",
+			src:       []string{`**3\.6 纠错机制**`},
+			tr:        []string{"מנגנון תיקון רגיל"},
+			wantFixed: 0,
+			wantBad:   []int{0},
+		},
+		{
+			name:      "译行为空：不修不判（归未译出救援腿）",
+			src:       []string{`**3\.6 纠错机制**`},
+			tr:        []string{"  "},
+			wantFixed: 0,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, fixed, bad := repairHeadingNumbers(c.src, c.tr)
+			if fixed != c.wantFixed {
+				t.Fatalf("fixed 期望 %d，实得 %d（out=%v bad=%v）", c.wantFixed, fixed, out, bad)
+			}
+			if len(bad) != len(c.wantBad) {
+				t.Fatalf("unfixable 期望 %v，实得 %v", c.wantBad, bad)
+			}
+			for i := range c.wantBad {
+				if bad[i] != c.wantBad[i] {
+					t.Fatalf("unfixable 期望 %v，实得 %v（次序）", c.wantBad, bad)
+				}
+			}
+			if c.wantOut != nil {
+				for i := range c.wantOut {
+					if out[i] != c.wantOut[i] {
+						t.Fatalf("第 %d 行期望 %q，实得 %q", i, c.wantOut[i], out[i])
+					}
+				}
+			}
+			// 不变式：未修复的行逐字保留。
+			for i := range c.tr {
+				if !fixedAt(out, c.tr, i) && out[i] != c.tr[i] {
+					t.Fatalf("第 %d 行未声明修复却被改动：%q → %q", i, c.tr[i], out[i])
+				}
+			}
+		})
+	}
+}
+
+// TestRepairHeadingNumbersCountMismatch 行数不等 ⇒ 整段不修（STR-01 射程）。
+func TestRepairHeadingNumbersCountMismatch(t *testing.T) {
+	out, fixed, bad := repairHeadingNumbers(
+		[]string{`**3\.6 甲**`, `**5\.4 乙**`}, []string{"**A**"})
+	if out != nil || fixed != 0 || bad != nil {
+		t.Fatalf("行数不等须原样返回 nil/0/nil，实得 out=%v fixed=%d bad=%v", out, fixed, bad)
+	}
+}
+
+// TestRepairHeadingNumberThenGateClean 致命交叉的门禁闭环：回贴 raw 后重跑 STR-03/FID-01/SRC-02a 全零。
+// 若把 raw 换成裸 3.6，本锁必红（FID-01 miss=[3,6] + SRC-02a extra=[3.6] 两条新 P0）。
+func TestRepairHeadingNumberThenGateClean(t *testing.T) {
+	t.Setenv("DOC_HEADING_POSITION_FREE", "1")
+	src := []string{`**3\.6 纠错机制**`, "正文占位行"}
+	tr := []string{"**מנגנון תיקון**", "body placeholder"}
+	before := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(tr, "\n"), "he")
+	if !translationqa.HeadingNumbersBlocked(before) {
+		t.Fatal("修复前必须能读到 STR-03 阻断（否则这条闭环测试空转）")
+	}
+	out, fixed, bad := repairHeadingNumbers(src, tr)
+	if fixed != 1 || len(bad) != 0 {
+		t.Fatalf("应修好 1 行、无回退，实得 fixed=%d bad=%v", fixed, bad)
+	}
+	after := translationqa.RunDocument(strings.Join(src, "\n"), strings.Join(out, "\n"), "he")
+	for _, h := range after.Hits {
+		if (h.ID == "STR-03" || h.ID == "FID-01" || h.ID == "SRC-02a") && h.Severity == "P0" {
+			t.Fatalf("回贴 raw 编号后不得新增数字/编号类 P0，实得：%+v", h)
+		}
+	}
+	if translationqa.HeadingNumbersBlocked(after) {
+		t.Fatalf("修复后 STR-03 必须消失，实得 hits=%+v", after.Hits)
+	}
+}
+
+// TestApplySegmentGatesHeadingRepairAndAccounts 接线层：章节编号修复写回 m、回退计入 fallback。
+func TestApplySegmentGatesHeadingRepairAndAccounts(t *testing.T) {
+	t.Setenv("DOC_HEADING_POSITION_FREE", "1")
+	e := &Engine{}
+	lostSrc := `**3\.6 纠错机制**`
+	bodySrc := `**5\.4 与市场上其他方案**`
+	texts := []string{lostSrc, bodySrc}
+	m := map[string]map[string]string{"he": {
+		lostSrc: "**מנגנון תיקון**",
+		bodySrc: "קיימות אפשרויות אחרות בשוק", // 正文行、非标题 ⇒ unfixable 按原文
+	}}
+	ws, fb := e.applySegmentGatesDetailed(context.Background(), m, false, texts, "")
+	joined := strings.Join(ws, "\n")
+	if !strings.Contains(joined, "章节编号已回贴 1 处（第 1 段）") {
+		t.Fatalf("警告须点名回贴 1 处及段号，实得：\n%s", joined)
+	}
+	if !strings.Contains(joined, "第 2 段章节编号缺失且无法自动回贴，已按原文保留") {
+		t.Fatalf("警告须点名第 2 段按原文保留，实得：\n%s", joined)
+	}
+	if got := m["he"][lostSrc]; got != `**3\.6 מנגנון תיקון**` {
+		t.Fatalf("修复结果须写回 m，期望 raw 回贴，实得 %q", got)
+	}
+	if got := m["he"][bodySrc]; got != bodySrc {
+		t.Fatalf("不可修行须按原文交付，期望 %q，实得 %q", bodySrc, got)
+	}
+	if fb == nil || fb.Counts["he"] != 1 || len(fb.Segments["he"]) != 1 || fb.Segments["he"][0] != bodySrc {
+		t.Fatalf("回退须进 fallback 账本，实得 %+v", fb)
+	}
+}
+
+// TestApplySegmentGatesHeadingRepairKillSwitch DOC_HEADING_REPAIR=0 ⇒ 编号腿不跑、维持整单阻断。
+func TestApplySegmentGatesHeadingRepairKillSwitch(t *testing.T) {
+	t.Setenv("DOC_HEADING_REPAIR", "0")
+	t.Setenv("DOC_HEADING_POSITION_FREE", "1")
+	e := &Engine{}
+	src := `**3\.6 纠错机制**`
+	texts := []string{src}
+	m := map[string]map[string]string{"he": {src: "**מנגנון תיקון**"}}
+	ws, fb := e.applySegmentGatesDetailed(context.Background(), m, false, texts, "")
+	if got := m["he"][src]; got != "**מנגנון תיקון**" {
+		t.Fatalf("关掉编号修复腿时不许改动译文，实得 %q", got)
+	}
+	if fb.Counts["he"] != 0 {
+		t.Fatalf("关掉编号修复腿时不应有回退记账，实得 %+v", fb)
+	}
+	if msg := docGateBlockMessage(ws); msg == "" {
+		t.Fatalf("关掉编号修复腿时须维持整单阻断，实得警告：%v", ws)
+	}
+}
+
 // TestApplySegmentGatesDocGateBlockForced DOC_GATE_BLOCK=1 应急档：即使修好了也阻断。
 func TestApplySegmentGatesDocGateBlockForced(t *testing.T) {
 	t.Setenv("DOC_GATE_BLOCK", "1")

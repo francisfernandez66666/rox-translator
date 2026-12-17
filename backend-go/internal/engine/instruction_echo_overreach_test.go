@@ -53,8 +53,15 @@ var echoGoodOuts = []string{
 	"Please calibrate the device within the maintenance cycle",
 }
 
+// echoCorpusForTest 必须与判据 isProseInstructionEchoWithNum 的语料组合逐字同源——
+// 判据在 223 行后追加 glossaryNote 骨架，本辅助函数也按同一开关、同一拼接顺序追加，
+// 否则 O1–O4 的间距自证读的不是判据实际使用的语料（工单 EE8 A 条）。
 func echoCorpusForTest() string {
-	return normalizeEchoText(instructionCorpus("en", ""))
+	corpus := normalizeEchoText(instructionCorpus("en", ""))
+	if promptNoteEchoCorpusEnabled() {
+		corpus = normalizeEchoText(corpus + glossaryNoteEchoSkeleton())
+	}
+	return corpus
 }
 
 // TestInstructionEchoOverreachKeepsLegitTranslation O1：被误杀的那一条必须判假。

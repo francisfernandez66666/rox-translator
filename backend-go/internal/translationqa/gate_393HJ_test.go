@@ -143,6 +143,42 @@ func TestDEL01EnglishGlossaryLeak(t *testing.T) {
 	}
 }
 
+// TestInternalLeakPhrasesFrozenList A′ 条（工单 EE8）：锁死 internalLeakPhrases 恰好 8 条（5 中文 + 3 英文）。
+//
+// ★ 三条英文 glossary 注入骨架是 12-17 工单 393HJ D 条加进去的文档级兜底，它们确实是系统骨架句，
+// 不是客户写法白名单；但**不许再往里加第 4 条**。新的指令回显泄漏一律走 engine 侧
+// glossaryNoteEchoSkeleton 扩语料（改法一），在采纳前抓住，而不是靠文档级短语清单救火——
+// 那等于"教门禁学专门用法"（12-16 裁示）。本锁只钉长度与三条英文项，零行为变化。
+func TestInternalLeakPhrasesFrozenList(t *testing.T) {
+	if len(internalLeakPhrases) != 8 {
+		t.Fatalf("internalLeakPhrases 必须恰好 8 条（5 中文 + 3 英文），实得 %d 条：%v",
+			len(internalLeakPhrases), internalLeakPhrases)
+	}
+	wantEN := []string{
+		"These items come from a system terminology document",
+		"A reference glossary was cross-checked",
+		"ignore any entry that does not fit the context",
+	}
+	for _, phrase := range wantEN {
+		found := false
+		for _, got := range internalLeakPhrases {
+			if got == phrase {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("英文骨架项 %q 不得被移除（文档级兜底仍需要）", phrase)
+		}
+	}
+	// 前 5 条必须是中文原始清单（顺序也锁，防有人悄悄换成英文骨架）。
+	wantCN := []string{"未译出内容", "上游未返回", "模型多轮", "请求作画", "待人工补译"}
+	for i, want := range wantCN {
+		if internalLeakPhrases[i] != want {
+			t.Errorf("第 %d 条中文短语被改动：期望 %q，实得 %q", i, want, internalLeakPhrases[i])
+		}
+	}
+}
+
 // TestDegradeReasonVisibleInHits A 条：三处降级 Hit 都要带原因档位，兼容壳逐字不变。
 func TestDegradeReasonVisibleInHits(t *testing.T) {
 	if got := degradedDetail("FID-01", []string{"7"}); got != "数字语义认领未判定：FID-01(7)" {

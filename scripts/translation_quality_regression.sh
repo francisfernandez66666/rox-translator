@@ -235,6 +235,16 @@ run "12-17:C线FID04带值与DEL01" ./internal/translationqa/ -run 'TestFID04Det
 run "12-17:D线未译成因前缀" ./internal/fileproc/ -run 'TestUntranslatedCausePrefix|TestUntranslatedNotesCounterIsReal'
 run "12-17:E线拒因落账与接线" ./internal/engine/ -run 'TestUntranslatedCause|TestMergeDocGateNotes|TestFileTranslationWritePointsAllGuarded'
 
+# ★ 2026-12-17 工单 T20261217153515EE8（驳回根因通用治理）A/A′/B1/B2 四腿：
+#   A 采纳侧回显语料纳入 glossaryNote 骨架（R1–R4 + 反过杀）/ A′ internalLeakPhrases 锁死 8 条；
+#   B1 源文碎片正则扩到任意粗体碎片两段形态（副本式 5.4 归档 SA-FRAG）；
+#   B2 章节编号确定性回贴腿（含 `3\.6` 致命交叉锁）+ 接线/kill-switch + STR-03 正反向对照。
+run "12-17:EE8-A骨架回显语料" ./internal/engine/ -run 'TestInstructionEchoGlossary|TestInstructionEchoOverreach|TestInstructionEchoRunLeg|TestInstructionEchoRunFloor'
+run "12-17:EE8-A2清单锁与DEL01" ./internal/translationqa/ -run 'TestInternalLeakPhrasesFrozenList|TestDEL01EnglishGlossaryLeak'
+run "12-17:EE8-B1碎片形态归档" ./internal/translationqa/ -run 'TestSourceFragment'
+run "12-17:EE8-B2编号回贴腿" ./internal/engine/ -run 'TestRepairHeadingNumbers|TestApplySegmentGatesHeading'
+run "12-17:EE8-B2编号断言对照" ./internal/translationqa/ -run 'TestHeadingNumber|TestSTR03|TestPureNumber'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

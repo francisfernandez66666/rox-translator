@@ -1152,30 +1152,81 @@ func isHeadingLine(line string) bool {
 	return strings.Contains(t, "**") || strings.HasPrefix(t, "#")
 }
 
-// headingNumber 从 Markdown 标题行抽取章节编号，如 **2.1 组件** → "2.1"。
+// headingNumberToken 标题编号抽取的唯一实现：返回 (原始 token, 归一 token)。
 //
-// ★ 2026-12-11 工单149 B线：编号可位于标题行任意位置（RTL 排版会在词后出现）。
-// 守卫只放进标题行，不放宽到正文——正文里偶然出现的 5.2 不得被当成章节编号。
+// ★ 2026-12-17 工单 EE8 B2：raw token 保留源文的转义点（`3\.6`），归一 token 才把
+// `\.` 折成 `.`（`3.6`）。两条腿必须同源——确定性回贴腿要贴 **raw**，否则：
+// `normalizeNumberPair` 只剥 `*` 不剥 `\`，源 `3\.6` 被 reNumbers 切成 ["3","6"]，
+// 而贴进去的裸 `3.6` 被切成 ["3.6"] ⇒ FID-01 miss=[3,6] + SRC-02a extra=[3.6] 两条新 P0
+// （拿一个 P0 换两个 P0）。STR-03 侧则在 containsHeadingNumber 里先剥 `*` 与 `\`，
+// `3\.6 → 3.6` 仍能命中，所以贴 raw 同时满足两侧。
+// 编号可位于标题行任意位置（RTL 排版会在词后出现）；守卫只放进标题行，不放宽到正文。
 // 关档时回到「整个标题行从行首抽」的旧行为（用 FindStringSubmatchIndex 判断位置 0）。
-func headingNumber(line string) string {
+func headingNumberToken(line string) (raw, norm string) {
 	free := headingPositionFreeEnabled()
 	if free && !isHeadingLine(line) {
-		return ""
+		return "", ""
 	}
 	line = strings.ReplaceAll(line, "*", "")
 	idx := reHeadingNumber.FindStringSubmatchIndex(line)
 	if len(idx) != 4 {
-		return ""
+		return "", ""
 	}
 	if !free && idx[0] != 0 {
-		return "" // 关档：只认行首编号
+		return "", "" // 关档：只认行首编号
 	}
-	n := strings.ReplaceAll(line[idx[2]:idx[3]], `\.`, ".")
+	raw = line[idx[2]:idx[3]]
+	norm = strings.ReplaceAll(raw, `\.`, ".")
 	// 纯数字（如源文的 761 碎片）不是章节编号，交给 SRC-01 判。
-	if !strings.Contains(n, ".") {
-		return ""
+	if !strings.Contains(norm, ".") {
+		return "", ""
 	}
-	return n
+	return raw, norm
+}
+
+// HeadingNumber 从 Markdown 标题行抽取章节编号（归一 `\.`→`.`），如 **2.1 组件** → "2.1"。
+// 导出薄封装：供 engine 的确定性回贴腿判「译文是否已带该编号」，与 STR-03 的
+// missingHeadingNumbers 共用 headingNumberToken 同一把尺子（AGENTS §一·11）。
+func HeadingNumber(line string) string {
+	_, norm := headingNumberToken(line)
+	return norm
+}
+
+// HeadingNumberRaw 抽取源文的章节编号**原始 token**（保留 `\.` 转义点，如 `3\.6`）。
+// 确定性回贴腿只许用本函数的结果回填——理由见 headingNumberToken 注释的致命交叉段。
+func HeadingNumberRaw(line string) string {
+	raw, _ := headingNumberToken(line)
+	return raw
+}
+
+// IsHeadingLine 判断一行是不是 Markdown 标题行（含 `**` 或以 `#` 开头）。
+// 供回贴腿判定「译行是标题、回贴位置确定」；与 headingNumber 的守卫同源，不分语言。
+func IsHeadingLine(line string) bool { return isHeadingLine(line) }
+
+// headingNumber 包内旧调用点（heading_number_gate_test / missingHeadingNumbers）继续用归一形态。
+func headingNumber(line string) string {
+	return HeadingNumber(line)
+}
+
+// TranslationHasHeadingNumber 判译文 tr 是否含源章节编号 n（导出薄封装）。
+// ★ 必须先做与 missingHeadingNumbers 逐字相同的归一 `Replacer("*","","\\","")` 再委托
+// containsHeadingNumber：实测 naive `contains("**3\\.6 X**","3.6")=false`，剥 `*` 与 `\` 后
+// 才 true；否则回贴腿会对**已带编号**的行重复回贴。归一现已收进 containsHeadingNumber 本体，
+// 本封装与 missingHeadingNumbers 都走那把尺子，不在此重复一遍。
+func TranslationHasHeadingNumber(tr, n string) bool { return containsHeadingNumber(tr, n) }
+
+// HeadingNumbersBlocked 判断报告里是否还有未消化的章节编号阻断（STR-03 的 P0）。
+// 与 EnumerationBlocked 同形：把「哪一类算可修」收在 translationqa，调用方不硬编码 "STR-03"。
+func HeadingNumbersBlocked(r *Report) bool {
+	if r == nil {
+		return false
+	}
+	for _, h := range r.Hits {
+		if h.ID == idSTR03 && h.Severity == "P0" {
+			return true
+		}
+	}
+	return false
 }
 
 // ★ 2026-12-04 C2：circledMultiSet / sameMultiSet / sortedKeys 已删除。
@@ -1482,11 +1533,12 @@ func missingHeadingNumbers(source, translation string) []HeadingNumberMiss {
 			}
 		}
 	}
-	// 剥掉 Markdown 粗体/斜体标记与转义后再做字面检索：译文可能写成 `**3.7**` 或 `3\.7`。
-	tr := strings.NewReplacer("*", "", "\\", "").Replace(translation)
+	// ★ 2026-12-17 EE8 B2：剥标记归一只在 containsHeadingNumber 本体做一次——
+	// missingHeadingNumbers 与导出的 TranslationHasHeadingNumber 共用同一把尺子，
+	// 不在调用点各剥一遍（两把尺子迟早分叉）。
 	out := make([]HeadingNumberMiss, 0, len(srcSet))
 	for n, meta := range srcSet {
-		if !containsHeadingNumber(tr, n) {
+		if !containsHeadingNumber(translation, n) {
 			out = append(out, HeadingNumberMiss{Line: meta.line, Number: n})
 		}
 	}
@@ -1498,7 +1550,12 @@ func missingHeadingNumbers(source, translation string) []HeadingNumberMiss {
 // containsHeadingNumber 判断 text 中是否出现章节编号 n（字面，带数字边界）。
 // 边界规则：编号左右紧邻的字符都不能是数字，避免 `3.7` 命中 `13.7`／`3.71`。
 // 点号不作左边界限制（`3.7.1` 这类子编号文本里出现父编号属正常阅读形态）。
+//
+// ★ 2026-12-17 EE8 B2：剥 Markdown 粗体/斜体标记与转义点的归一**收在本体唯一一次**——
+// 译文可能写成 `**3.7**` 或 `3\.7`，归一后才能命中。missingHeadingNumbers 与导出的
+// TranslationHasHeadingNumber 都调本函数（不再各自剥一遍），保证两把尺子永远同源。
 func containsHeadingNumber(text, n string) bool {
+	text = strings.NewReplacer("*", "", "\\", "").Replace(text)
 	if n == "" || text == "" {
 		return false
 	}

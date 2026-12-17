@@ -835,6 +835,50 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 					docGateTouched = true
 				}
 			}
+			// ★ 2026-12-17 工单 EE8 B2：章节编号 STR-03 的确定性回贴腿，与上面的枚举腿同构。
+			//   3.6 源文是合法转义标题、译文真丢了编号 ⇒ 纯字符串贴回源文自己的 raw token
+			//   （含 `\.`），不再整单拒；贴不回去的（译行不是标题）按原文交付并点名。
+			//   5.4 源文碎片由改法三归档 SA-FRAG，HeadingNumbersBlocked 不再读到它，本腿空转。
+			//   独立 kill-switch DOC_HEADING_REPAIR=0 ⇒ 本腿不跑，逐字节回到旧行为。
+			if docHeadingRepairEnabled() && translationqa.HeadingNumbersBlocked(docReport) {
+				fixedLines, n, bad := repairHeadingNumbers(orderedSrc, orderedTr)
+				changed := false
+				fixedAt := make([]int, 0, n)
+				for i := 0; i < len(fixedLines) && i < len(orderedTr); i++ {
+					if fixedLines[i] == orderedTr[i] {
+						continue
+					}
+					orderedTr[i] = fixedLines[i]
+					m[orderedSrc[i]] = fixedLines[i]
+					fixedAt = append(fixedAt, i+1)
+					changed = true
+				}
+				if n > 0 {
+					// 客户面只说人话（段号 + 发生了什么），内部检查码只进日志。
+					warnings = append(warnings, fmt.Sprintf("%s 章节编号已回贴 %d 处（第 %s 段）",
+						langLabel(lc), n, joinInts(fixedAt)))
+				}
+				for _, i := range bad {
+					// 回退行按原文交付并计入未译出清单（G1 事实句与文末点名同源）。
+					orderedTr[i] = orderedSrc[i]
+					m[orderedSrc[i]] = orderedSrc[i]
+					markDeliveredAsSource(i)
+					if ackOn {
+						ack[i+1] = true // 与枚举回退同形：按原文保留的决定不再被同一门禁二次判
+					}
+					if fallback != nil {
+						fallback.Counts[lc]++
+						fallback.Segments[lc] = append(fallback.Segments[lc], orderedSrc[i])
+					}
+					changed = true
+					warnings = append(warnings, fmt.Sprintf(
+						"%s 第 %d 段章节编号缺失且无法自动回贴，已按原文保留", langLabel(lc), i+1))
+				}
+				if changed {
+					docReport = translationqa.RunDocumentAckWithClaims(ctx, strings.Join(orderedSrc, "\n"), strings.Join(orderedTr, "\n"), docGateProductText(ctx, lc, orderedSrc, orderedTr), lc, ack, translationqa.BrandPolicyFromCtx(ctx), e.NumberClaims)
+					docGateTouched = true
+				}
+			}
 			// ★ 2026-12-08 ②：P0 定点重译 + 兜底。总闸同时管住两条腿：
 			//   nil hooks（含 &Engine{} 单测）/ DOC_GATE_RESCUE=0 / ctx 已取消 ⇒ 两条腿都不跑
 			//   （不含 C3 回退行的夹具，行为与改造前逐字节一致）；C3 写下的 ack 仍照常生效（③ 不依赖 ②）。
@@ -1429,6 +1473,17 @@ func (e *Engine) applySegmentGates(ctx context.Context, langTranslations map[str
 // `DOC_GATE_REPAIR=0|off|false` ⇒ 跳过修复与回退，退回旧的「整单阻断」行为。
 func docGateRepairEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_REPAIR"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// docHeadingRepairEnabled 章节编号确定性回贴腿的 kill-switch（默认开，工单 EE8 B2）。
+// `DOC_HEADING_REPAIR=0|off|false` ⇒ 该修复腿整体不跑，逐字节回到旧的"缺号即整单拒"。
+// 与 DOC_GATE_REPAIR 独立：那个总闸管枚举腿，本开关只管章节编号腿，便于单独反证。
+func docHeadingRepairEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_HEADING_REPAIR"))) {
 	case "0", "off", "false":
 		return false
 	}

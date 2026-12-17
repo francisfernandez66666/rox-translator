@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"translator/internal/gate"
+	"translator/internal/translationqa"
 )
 
 // repairEnumerationLines 对文档级枚举序号命中做**确定性**修复。
@@ -80,6 +81,58 @@ func repairEnumerationLines(srcLines, trLines []string) (out []string, fixed int
 			continue
 		}
 		out[i] = insertAfterLeadingDecorations(tr, strings.Join(add, "")+" ")
+		fixed++
+	}
+	return out, fixed, unfixable
+}
+
+// repairHeadingNumbers 对文档级 STR-03「章节编号缺失」做**确定性**回贴（工单 EE8 B2）。
+//
+// 与 repairEnumerationLines 同构：仅处理"源行有编号、译行是标题但编号被丢"这一种
+// 位置已知、可纯字符串补回的形态；补不回去的按原文交付并点名，不猜位置、不给空行。
+//
+// 参数 srcLines/trLines 必须按段一一对应（行数不等整段不修，那是 STR-01 的射程）。
+// 返回 out/fixed/unfixable（下标 0 基，对应 trLines）语义与 repairEnumerationLines 一致。
+//
+// 规则（每条都有对应单测，含致命交叉锁）：
+//  1. 译行为空 ⇒ 不修不判（归未译出救援腿，避免原因码指错）；
+//  2. SourceFragmented(src) 为真 ⇒ 跳过（改法三已归档 SA-FRAG，不把畸形当合法编号）；
+//  3. 源行无编号 / 译行已带该编号 ⇒ 跳过（TranslationHasHeadingNumber 内部剥 `*` 与 `\`，
+//     已带 `**3\.6 X**` 也算带，绝不重复回贴）；
+//  4. 译行不是标题行 ⇒ unfixable（不能把编号插进正文行，位置不可知）；
+//  5. 回贴用 HeadingNumberRaw 的 **raw token**（含 `\.`），不是归一后的裸 3.6——
+//     贴裸编号会造出 FID-01 miss + SRC-02a extra 两条新 P0（详见 headingNumberToken 注释）。
+func repairHeadingNumbers(srcLines, trLines []string) (out []string, fixed int, unfixable []int) {
+	if len(srcLines) == 0 || len(srcLines) != len(trLines) {
+		return nil, 0, nil
+	}
+	out = make([]string, len(trLines))
+	copy(out, trLines)
+	for i := range srcLines {
+		src, tr := srcLines[i], trLines[i]
+		if strings.TrimSpace(tr) == "" {
+			continue // 规则 1：未译出，归救援腿
+		}
+		if translationqa.SourceFragmented(src) {
+			continue // 规则 2：畸形已归档，不当合法编号回贴
+		}
+		n := translationqa.HeadingNumber(src)
+		if n == "" {
+			continue // 源行不是带编号的标题
+		}
+		if translationqa.TranslationHasHeadingNumber(tr, n) {
+			continue // 规则 3：译行已带编号（含转义写法），不重复回贴
+		}
+		if !translationqa.IsHeadingLine(tr) {
+			unfixable = append(unfixable, i) // 规则 4：正文行不猜位置
+			continue
+		}
+		raw := translationqa.HeadingNumberRaw(src)
+		if raw == "" {
+			unfixable = append(unfixable, i) // 编号抽取两侧不一致 ⇒ 宁可按原文
+			continue
+		}
+		out[i] = insertAfterLeadingDecorations(tr, raw+" ") // 规则 5：贴 raw
 		fixed++
 	}
 	return out, fixed, unfixable

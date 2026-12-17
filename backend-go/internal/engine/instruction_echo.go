@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"translator/internal/config"
+	"translator/internal/domain"
 	"translator/internal/gate"
 	"translator/internal/llm"
 	"translator/internal/numberclaim"
@@ -96,6 +97,33 @@ func sourceHasEchoTopic(src string) bool {
 		}
 	}
 	return false
+}
+
+// promptNoteEchoCorpusEnabled 采纳侧"系统注入指令回显语料"开关（默认开，工单 EE8 A 条）。
+// `PROMPT_NOTE_ECHO_CORPUS=0|off|false` ⇒ 不追加 glossaryNote 骨架，逐字节回到旧语料。
+// 在调用点现读（不写 instructionCorpusCache）——缓存 key 只有 targetLang|uiLang，
+// 塞进缓存会让关档测试在缓存命中时失真。
+func promptNoteEchoCorpusEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PROMPT_NOTE_ECHO_CORPUS"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// glossaryNoteEchoSkeleton 用真正的构造函数 glossaryNote 生成"系统实际注入的指令骨架"语料，
+// 供采纳侧回显判据识别"模型把注入骨架整段回吐进正文"这一形态（工单 EE8 三条 DEL-01）。
+//
+// ★ 为什么只收这一个源：glossaryNote 是本单实证的泄漏源（engine.go 逐段腿 dynNotes 与
+// 批量腿 sysBatch 都注入它）；numberContractFromCtx / PromptConstraintsFromCtx /
+// BrandPromptConstraintFromCtx 都依赖 ctx，空 ctx 下返回空串，segmentTermExpectNote 需要实参，
+// 塞进来只会造出测试里恒空的假语料。将来若实证它们也回显，按同一形态各加一个纯骨架函数，
+// 不在这里空口扩展。
+// ★ 反过杀：只收固定句干（term 用一对占位词），不收 per-request 词表条目本身——
+// 正常译文里出现 "Lead" 这类词不得因此被判回显；靠 longestGramRun≥20 + diff≥0.20
+// 抓整段照抄（实测回吐段 run≈157，正常译文 run≈4）。
+func glossaryNoteEchoSkeleton() string {
+	return glossaryNote("system terminology", []domain.Term{{Src: "术语", Tgt: "term"}})
 }
 
 // instructionCorpus 取本目标语在「中文界面提示词 + 英文界面提示词」两套指令下的全文。
@@ -221,6 +249,12 @@ func isProseInstructionEchoWithNum(src, out, targetLang, uiLang string, numericO
 		return false
 	}
 	corpus := normalizeEchoText(instructionCorpus(targetLang, uiLang))
+	// ★ 2026-12-17 工单 EE8 A 条：把系统实际注入的 glossaryNote 骨架纳入回显语料，
+	// 让"指令骨架被整段回吐进正文"在采纳前 fileTranslationRejectReason 就被抓住，
+	// DEL-01 退为文档级兜底。开关在每次调用现读，关档逐字节回到旧语料。
+	if promptNoteEchoCorpusEnabled() {
+		corpus = normalizeEchoText(corpus + glossaryNoteEchoSkeleton())
+	}
 	outCov := gramCoverage(outN, corpus)
 	srcCov := gramCoverage(srcN, corpus)
 	// 源文本身就是讲翻译规范/货币规则：整段豁免（特征词组够不到的形态由这一条兜住）
