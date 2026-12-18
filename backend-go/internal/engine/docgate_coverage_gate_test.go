@@ -20,6 +20,9 @@
 package engine
 
 import (
+	"context"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -226,5 +229,91 @@ func TestDocCoverageIdentityOnlyNoFactLine(t *testing.T) {
 	joined := strings.Join(ws, "\n")
 	if strings.Contains(joined, "段未译出（原因") {
 		t.Fatalf("identity 段不是未译出，不许进事实句：\n%s", joined)
+	}
+}
+
+// ===== ★ 2026-12-18 工单168 C线：事实句 cause 纳入质量类原因 =====
+
+// TestCoverageCauseFromQualityLedger 质量类成因（cjk_skeleton）×7 在账本里，
+// review 腿只报 1 次 rate_limited ⇒ 事实句必须说"模型未返回可用译文"，
+// 不许再说"上游限流"（旧版 failCount.dominant() 只认 review 档，恒说限流）。
+func TestCoverageCauseFromQualityLedger(t *testing.T) {
+	ctx := withUntranslatedCauses(context.Background())
+	for i := 0; i < 7; i++ {
+		noteUntranslatedCause(ctx, "he", "质量拒收段"+strconv.Itoa(i),
+			untranslatedRejectCause("cjk_skeleton"))
+	}
+	got := dominantUntranslatedCause(ctx, "he")
+	if got != reviewEmpty {
+		t.Fatalf("质量账主因应为 %q（模型未返回可用译文），实得 %q", reviewEmpty, got)
+	}
+	fact := docCoverageFactLine(map[string]docCoverage{
+		"he": {Total: 271, Translated: 264, Empty: 7, Cause: got},
+	})
+	if !strings.Contains(fact, "模型未返回可用译文") || strings.Contains(fact, "上游限流") {
+		t.Fatalf("质量账压过 review 限流计数后事实句不得再说上游限流，实得 %q", fact)
+	}
+	// 接线锁：C1 唯一读点必须在 gates.go 里真实存在（纯函数自救不了读点被摘）。
+	src, err := os.ReadFile("gates.go")
+	if err != nil {
+		t.Fatalf("读 gates.go 失败：%v", err)
+	}
+	const anchor = `if cause := dominantUntranslatedCause(ctx, lc); cause != "" {`
+	if n := strings.Count(string(src), anchor); n != 1 {
+		t.Fatalf("C1 读点应恰好 1 处，实得 %d 处", n)
+	}
+}
+
+// TestCoverageCauseFallsBackToReviewCounter 账本空 / UNTRANSLATED_CAUSE=0 时
+// 必须逐字节回落到原 failCount 口径（仍可说"上游限流"）。
+func TestCoverageCauseFallsBackToReviewCounter(t *testing.T) {
+	if got := dominantUntranslatedCause(context.Background(), "he"); got != "" {
+		t.Fatalf("无账本时主因必须为空串，实得 %q", got)
+	}
+	ctx := withUntranslatedCauses(context.Background())
+	noteUntranslatedCause(ctx, "he", "一段", untranslatedRejectCause("cjk_skeleton"))
+	t.Setenv("UNTRANSLATED_CAUSE", "0")
+	if got := dominantUntranslatedCause(ctx, "he"); got != "" {
+		t.Fatalf("关档时账本不装，主因必须为空串，实得 %q", got)
+	}
+	failCount := newDocFailureCounter()
+	failCount.note(reviewRateLimited)
+	fact := docCoverageFactLine(map[string]docCoverage{
+		"he": {Total: 10, Translated: 9, Empty: 1, Cause: failCount.dominant()},
+	})
+	if !strings.Contains(fact, "上游限流") {
+		t.Fatalf("回落档应仍走 failCount.dominant()，实得 %q", fact)
+	}
+}
+
+// TestCoverageCauseLangScoped 账本键含语种（causeSlot），按语种统计不串档：
+// en 10 条截断、he 1 条骨架 ⇒ he 事实句取 he 自己的主因。
+func TestCoverageCauseLangScoped(t *testing.T) {
+	ctx := withUntranslatedCauses(context.Background())
+	for i := 0; i < 10; i++ {
+		noteUntranslatedCause(ctx, "en", "en段"+strconv.Itoa(i),
+			untranslatedRejectCause("length_explosion"))
+	}
+	noteUntranslatedCause(ctx, "he", "he段", untranslatedRejectCause("cjk_skeleton"))
+	if got := dominantUntranslatedCause(ctx, "en"); got != reviewTruncated {
+		t.Fatalf("en 主因应为截断，实得 %q", got)
+	}
+	if got := dominantUntranslatedCause(ctx, "he"); got != reviewEmpty {
+		t.Fatalf("he 主因应为空产出（骨架），实得 %q", got)
+	}
+	if got := dominantUntranslatedCause(ctx, "fr"); got != "" {
+		t.Fatalf("没有落账的语种必须返回空串，实得 %q", got)
+	}
+}
+
+// TestCoverageCauseTieBreakStable 同票按 sort.Strings 的固定次序，50 次调用读数一致。
+func TestCoverageCauseTieBreakStable(t *testing.T) {
+	ctx := withUntranslatedCauses(context.Background())
+	noteUntranslatedCause(ctx, "he", "骨架段", untranslatedRejectCause("cjk_skeleton"))
+	noteUntranslatedCause(ctx, "he", "截断段", untranslatedRejectCause("length_explosion"))
+	for i := 0; i < 50; i++ {
+		if got := dominantUntranslatedCause(ctx, "he"); got != reviewEmpty {
+			t.Fatalf("第 %d 次读数漂移：同票应稳定取 %q，实得 %q", i+1, reviewEmpty, got)
+		}
 	}
 }

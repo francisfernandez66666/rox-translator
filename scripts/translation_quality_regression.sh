@@ -245,6 +245,14 @@ run "12-17:EE8-B1碎片形态归档" ./internal/translationqa/ -run 'TestSourceF
 run "12-17:EE8-B2编号回贴腿" ./internal/engine/ -run 'TestRepairHeadingNumbers|TestApplySegmentGatesHeading'
 run "12-17:EE8-B2编号断言对照" ./internal/translationqa/ -run 'TestHeadingNumber|TestSTR03|TestPureNumber'
 
+# ★ 2026-12-18 工单 T202612180841352IA（id=168）三线：
+#   C 事实句 cause 纳入质量类成因账（不再把质量拒收说成"上游限流"）；
+#   A 整篇 TERM-03 按 ack 行过滤（未译段按原文保留不再二次判死）；
+#   B DocP0 品牌候选跳过无关术语硬约束（主解除点）+ 混合目标仍求全 + BrandUsable 复核。
+run "12-18:C线归因纳入质量账" ./internal/engine/ -run 'TestCoverageCause'
+run "12-18:A线整篇TERM03-ACK" ./internal/translationqa/ -run 'TestTerm03Ack|TestBrandTermAcked'
+run "12-18:B线品牌候选定向校验" ./internal/engine/ -run 'TestDocGateOnlyBrandP0|TestTerm03OnlyTargetNotKilled|TestMixedTermTargetStillRejected|TestBrandUsableStillGuards'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

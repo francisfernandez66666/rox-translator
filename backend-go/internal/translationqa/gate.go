@@ -333,8 +333,10 @@ func RunDocumentWithPolicy(source, translation, lang string, p BrandPolicy) *Rep
 //  1. 只跳过行级项：STR-02 / STR-04 / STR-05 / FID-01..05 / DEL-01 / DEL-02 / TERM-01 /
 //     SRC-01 / SRC-02a 的行内判定（这些 Hit 的 Line 就是该行；SRC-01/DEL-02/标题保真都在
 //     主循环里由 checkSourceAnomalies / checkTitleFidelity 产出）；
-//  2. 整篇项不变：TERM-02 汇总、TERM-03/04/05、STR-03、SRC-02a 的整篇 URL/专名腿、
+//  2. 整篇项基本不变：TERM-02 汇总、TERM-04/05、STR-03、SRC-02a 的整篇 URL/专名腿、
 //     FID-06 一律照跑 —— 它们不是"某一行的事"，ack 一行不能把它们带走；
+//     例外（★ 2026-12-18 工单168）：TERM-03 新增"品牌词所在全部源行都已 ack"的过滤，
+//     未译出段按原文保留时品牌词带不进译文属"没译"非"译错"，不得整篇判死（同 DOC_GATE_OVERALL_ACK 开关）；
 //  3. STR-01 行对齐不变：ack 不参与行数比较，行数不齐照旧 P0。
 //
 // ack 的键是**源文行号（1 基）**，与 orderedSrc 的 1 基下标同源。
@@ -622,6 +624,12 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 	// 源文里 `ROX  LEAD-AI` 这类多空格写法按空白折叠后匹配，避免误判“源文没有、译文有”。
 	for _, b := range p.For(source, lang) {
 		if b.Canonical == "" || containsLoose(translation, b.Canonical) {
+			continue
+		}
+		// ★ 2026-12-18 工单168：整篇品牌断言按 ack 行过滤——未译出段按原文保留时，
+		//   源文里的品牌词当然带不进译文；这条不是"译错"，是"没译"，不得由整篇 TERM-03 判死。
+		//   与 STR-03/SRC-02a 的 ack 覆盖同一开关、同一 1 基口径。
+		if docGateOverallAckEnabled() && brandTermAcked(srcLines, b.Source, ack) {
 			continue
 		}
 		r.Hits = append(r.Hits, Hit{ID: idTERM03, Class: "TRANS", Line: 0, Severity: "P0",
@@ -1088,13 +1096,34 @@ func appendRegistrySourceIssue(r *Report, matchKind string, line int) {
 }
 
 // docGateOverallAckEnabled 整篇断言 ack 覆盖开关（默认开）。
-// `DOC_GATE_OVERALL_ACK=0` ⇒ STR-03/SRC-02a 整篇断言不再按 ack 行跳过（回到只跳行级项的旧行为）。
+// `DOC_GATE_OVERALL_ACK=0` ⇒ STR-03/SRC-02a/TERM-03 整篇断言不再按 ack 行跳过（回到只跳行级项的旧行为）。
 func docGateOverallAckEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_GATE_OVERALL_ACK"))) {
 	case "0", "off", "false":
 		return false
 	}
 	return true
+}
+
+// brandTermAcked 源文里出现该品牌名的**所有行**是否都已 ack（按原文保留）。
+// 只有"全部命中行都被 ack"才让整篇 TERM-03 闭嘴——若还有一行没 ack 却缺 canonical，
+// 那一行就是真译错，必须继续报。空命中返回 false，保持旧行为。
+// 匹配语义与 TERM-03 / BrandPolicy.For 共用 containsLoose，不另写归一规则。
+func brandTermAcked(srcLines []string, name string, ack map[int]bool) bool {
+	if strings.TrimSpace(name) == "" || len(ack) == 0 {
+		return false
+	}
+	seen := 0
+	for i, line := range srcLines {
+		if !containsLoose(line, name) {
+			continue
+		}
+		seen++
+		if !ack[i+1] {
+			return false // 只要有一行未 ack ⇒ 真缺品牌，整篇仍报
+		}
+	}
+	return seen > 0
 }
 
 // checkTitleFidelityLegacy 是 DOC_TITLE_FIDELITY_LANG=0 的逐字回退分支（原函数原样保留）。

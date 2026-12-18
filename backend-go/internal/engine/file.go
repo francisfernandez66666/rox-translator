@@ -939,6 +939,23 @@ func termRescueEnabled() bool {
 	return true
 }
 
+// docGateOnlyBrandP0 当前救援目标只因"整篇品牌专名"(TERM-03) 入选时为真。
+// ★ 工单168 B线：判据只取 tg.p0IDs（DocP0 目标填写）；零 DocP0 标记的历史夹具
+// 逐字节不变（docGate=false ⇒ false）。同段另有 TERM-01/FID-01 等命中时返回 false，
+// 整段术语硬约束照旧求全——不放宽真译错。
+// 候选的品牌写法仍由 gates.go 采纳前的 translationqa.BrandUsable 把关（与 TERM-03 同源）。
+func docGateOnlyBrandP0(tg ctxRetryTarget) bool {
+	if !tg.docGate || len(tg.p0IDs) == 0 {
+		return false
+	}
+	for _, id := range tg.p0IDs {
+		if id != "TERM-03" {
+			return false
+		}
+	}
+	return true
+}
+
 // formatNumberExpectations 把 gate 的换算结果拼成提示词里的短句。
 // 最多 6 条：长表格一格里可能挤着十几个数，全列出来会把提示词撑到盖过待译内容
 // （同 buildSegmentContext 的限长理由）；超出部分不提示也不会更坏——判据仍照旧判。
@@ -1259,7 +1276,12 @@ func (e *Engine) retranslateWithContextTargets(ctx context.Context, lc string, t
 		// ★ 工单150 C1：救援采纳层独立术语条款（不改全局 fileTranslationRejectReason 语义）。
 		// 只拦 TERM-01 黑名单级硬约束：候选缺 canonical/alias 即拒绝，记独立原因码；
 		// 判据与门禁/提示词同源（translationqa.TermP0Violation → TermFollows），关档消失。
-		if termRescueEnabled() {
+		// ★ 2026-12-18 工单168 B线：DocP0 目标若只因"整篇品牌专名"(TERM-03) 入选，
+		//   跳过整段术语硬约束——否则同段另一个术语（如 评分模型）会把已经写对品牌的候选
+		//   整条丢弃，两个 P0 一个都修不掉。候选的品牌正确性仍由采纳前 BrandUsable 同源复核，
+		//   同段若另有 TERM-01 命中则 p0IDs 含 TERM-01，谓词为 false，整段硬约束照跑。
+		termCheck := termRescueEnabled() && !(docGateOnlyBrandP0(tg))
+		if termCheck {
 			if termReject := translationqa.TermP0Violation(tg.text, v, lc); termReject != "" {
 				// ★ 工单150 B2：降级档（复核不可用、弱模型产物）先走确定性术语回填——
 				// 只用 mode=auto 的唯一正确解规则做字面替换（Repair 的 auto 分支），不改 mode=context

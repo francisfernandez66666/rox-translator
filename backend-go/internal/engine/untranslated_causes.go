@@ -176,6 +176,72 @@ func applyUntranslatedCauses(ctx context.Context, lc string, items []fileproc.Un
 	return items
 }
 
+// untranslatedCauseReviewLabel 把成因账里的机器码归一到 docCoverageCauseLabel 认识的既有档位。
+// ★ 2026-12-18 工单168 C线：不新增对外 cause 字面量——质量类 reason（cjk_skeleton /
+// instruction_echo / foreignScriptInTarget / 长度爆炸 / 救援止损）此前根本进不了
+// docFailureCounter.dominant() 的枚举，导致明明是质量拒收却对外说"上游限流"。
+// 这里只做"机器码 → 既有三档"的映射，文案与档位契约零改动。未列出的码返回空串
+// （不参与投票），例如 doc_gate_reject / number_guard_reject 有各自独立的对外话术。
+func untranslatedCauseReviewLabel(cause string) string {
+	switch cause {
+	case causeUpstreamNoOutput,
+		causeRejectPrefix + "cjk_skeleton",
+		causeRejectPrefix + "IsSkeletonForLang",
+		causeRejectPrefix + "instruction_echo",
+		causeRejectPrefix + "foreignScriptInTarget":
+		return reviewEmpty
+	case causeLengthExplosion, causeRejectPrefix + "hasLongTextExpansion":
+		return reviewTruncated
+	case causeRetryExhausted, causeLedgerExhausted, causeBudgetStop,
+		causeRejectPrefix + "ctx_retry_not_improved":
+		return reviewBudgetDead
+	}
+	return ""
+}
+
+// dominantUntranslatedCause 从本单未译出成因账里挑一个客户可读的 cause 档（工单168 C2）。
+//
+// 账本是请求级、键为 `语种\x00源段`，这里只数当前语种（多语种并发不串档），
+// 再把每条成因归一到 reviewEmpty/reviewTruncated/reviewBudgetDead 三档投票。
+// 同票按档位字符串排序取第一个（sort.Strings 稳定），与 docFailureCounter.dominant()
+// 的"固定次序可复算"同口径。账本空/关档/无可用档位 ⇒ 返回空串由调用方回落 failCount。
+func dominantUntranslatedCause(ctx context.Context, lc string) string {
+	if ctx == nil || !untranslatedCauseEnabled() {
+		return ""
+	}
+	ledger, _ := ctx.Value(untranslatedCauseKey{}).(*untranslatedCauseLedger)
+	if ledger == nil {
+		return ""
+	}
+	prefix := lc + "\x00"
+	counts := map[string]int{}
+	ledger.mu.Lock()
+	for key, cause := range ledger.causes {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if label := untranslatedCauseReviewLabel(cause); label != "" {
+			counts[label]++
+		}
+	}
+	ledger.mu.Unlock()
+	if len(counts) == 0 {
+		return ""
+	}
+	labels := make([]string, 0, len(counts))
+	for label := range counts {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	best, bestN := "", 0
+	for _, label := range labels {
+		if n := counts[label]; n > bestN {
+			best, bestN = label, n
+		}
+	}
+	return best
+}
+
 // reportUntranslatedCauses 交付前打一条成因分布汇总（只记码与计数，不记原文）。
 func reportUntranslatedCauses(ctx context.Context, lc string) {
 	counts := untranslatedCauseCounts(ctx)

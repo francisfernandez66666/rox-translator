@@ -1075,7 +1075,15 @@ func (e *Engine) applySegmentGatesDetailedRetry(ctx context.Context, langTransla
 			//   事实句整条不出现（字节级回滚）。
 			if covOn {
 				c := coverage[lc]
-				c.Cause = failCount.dominant()
+				// ★ 2026-12-18 工单168 C线：优先取本单未译出成因账的主因（含质量类 reason）。
+				//   旧版只看 review 腿的 failCount，cjk_skeleton 等质量码进不了 dominant()
+				//   的枚举 ⇒ 真有 429 时恒报"上游限流"，与段级失败账矛盾。
+				//   账本空 / UNTRANSLATED_CAUSE=0 ⇒ 逐字节回落到原 failCount 口径。
+				if cause := dominantUntranslatedCause(ctx, lc); cause != "" {
+					c.Cause = cause
+				} else {
+					c.Cause = failCount.dominant()
+				}
 				coverage[lc] = c
 			}
 		}
