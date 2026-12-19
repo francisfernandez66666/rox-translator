@@ -234,7 +234,9 @@ func untranslatedNotesFromSegments(texts []string, tr map[string]string, lineMap
 		item := fileproc.UntranslatedItem{
 			Line:   i + 1,
 			Source: src,
-			Reason: "模型多轮补译后仍无可用输出，已按原文交付（成因见工单质量提示：上游未返回／输出被截断）",
+			// ★ 2026-12-19 E2N：成因原话与前缀同源（共用 fileproc.UntranslatedCausePhrase），
+			// 杜绝「【批量解析漏槽】…上游未返回」自相矛盾；关档时逐字回退 legacy 文案。
+			Reason: untranslatedReasonFor(causeIfEnabled(causeUpstreamNoOutput)),
 			Unit:   "段",
 			Cause:  causeIfEnabled(causeUpstreamNoOutput), // 默认档；notesFor 会用本单账本里的真因覆盖
 		}

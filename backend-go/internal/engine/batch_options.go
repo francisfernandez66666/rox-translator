@@ -19,6 +19,7 @@ package engine
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"strings"
 
 	"translator/internal/domain"
@@ -31,6 +32,22 @@ import (
 // ——那时逐段兜底腿（`singleLang` 自带截断重拨）本来就会接手，多一层二分只是多付管理成本。
 // 调用上界＝1+2+4 个块，叶子再各重拨一次 ⇒ 每个原始块最坏 11 枪，仍受批量并发闸约束。
 const batchSplitMaxDepth = 2
+
+// batchGapRetryMaxRounds 漏槽补拨的轮次上限（★ 2026-12-19 工单 E2N）。
+// 取 1 的理由：首拨解析率 ≥90% 的块只漏个别槽，补一轮足够；多轮只会放大调用量
+// （一个持续漏槽的块最多再烧一轮），而真正的格式漂移已由 batchSplitMaxDepth 的
+// 二分与 bs=5 二次收编接手。显式常量供 C4 断言与 M0586 变异钉死，防止被悄悄改成多轮。
+const batchGapRetryMaxRounds = 1
+
+// batchGapRetryEnabled 读 BATCH_GAP_RETRY（默认 on；0/off/false 关掉整段补拨，逐字节回退）。
+// 纯 env 形态，与 batchNumericTagAliasEnabled / untranslatedCauseEnabled 同口径。
+func batchGapRetryEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BATCH_GAP_RETRY"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
 
 // BatchOptions 批量腿的可选上下文。
 type BatchOptions struct {

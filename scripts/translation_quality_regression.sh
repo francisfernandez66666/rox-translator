@@ -253,6 +253,16 @@ run "12-18:C线归因纳入质量账" ./internal/engine/ -run 'TestCoverageCause
 run "12-18:A线整篇TERM03-ACK" ./internal/translationqa/ -run 'TestTerm03Ack|TestBrandTermAcked'
 run "12-18:B线品牌候选定向校验" ./internal/engine/ -run 'TestDocGateOnlyBrandP0|TestTerm03OnlyTargetNotKilled|TestMixedTermTargetStillRejected|TestBrandUsableStillGuards'
 
+# ★ 2026-12-19 工单 T20261219173702E2N（译文保真与归因同源）A–D 六腿：
+#   A 附录文案与 Cause 同源（含关档回退）/ B 批量数字标签别名与 STR-05 结构判据 /
+#   C 高解析率块漏槽补一次整批重试 / D 话语开头 P1 观测（不阻断）。
+run "12-19:A线附录文案同源" ./internal/engine/ -run 'TestUntranslatedReason|TestUntranslatedLastCauseWins|TestUntranslatedCauseWiringAnchors'
+run "12-19:A线文案单一尺" ./internal/fileproc/ -run 'TestUntranslatedPhraseSingleRuler'
+run "12-19:B线批量数字标签别名" ./internal/engine/ -run 'TestParseBatchOutputNumericAlias|TestStripNumericSlotTags|TestNumericSlotTagParity|TestStripNumericSlotTagsOnlyAtParseExit'
+run "12-19:B线数字标签门禁" ./internal/translationqa/ -run 'TestSTR05NumericSlotTagLeak'
+run "12-19:C线漏槽补拨" ./internal/engine/ -run 'TestBatchGapRetry'
+run "12-19:D线话语前缀观测" ./internal/translationqa/ -run 'TestDiscoursePreface|TestConfigAndRegressionsLoaded'
+
 echo "============================================================"
 echo "PASS=$PASS FAIL=$FAILN"
 if [ "$FAILN" -eq 0 ]; then

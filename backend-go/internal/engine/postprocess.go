@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -587,6 +588,74 @@ func stripLangNameSections(text, langCode string) string {
 // 残留：<only>•••</only> ×128、<target>#></target>、<target language>1></target language>、
 // <tt>The content</tt>、孤立 </t> —— 全部是 ASCII 标签，StripChineseInNonZh 删不掉。
 //
+// ===== 批量解析的数字槽位标签（★ 2026-12-19 工单 E2N）=====
+//
+// 批量腿用 <sN>…</sN> 作槽位契约，模型偶尔写成 <1>…</1> 或嵌套 <s1><1>…</1></s1>。
+// 前者整槽漏解析、后者把 <1> 带进交付表头。本函数只从 parseBatchOutput 的出口调用，
+// 不进 PostProcessTranslation 全局清洗链——通用清洗会把合法 HTML/代码样例一并拆没。
+//
+// batchNumericTagAliasEnabled 读 BATCH_NUMERIC_TAG_ALIAS（默认 on；0/off/false 逐字回退）。
+// 开关同时管解析别名（engine.go parseBatchOutput 的扫描入口）与这里的剥离，
+// 关档时两者一起回到旧行为，保证可字节级回退。
+func batchNumericTagAliasEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BATCH_NUMERIC_TAG_ALIAS"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// stripNumericSlotTags 剥掉成对的纯数字伪标签（<1>x</1>），保留标签体。
+// Go RE2 无反向引用，故手工扫描。只剥同时满足四条的标签：
+// ① 标签名纯数字 1..999；② 开闭同名；③ 标签体不含 '<'；④ 标签体长度 ≤900 rune。
+// ③④ 与 translationqa 侧 numericSlotTagRe 的 [^<>]{0,900} 严格同源（B5 parity 锁钉死）。
+// <br>/<s1>/"a < 1"/<1>x</2>/超长体 一律原样保留。幂等。
+func stripNumericSlotTags(text string) string {
+	if !batchNumericTagAliasEnabled() {
+		return text
+	}
+	var sb strings.Builder
+	pos := 0
+	for pos < len(text) {
+		open := strings.Index(text[pos:], "<")
+		if open < 0 {
+			sb.WriteString(text[pos:])
+			break
+		}
+		open += pos
+		end := strings.Index(text[open:], ">")
+		if end < 0 {
+			sb.WriteString(text[pos:])
+			break
+		}
+		end += open
+		name := text[open+1 : end]
+		n, err := strconv.Atoi(name)
+		if err != nil || n < 1 || n > 999 {
+			sb.WriteString(text[pos : end+1])
+			pos = end + 1
+			continue
+		}
+		closeTag := "</" + name + ">"
+		ci := strings.Index(text[end+1:], closeTag)
+		if ci < 0 {
+			sb.WriteString(text[pos : end+1])
+			pos = end + 1
+			continue
+		}
+		inner := text[end+1 : ci+end+1]
+		if strings.Contains(inner, "<") || len([]rune(inner)) > 900 {
+			sb.WriteString(text[pos : end+1])
+			pos = end + 1
+			continue
+		}
+		// 剥标签但保留标签体（inner）——漏写 inner 会把 <1>x</1> 剥成空串。
+		sb.WriteString(inner)
+		pos = ci + end + 1 + len(closeTag)
+	}
+	return sb.String()
+}
+
 // pseudoTagName 可拆词元的**白名单**（而非「见到尖括号标签就拆」的通用清洗）：
 // 只收 prompt 契约里可能被模型回显成标签的词元。译文中合法出现的 HTML/XML 样例
 // （<div class="x">、<b>、SDK 文档片段）必须原样交付，通用标签清洗会把它们一并拆没，

@@ -1,6 +1,9 @@
 // ============ untranslated_causes_test.go · 未译出成因落账的机械锁（2026-12-17）============
 // 钉住 E 条：请求级 ctx 载体（键含语种、并发安全）、开关回退、拒因映射、
 // 以及"门禁拒收不能被上游软成因覆盖"的合并规则。
+//
+// ★ 2026-12-19（工单 E2N）追加：A1 Reason 与 Cause 同源（前缀与成因原话共用短语表）、
+// A2 关档逐字回退、A5 首因/终因分列（lastCauses 后写覆盖，只进日志 last=）。
 // ============================================
 package engine
 
@@ -115,6 +118,11 @@ func TestUntranslatedCauseWiringAnchors(t *testing.T) {
 			"硬闸拒因落账锚点丢失：吐了却被判据拒的段又会被写成上游未返回"},
 		{"engine.go", "noteUntranslatedCause(ctx, targetLang, texts[idx[i]], causeBatchParseGap)",
 			"批量解析漏槽标记锚点丢失：漏编号的段无法与上游断区分"},
+		// ★ 2026-12-19 E2N：同源化 Reasons 与终因日志的调用锚点。
+		{"untranslated_causes.go", "items[i].Reason = untranslatedReasonFor(c)",
+			"成因原话同源化锚点丢失：前缀与 Reason 又会自相矛盾"},
+		{"untranslated_causes.go", "\"last\", causeCountsParts(untranslatedLastCauseCounts(ctx))",
+			"终因日志锚点丢失：41 条首因又会被误读成终因"},
 	}
 	for _, c := range cases {
 		b, err := os.ReadFile(c.file)
@@ -166,5 +174,81 @@ func TestUntranslatedCauseMappings(t *testing.T) {
 		if got := untranslatedRejectCause(c.reason); got != c.want {
 			t.Errorf("拒收码 %q ⇒ %q，期望 %q", c.reason, got, c.want)
 		}
+	}
+}
+
+// TestUntranslatedReasonFollowsCause A1（工单 E2N）：成因原话与前缀同源。
+// 9 个 case / 10 个码的短语逐字取自 fileproc.UntranslatedCausePhrase；
+// batch_parse_gap 的 Reason 不得再说"上游未返回"；upstream_no_output 逐字回退 legacy。
+func TestUntranslatedReasonFollowsCause(t *testing.T) {
+	if got := untranslatedReasonFor(""); got != legacyUntranslatedReason {
+		t.Errorf("空档应逐字回退 legacy，实得 %q", got)
+	}
+	if got := untranslatedReasonFor(causeUpstreamNoOutput); got != legacyUntranslatedReason {
+		t.Errorf("upstream_no_output 应与 legacy 逐字相等，实得 %q", got)
+	}
+	cases := []struct {
+		cause, phrase string
+	}{
+		{causeDocGateReject, "门禁拒收"},
+		{causeUpstreamEarlyStop, "上游早停"},
+		{causeRetryExhausted, "补译耗尽"},
+		{causeLengthExplosion, "输出截断"},
+		{"reject_length_explosion", "输出截断"},
+		{causeNumberGuardReject, "数字守卫拒收"},
+		{causeBatchParseGap, "批量解析漏槽"},
+		{causeLedgerExhausted, "救援账本耗尽"},
+		{causeBudgetStop, "预算止损"},
+		{"reject_cjk_skeleton", "译文被拒收"},
+	}
+	for _, c := range cases {
+		got := untranslatedReasonFor(c.cause)
+		if !strings.Contains(got, c.phrase) {
+			t.Errorf("成因 %q 的 Reason 应含短语 %q，实得 %q", c.cause, c.phrase, got)
+		}
+	}
+	gap := untranslatedReasonFor(causeBatchParseGap)
+	if strings.Contains(gap, "上游未返回／输出被截断") {
+		t.Errorf("批量解析漏槽的 Reason 不得再说上游未返回：%q", gap)
+	}
+	// 前缀与 Reason 里的短语同源：前缀恰是【短语】。
+	if label := fileproc.UntranslatedCausePhrase(causeBatchParseGap); label != "批量解析漏槽" {
+		t.Errorf("短语表被改动：批量解析漏槽档实得 %q", label)
+	}
+}
+
+// TestUntranslatedReasonKillSwitchRollback A2（工单 E2N）：UNTRANSLATED_CAUSE=0 逐字回退。
+func TestUntranslatedReasonKillSwitchRollback(t *testing.T) {
+	t.Setenv("UNTRANSLATED_CAUSE", "0")
+	if untranslatedCauseEnabled() {
+		t.Fatal("关档后 untranslatedCauseEnabled 应为 false")
+	}
+	if got := untranslatedReasonFor(causeIfEnabled(causeBatchParseGap)); got != legacyUntranslatedReason {
+		t.Errorf("关档后 Cause 空、Reason 应为 legacy，实得 %q", got)
+	}
+	if got := causeIfEnabled(causeBatchParseGap); got != "" {
+		t.Errorf("关档后 Cause 必须空，实得 %q", got)
+	}
+}
+
+// TestUntranslatedLastCauseWins A5（工单 E2N）：首因不变、终因后写覆盖。
+func TestUntranslatedLastCauseWins(t *testing.T) {
+	ctx := withUntranslatedCauses(context.Background())
+	noteUntranslatedCause(ctx, "en", "同一段", causeBatchParseGap)
+	noteUntranslatedCause(ctx, "en", "同一段", causeBudgetStop)
+	if got := untranslatedCauseOf(ctx, "en", "同一段"); got != causeBatchParseGap {
+		t.Errorf("首因应仍是批量解析漏槽，实得 %q", got)
+	}
+	last := untranslatedLastCauseCounts(ctx)
+	if last[causeBudgetStop] != 1 || last[causeBatchParseGap] != 0 {
+		t.Errorf("终因应只记 budget_stop:1，实得 %v", last)
+	}
+	// 关档两张表全空。
+	t.Setenv("UNTRANSLATED_CAUSE", "0")
+	if got := untranslatedCauseCounts(ctx); len(got) != 0 {
+		t.Errorf("关档首因表应空，实得 %v", got)
+	}
+	if got := untranslatedLastCauseCounts(ctx); len(got) != 0 {
+		t.Errorf("关档终因表应空，实得 %v", got)
 	}
 }

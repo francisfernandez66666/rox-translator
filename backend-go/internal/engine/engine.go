@@ -1763,9 +1763,10 @@ func magnitudeInstructionNote(source, uiLang string) string {
 // 同 F-15 先例：改指令内容会让 B4 缓存前缀换一次桶（等效一次冷启动，一次性成本可接受）。
 func purityInstructionNote(uiLang string) string {
 	if uiLang != "" && uiLang != "zh" && uiLang != "zh_hant" {
-		return " Do not reproduce the source text, and do not annotate original words in parentheses or in any other form."
+		// ★ 2026-12-19 E2N：补话语开头约束（模型自加 "Please note that…" 那类伪影）。
+		return " Do not reproduce the source text, and do not annotate original words in parentheses or in any other form. Do not add prefaces, discourse openers, or explanatory sentences that are not present in the source."
 	}
-	return "。不得复述原文，也不得以括号或其他任何形式在译文中附注原词。"
+	return "。不得复述原文，也不得以括号或其他任何形式在译文中附注原词。不得添加源文没有的开场白、提示性开头语或解释句。"
 }
 
 // currencyInstructionNote 货币保真指令尾注（按界面语言中英双语，与 translateInstruction 同口径）。
@@ -3410,6 +3411,13 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 	type poorRange struct{ idx []int }
 	var poor []poorRange
 	var poorMu sync.Mutex
+	// ★ 2026-12-19（工单 E2N）：记录每个块的首拨命中数，供 gap-retry 段补拨
+	// 「解析率 ≥90% 但仍漏槽」的块（这批过去直接进逐段兜底，没人整批救）。
+	type chunkHit struct {
+		idx []int
+		hit int
+	}
+	var chunkHits []chunkHit
 	for _, run := range runIdx {
 		for s0 := 0; s0 < len(run); s0 += bs {
 			e0 := s0 + bs
@@ -3428,11 +3436,13 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				hit := runChunk(idx, chunk, 0)
+				// ★ 2026-12-19 E2N：与 poor 同一把请求级锁记账，不碰保护 result 的 mu。
+				poorMu.Lock()
+				chunkHits = append(chunkHits, chunkHit{idx: idx, hit: hit})
 				if hit < len(chunk)*9/10 && len(chunk) > 5 {
-					poorMu.Lock()
 					poor = append(poor, poorRange{idx: idx})
-					poorMu.Unlock()
 				}
+				poorMu.Unlock()
 				// ★B3：本块译文快照随进度一并上报（此时本 goroutine 持有该块写权，读取安全）
 				snap := make([]string, len(idx))
 				for i, gi := range idx {
@@ -3479,6 +3489,36 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 		}
 	}
 	wg.Wait()
+
+	// ★ 2026-12-19（工单 E2N）：gap-retry——首拨解析率 ≥90% 的块若仍漏槽，
+	// 过去直接进逐段兜底没人整批救。这里只重拨漏掉的槽，最多 batchGapRetryMaxRounds 轮，
+	// 不递归、不进 poor 列表；关档 BATCH_GAP_RETRY=0 时整段跳过，逐字节回退旧行为。
+	if batchGapRetryEnabled() {
+		for round := 0; round < batchGapRetryMaxRounds; round++ {
+			for _, ch := range chunkHits {
+				// 只补「高解析率但仍漏槽」的块：hit>0 且 hit*10 ≥ len*9（交叉相乘避开
+				// 整数除法——len=1 时 len*9/10=0，会把 hit=0 的截断块误判成高解析率而多拨）。
+				// hit=0 的低解析率块归截断/二次收编，全中块无需补拨。
+				if ch.hit <= 0 || ch.hit >= len(ch.idx) || ch.hit*10 < len(ch.idx)*9 {
+					continue
+				}
+				miss := make([]int, 0, len(ch.idx)-ch.hit)
+				for _, gi := range ch.idx {
+					if strings.TrimSpace(result[gi]) == "" {
+						miss = append(miss, gi)
+					}
+				}
+				if len(miss) == 0 {
+					continue
+				}
+				sub := make([]string, len(miss))
+				for i, gi := range miss {
+					sub[i] = texts[gi]
+				}
+				runChunk(miss, sub, 0)
+			}
+		}
+	}
 
 	// 兜底：仍未译出的段——★ 有界并行逐段翻译（评审整改 R5，原实现纯串行，
 	// 一段百句文档会退化为上百次串行往返）
@@ -3529,14 +3569,29 @@ func (e *Engine) BatchTranslateMarkedOpts(ctx context.Context, texts []string, t
 // parseBatchOutput 解析批量翻译结果。返回与 n 等长的译文切片。
 // 方式1：手工配对 <sN>...</sN> 标记（Go 正则不支持反向引用，故手工扫描）；
 // 命中率 ≥ 9/10 即采用。否则方式2：按行解析 "1." / "[1]" / "1：" 等编号前缀。
+//
+// ★ 2026-12-19（工单 E2N）：方式1 同时认数字别名 <N>...</N>（模型偶尔把 <sN> 写成 <N>），
+// 并在**唯一出口** normalize 里剥掉嵌套的成对数字标签，杜绝 <1> 进入交付表头。
+// 关档 BATCH_NUMERIC_TAG_ALIAS=0 时扫描入口仍为 "<s"、normalize 空转，逐字节回退旧行为。
 func parseBatchOutput(content string, n int) []string {
 	out := make([]string, n)
-	// 方式1：<sN>...</sN>（手工配对，规避 Go 正则不支持反向引用）
+	// 唯一出口：三种返回都过这里，保证方式2 的译文也剥掉嵌套数字标签。
+	normalize := func(v []string) []string {
+		for i := range v {
+			v[i] = stripNumericSlotTags(v[i])
+		}
+		return v
+	}
+	// 方式1：<sN>...</sN> / <N>...</N>（手工配对，规避 Go 正则不支持反向引用）
 	content = strings.Replace(content, "\r\n", "\n", -1)
+	needle := "<"
+	if !batchNumericTagAliasEnabled() {
+		needle = "<s" // 关档回到旧扫描入口，保证逐字节回退
+	}
 	pos := 0
 	hit := 0
 	for pos < len(content) {
-		openStart := strings.Index(content[pos:], "<s")
+		openStart := strings.Index(content[pos:], needle)
 		if openStart < 0 {
 			break
 		}
@@ -3546,17 +3601,16 @@ func parseBatchOutput(content string, n int) []string {
 			break
 		}
 		openEnd += openStart
-		body := content[openStart+1 : openEnd]
-		if !strings.HasPrefix(body, "s") {
+		tag := content[openStart+1 : openEnd] // "s3" 或 "3"
+		num := strings.TrimPrefix(tag, "s")
+		idx, err := strconv.Atoi(num)
+		if err != nil || idx < 1 || idx > n {
 			pos = openEnd + 1
 			continue
 		}
-		idx := 0
-		if _, err := fmt.Sscanf(body[1:], "%d", &idx); err != nil || idx < 1 || idx > n {
-			pos = openEnd + 1
-			continue
-		}
-		closingEnd := strings.Index(content[openEnd+1:], "</s"+body[1:]+">")
+		// 开闭标签同形：<s3> 配 </s3>、<3> 配 </3>；开闭不同号一律不算命中。
+		closingTag := "</" + tag + ">"
+		closingEnd := strings.Index(content[openEnd+1:], closingTag)
 		if closingEnd < 0 {
 			pos = openEnd + 1
 			continue
@@ -3570,7 +3624,7 @@ func parseBatchOutput(content string, n int) []string {
 		pos = closingEnd + 1
 	}
 	if hit >= n*9/10 {
-		return out
+		return normalize(out)
 	}
 	// 方式2：按行 "1. xxx" / "[1] xxx" / "1：xxx"
 	lines := strings.Split(content, "\n")
@@ -3589,9 +3643,9 @@ func parseBatchOutput(content string, n int) []string {
 		}
 	}
 	if lineHit >= n*9/10 {
-		return out
+		return normalize(out)
 	}
-	return out
+	return normalize(out)
 }
 
 // ============ 其他语言翻译（前端子选单直接传非 KB 语言） ============

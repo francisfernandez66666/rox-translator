@@ -216,31 +216,44 @@ type UntranslatedItem struct {
 	Cause  string // 机器可读成因档；非空时在 Reason 前加【…】前缀
 }
 
-// untranslatedCauseLabel 把成因档译成客户可见前缀（空档/未知档 ⇒ 空串，逐字保持旧文案）。
+// UntranslatedCausePhrase 把成因档译成客户可见短语（不含【】；空档/未知档 ⇒ 空串）。
 // 判据只在 engine 侧产出，这里只做展示映射——不许在本包另造一套成因分类。
-func untranslatedCauseLabel(cause string) string {
+//
+// ★ 2026-12-19（工单 E2N）：导出给 engine 的 untranslatedReasonFor 复用同一份短语表，
+// 让交付文档「未译出内容」的前缀与成因原话同源，杜绝「【批量解析漏槽】…上游未返回」自相矛盾。
+// 9 个 case / 10 个码的文案逐字保持 12-17 基线，零改存量断言。
+func UntranslatedCausePhrase(cause string) string {
 	switch cause {
 	case "upstream_no_output":
-		return "【上游未译出】"
+		return "上游未译出"
 	case "doc_gate_reject":
-		return "【门禁拒收】"
+		return "门禁拒收"
 	case "upstream_early_stop":
-		return "【上游早停】"
+		return "上游早停"
 	case "upstream_retry_exhausted":
-		return "【补译耗尽】"
+		return "补译耗尽"
 	case "length_explosion", "reject_length_explosion":
-		return "【输出截断】"
+		return "输出截断"
 	case "number_guard_reject":
-		return "【数字守卫拒收】"
+		return "数字守卫拒收"
 	case "batch_parse_gap":
-		return "【批量解析漏槽】"
+		return "批量解析漏槽"
 	case "ledger_exhausted":
-		return "【救援账本耗尽】"
+		return "救援账本耗尽"
 	case "budget_stop":
-		return "【预算止损】"
+		return "预算止损"
 	}
 	if strings.HasPrefix(cause, "reject_") {
-		return "【译文被拒收】"
+		return "译文被拒收"
+	}
+	return ""
+}
+
+// untranslatedCauseLabel 把成因档译成客户可见前缀（空档/未知档 ⇒ 空串，逐字保持旧文案）。
+// 只对 UntranslatedCausePhrase 的结果套【】，确保前缀与 Reason 里的成因短语同源（单一事实源）。
+func untranslatedCauseLabel(cause string) string {
+	if p := UntranslatedCausePhrase(cause); p != "" {
+		return "【" + p + "】"
 	}
 	return ""
 }

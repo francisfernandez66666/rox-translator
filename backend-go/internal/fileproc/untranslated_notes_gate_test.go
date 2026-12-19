@@ -142,3 +142,37 @@ func TestUntranslatedCausePrefix(t *testing.T) {
 		t.Errorf("未知成因档不得凭空加前缀：%q", got)
 	}
 }
+
+// TestUntranslatedPhraseSingleRuler A3（工单 E2N）：前缀与短语表同源，杜绝第二份映射。
+// 9 个 case / 10 个码逐字断言前缀恰是【短语】；未知档两处都空。
+func TestUntranslatedPhraseSingleRuler(t *testing.T) {
+	cases := map[string]string{
+		"upstream_no_output":       "上游未译出",
+		"doc_gate_reject":          "门禁拒收",
+		"upstream_early_stop":      "上游早停",
+		"upstream_retry_exhausted": "补译耗尽",
+		"length_explosion":         "输出截断",
+		"reject_length_explosion":  "输出截断",
+		"number_guard_reject":      "数字守卫拒收",
+		"batch_parse_gap":          "批量解析漏槽",
+		"ledger_exhausted":         "救援账本耗尽",
+		"budget_stop":              "预算止损",
+	}
+	for cause, phrase := range cases {
+		if got := UntranslatedCausePhrase(cause); got != phrase {
+			t.Errorf("短语表 %q ⇒ %q，期望 %q", cause, got, phrase)
+		}
+		if got := untranslatedCauseLabel(cause); got != "【"+phrase+"】" {
+			t.Errorf("前缀 %q ⇒ %q，期望 %q（必须与短语表同源）", cause, got, "【"+phrase+"】")
+		}
+	}
+	if got := UntranslatedCausePhrase("reject_echo"); got != "译文被拒收" {
+		t.Errorf("reject_ 前缀档应归一到译文被拒收，实得 %q", got)
+	}
+	if got := UntranslatedCausePhrase("not_a_cause"); got != "" {
+		t.Errorf("未知档短语应空，实得 %q", got)
+	}
+	if got := untranslatedCauseLabel("not_a_cause"); got != "" {
+		t.Errorf("未知档前缀应空，实得 %q", got)
+	}
+}

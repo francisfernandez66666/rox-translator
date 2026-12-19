@@ -3,7 +3,7 @@
   "baseline": "he-3",
   "adversarial_set": "he-6",
   "other_versions_supplied": false,
-  "assertion_count": 24,
+  "assertion_count": 25,
   "authority": {
     "glossary_unique_translation": "translation_system_final",
     "brand_proper_noun": "knowledge_base",

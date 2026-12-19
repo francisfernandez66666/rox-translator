@@ -1,5 +1,5 @@
 // ============ translationqa/gate.go · 职责说明 ============
-// 文档级翻译质量门禁的 23 条断言实现。
+// 文档级翻译质量门禁的 25 条断言实现（23 + FID-07 + DEL-04）。
 //
 // 输入是整篇源文与整篇译文（按行对齐），输出是 PASS/WARN/BLOCK 三态报告。
 // 关键纪律：
@@ -107,6 +107,17 @@ func docFID07Disabled() bool {
 	return false
 }
 
+// docDiscourseObserveEnabled DEL-04 话语开头 P1 观测的 kill-switch（默认开）。
+// `DOC_DISCOURSE_PREFACE_OBSERVE=0|off|false` ⇒ 整条断言不跑，行为逐字回退。
+// 只退新增腿；提示词侧的约束句（engine.purityInstructionNote）无开关，属 B4 缓存前缀一次性换档。
+func docDiscourseObserveEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DOC_DISCOURSE_PREFACE_OBSERVE"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
 // 断言编号常量：报告里直接用这些字面量，调用方不需要再抄一份。
 const (
 	idSTR01  = "STR-01"
@@ -133,6 +144,7 @@ const (
 	idDEL01  = "DEL-01"
 	idDEL02  = "DEL-02"
 	idDEL03  = "DEL-03"
+	idDEL04  = "DEL-04" // ★ 2026-12-19 E2N：译文话语开头 P1 观测（非阻断）
 )
 
 // 黑名单规则：源文出现 Source 时，译文出现任一 Banned 即判 TRANS P0。
@@ -230,8 +242,39 @@ var internalLeakPhrases = []string{
 	"ignore any entry that does not fit the context",
 }
 
+// ===== 话语开头 P1 观测（★ 2026-12-19 工单 E2N，DEL-04）=====
+//
+// 模型偶尔自带 "Please note that…" 这类话语开头，内容其实有源、只是多了一句开场白。
+// 判 P0 会误杀，故只做 P1 观测：源文没有对应提示语、且译文以这些开头时记一条 WARN，
+// 人工复核吸收，绝不自动删句。两张窄表不是品牌/写法白名单（12-16 裁示不教门禁认写法），
+// 只是「模型行为伪影」的观测清单；不进 internalLeakPhrases（那条被 8 条冻结锁钉死）。
+var discoursePrefaces = []string{
+	"please note that", "it should be noted that", "note that", "please be advised that",
+}
+
+// discourseSourceCues 源文命中其中任一条 ⇒ 话语开头是正常翻译，不报。
+var discourseSourceCues = []string{"注意", "请注意", "留意", "需知", "note that", "please note"}
+
 // 翻译引入的标记：源文没有而译文有的才判 STR-05 P0；<br> 属源文自带，不在此列。
 var translationLeakTags = []string{"<sN>", "</sN>", "<s1>", "</s1>", "<t>", "</t>"}
+
+// numericSlotTagRe 成对纯数字槽位标签的粗筛（★ 2026-12-19 工单 E2N）。
+// 模型偶尔把批量契约 <sN> 写成 <1>，嵌套 <s1><1>…</1></s1> 的 <1> 会漏进交付表头。
+// 标签体 [^<>]{0,900} 与 engine.stripNumericSlotTags 的「体不含 '<'、≤900 rune」严格同源。
+// Go RE2 无反向引用，开闭是否同号由 HasNumericSlotTag 用两个捕获组在 Go 里比。
+var numericSlotTagRe = regexp.MustCompile(`<(\d{1,3})>[^<>]{0,900}</(\d{1,3})>`)
+
+// HasNumericSlotTag 判字符串里有没有「开闭同号的成对数字标签」。
+// 只把 <1>x</1> 算命中，<1>x</2> 不算——与 engine 侧 stripNumericSlotTags 口径一致
+// （B5 parity 锁跨包调用本函数对账）。导出是刻意的：判据唯一入口，供验收/对账复用。
+func HasNumericSlotTag(s string) bool {
+	for _, m := range numericSlotTagRe.FindAllStringSubmatch(s, -1) {
+		if m[1] == m[2] {
+			return true
+		}
+	}
+	return false
+}
 
 // 文档门禁用到的正则集合：标题编号、URL、中文残留。
 // ★ 2026-12-16 方案 P3 撤除：旧版这里还有 reTwoDigitYear/reMonth6/reHebrewJune/
@@ -464,6 +507,13 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 					Detail: fmt.Sprintf("译文出现源文没有的标签 %s", tag), Action: "剥离标签并还原语义"})
 			}
 		}
+		// ★ 2026-12-19 E2N：成对数字槽位标签 <1>x</1> 的结构判据。
+		// 不进 translationLeakTags（那会把合法 <1> 别名也判 P0）；只按「源无译有」判，
+		// 且开闭必须同号（<1>x</2> 不算）。此判据始终跑，不受 BATCH_NUMERIC_TAG_ALIAS 控制。
+		if HasNumericSlotTag(tr) && !HasNumericSlotTag(src) {
+			r.Hits = append(r.Hits, Hit{ID: idSTR05, Class: "TRANS", Line: line, Severity: "P0",
+				Detail: "译文出现源文没有的编号标签", Action: "剥离标签并还原语义"})
+		}
 
 		// STR-06：源文空的单元格，译文不得凭空填值。
 		if dir := emptyCellMismatch(src, tr); dir != "" {
@@ -600,6 +650,34 @@ func runDocumentCoreWithDeps(source, translation, productText, lang string, ack 
 			if strings.Contains(tr, phrase) && !strings.Contains(src, phrase) {
 				r.Hits = append(r.Hits, Hit{ID: idDEL01, Class: "TRANS", Line: line, Severity: "P0",
 					Detail: "译文混入内部措辞：" + phrase, Action: "整块删除，另存内部记录"})
+			}
+		}
+
+		// DEL-04（★ 2026-12-19 E2N）：译文话语开头 P1 观测，非阻断。
+		// 条件：译文以 discoursePrefaces 之一开头、源文既不含该开头也不含对应提示语。
+		// 命中只记 WARN 交人工复核；P1 不进 docGate 的 P0 阻断判定。
+		if docDiscourseObserveEnabled() {
+			lowTr := strings.ToLower(strings.TrimSpace(tr))
+			lowSrc := strings.ToLower(src)
+			for _, p := range discoursePrefaces {
+				if !strings.HasPrefix(lowTr, p) {
+					continue
+				}
+				if strings.Contains(lowSrc, p) {
+					break
+				}
+				cued := false
+				for _, c := range discourseSourceCues {
+					if strings.Contains(lowSrc, strings.ToLower(c)) {
+						cued = true
+						break
+					}
+				}
+				if !cued {
+					r.Hits = append(r.Hits, Hit{ID: idDEL04, Class: "TRANS", Line: line, Severity: "P1",
+						Detail: "译文出现源文没有的话语开头：" + p, Action: "人工复核；不得自动删句"})
+				}
+				break
 			}
 		}
 

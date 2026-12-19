@@ -38,6 +38,25 @@ const (
 	causeRejectPrefix      = "reject_"                  // 吐了但被可用性判据拒：reject_<子原因码>
 )
 
+// legacyUntranslatedReason 是 12-17 之前写死的成因原话（含错误归因「上游未返回／输出被截断」）。
+// ★ 2026-12-19（工单 E2N）：作为 untranslatedReasonFor 的默认档逐字回退常量存在，
+// 也是 applyUntranslatedCauses 判定「这条 Reason 由默认构造点产生、需要同源化」的唯一锚点。
+const legacyUntranslatedReason = "模型多轮补译后仍无可用输出，已按原文交付（成因见工单质量提示：上游未返回／输出被截断）"
+
+// untranslatedReasonFor 按成因码造客户可见的成因原话，与 fileproc 的前缀共用同一份短语表。
+// 空档/默认档 ⇒ 逐字返回 legacy 常量（UNTRANSLATED_CAUSE=0 时交付字节完全回退）。
+// 这样交付文档里不会出现「【批量解析漏槽】…上游未返回／输出被截断」这种自相矛盾。
+func untranslatedReasonFor(cause string) string {
+	if cause == "" || cause == causeUpstreamNoOutput {
+		return legacyUntranslatedReason
+	}
+	p := fileproc.UntranslatedCausePhrase(cause)
+	if p == "" {
+		return legacyUntranslatedReason
+	}
+	return "模型多轮补译后仍无可用输出，已按原文交付（成因见工单质量提示：" + p + "）"
+}
+
 // untranslatedCauseEnabled 读 UNTRANSLATED_CAUSE（默认 on；0/off/false 回退现文案）。
 func untranslatedCauseEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("UNTRANSLATED_CAUSE"))) {
@@ -87,8 +106,9 @@ func untranslatedDiagCause(kind string) string {
 // untranslatedCauseLedger 本单「(语种, 源段) → 成因」账本。
 // 三语言协程并发写同一份，故必须带锁；只在 HandleFile 入口建，绝不许包级单例。
 type untranslatedCauseLedger struct {
-	mu     sync.Mutex
-	causes map[string]string
+	mu         sync.Mutex
+	causes     map[string]string // 首因（首次成因优先，供 applyUntranslatedCauses 与 dominantUntranslatedCause 用）
+	lastCauses map[string]string // 终因（后写覆盖，2026-12-19 E2N：只进日志 last=，不改客户面）
 }
 
 // untranslatedCauseKey 是成因账本在 ctx 里的载体键（私有类型，外部造不出同键）。
@@ -99,7 +119,10 @@ func withUntranslatedCauses(ctx context.Context) context.Context {
 	if !untranslatedCauseEnabled() {
 		return ctx
 	}
-	return context.WithValue(ctx, untranslatedCauseKey{}, &untranslatedCauseLedger{causes: map[string]string{}})
+	return context.WithValue(ctx, untranslatedCauseKey{}, &untranslatedCauseLedger{
+		causes:     map[string]string{},
+		lastCauses: map[string]string{},
+	})
 }
 
 // causeSlot 把语种与源段拼成账本键——只按源段做键会在多语种并发时串档。
@@ -122,6 +145,9 @@ func noteUntranslatedCause(ctx context.Context, lc, src, cause string) {
 	if _, exists := ledger.causes[key]; !exists {
 		ledger.causes[key] = cause
 	}
+	// ★ 2026-12-19 E2N：终因后写覆盖，与首因同锁同键；只用于日志 last= 分布，
+	// 让「41 条全是批量解析漏槽（首因）」不再被误读成终因。
+	ledger.lastCauses[key] = cause
 	ledger.mu.Unlock()
 }
 
@@ -157,6 +183,26 @@ func untranslatedCauseCounts(ctx context.Context) map[string]int {
 	return out
 }
 
+// untranslatedLastCauseCounts 汇总本单「终因」分布（后写覆盖，与首因 counts 分开）。
+// ★ 2026-12-19 E2N：日志里 first= 与 last= 并列，让 41 条首因=批量解析漏槽
+// 不再被误读成终因；与 untranslatedCauseCounts 同一把锁、同一关档口径。
+func untranslatedLastCauseCounts(ctx context.Context) map[string]int {
+	out := map[string]int{}
+	if ctx == nil || !untranslatedCauseEnabled() {
+		return out
+	}
+	ledger, _ := ctx.Value(untranslatedCauseKey{}).(*untranslatedCauseLedger)
+	if ledger == nil {
+		return out
+	}
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	for _, c := range ledger.lastCauses {
+		out[c]++
+	}
+	return out
+}
+
 // applyUntranslatedCauses 把账本里的成因回填进交付清单。
 // 只覆盖「空值 / 默认 upstream_no_output」——门禁拒收、数字守卫拒收是更硬的成因，
 // 不能被上游腿早先记下的软成因抹掉（两种成因的修法完全相反）。
@@ -170,6 +216,11 @@ func applyUntranslatedCauses(ctx context.Context, lc string, items []fileproc.Un
 			continue
 		}
 		if c := untranslatedCauseOf(ctx, lc, items[i].Source); c != "" {
+			// ★ 2026-12-19 E2N：只同源化由默认构造点产生的 Reason（门禁/数字守卫等硬档
+			// 的 Reason 是专门写的，不能覆盖）。前缀与成因原话从此同源，单一事实源。
+			if items[i].Reason == legacyUntranslatedReason {
+				items[i].Reason = untranslatedReasonFor(c)
+			}
 			items[i].Cause = c
 		}
 	}
@@ -242,16 +293,26 @@ func dominantUntranslatedCause(ctx context.Context, lc string) string {
 	return best
 }
 
-// reportUntranslatedCauses 交付前打一条成因分布汇总（只记码与计数，不记原文）。
-func reportUntranslatedCauses(ctx context.Context, lc string) {
-	counts := untranslatedCauseCounts(ctx)
-	if len(counts) == 0 {
-		return
-	}
+// causeCountsParts 把成因计数拼成稳定排序的 "码:数" 串（first= 与 last= 共用一把尺子）。
+func causeCountsParts(counts map[string]int) string {
 	parts := make([]string, 0, len(counts))
 	for c, n := range counts {
 		parts = append(parts, c+":"+strconv.Itoa(n))
 	}
 	sort.Strings(parts)
-	observability.Info(ctx, "文件翻译：未译出成因分布", "lang", lc, "causes", strings.Join(parts, ","))
+	return strings.Join(parts, ",")
+}
+
+// reportUntranslatedCauses 交付前打一条成因分布汇总（只记码与计数，不记原文）。
+// ★ 2026-12-19 E2N：first= 是首因（原 causes=，字段名更精确），last= 是终因；
+// 两者并列才能区分「第一跳漏槽」与「最终没救回来」两种成因。字段名 causes= 改 first=
+// 只影响日志排障口径，客户面零变化。
+func reportUntranslatedCauses(ctx context.Context, lc string) {
+	counts := untranslatedCauseCounts(ctx)
+	if len(counts) == 0 {
+		return
+	}
+	observability.Info(ctx, "文件翻译：未译出成因分布", "lang", lc,
+		"first", causeCountsParts(counts),
+		"last", causeCountsParts(untranslatedLastCauseCounts(ctx)))
 }

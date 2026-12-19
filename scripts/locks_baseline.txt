@@ -84,3 +84,8 @@ frontend-react/src/lib/textLineTiers.crossSide.lock.test.ts
 frontend-react/src/lib/ticketEta.lock.test.ts
 frontend-react/src/lib/turnstileLoad.lock.test.ts
 frontend-react/src/styles/selfserviceOverflow.lock.test.ts
+backend-go/internal/engine/batch_parse_alias_test.go
+backend-go/internal/engine/batch_gap_retry_test.go
+backend-go/internal/engine/engine_purity_note_test.go
+backend-go/internal/translationqa/gate_numeric_tag_test.go
+backend-go/internal/translationqa/gate_discourse_test.go
